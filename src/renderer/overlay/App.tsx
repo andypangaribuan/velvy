@@ -1,0 +1,154 @@
+import React, { useEffect } from 'react';
+import { useSnapshot } from '../shared/useSnapshot';
+import { CommandBarModal } from './components/CommandBarModal';
+import { ExtensionsModal } from './components/ExtensionsModal';
+import { FindBar } from './components/FindBar';
+import { GlanceOverlay } from './components/GlanceOverlay';
+import {
+  AuthPromptModal,
+  CertPromptModal,
+  ExtensionPermissionPromptModal,
+  PasswordEditorModal,
+  PermissionPromptModal
+} from './components/SecurityModals';
+import { SettingsModal } from './components/SettingsModal';
+import { TabSwitcherModal } from './components/TabSwitcherModal';
+import {
+  BookmarkEditorModal,
+  FavoriteEditorModal,
+  ShortcutsModal,
+  SpaceEditorModal
+} from './components/WorkspaceModals';
+
+export const OverlayApp: React.FC = () => {
+  const snapshot = useSnapshot();
+
+  // Global mouseup / Escape safety net while dragging sidebar or split divider
+  useEffect(() => {
+    if (!snapshot?.draggingResize) return;
+    const onUp = (): void => {
+      void window.velvy.endResizeDrag();
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        void window.velvy.endResizeDrag();
+      }
+    };
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [snapshot?.draggingResize]);
+
+  if (!snapshot) return null;
+
+  // Transparent full-screen pointer-capture plane during sidebar/split drag
+  if (snapshot.draggingResize) {
+    const mode = snapshot.draggingResize;
+    return (
+      <div
+        className="h-full w-full cursor-col-resize bg-transparent"
+        onMouseMove={(e) => {
+          // If primary mouse button was released outside the window, end drag immediately
+          if ((e.buttons & 1) === 0) {
+            void window.velvy.endResizeDrag();
+            return;
+          }
+          if (mode === 'sidebar') {
+            void window.velvy.setSidebarWidth(e.clientX);
+          } else {
+            const leftEdge = snapshot.sidebarCollapsed ? 0 : snapshot.sidebarWidth;
+            const contentWidth = Math.max(240, window.innerWidth - leftEdge);
+            const ratio = (e.clientX - leftEdge) / contentWidth;
+            void window.velvy.setSplitRatio(ratio);
+          }
+        }}
+        onMouseUp={() => void window.velvy.endResizeDrag()}
+      />
+    );
+  }
+
+  const ov = snapshot.overlay;
+  if (!ov) {
+    if (snapshot.glance) {
+      return <GlanceOverlay glance={snapshot.glance} adBlocker={snapshot.config.adBlocker} />;
+    }
+    return null;
+  }
+
+  switch (ov.type) {
+    case 'command-bar':
+      return (
+        <CommandBarModal
+          snapshot={snapshot}
+          initialQuery={ov.initialQuery ?? ''}
+          target={ov.target}
+          openNonce={ov.openNonce}
+        />
+      );
+    case 'tab-switcher':
+      return (
+        <TabSwitcherModal
+          snapshot={snapshot}
+          entries={ov.entries}
+          selectedIndex={ov.selectedIndex}
+        />
+      );
+    case 'find':
+      return (
+        <FindBar
+          initialQuery={ov.query ?? ''}
+          activeMatchOrdinal={ov.activeMatchOrdinal}
+          matches={ov.matches}
+          openNonce={ov.openNonce}
+        />
+      );
+    case 'cert-prompt':
+      return <CertPromptModal key={ov.requestId} prompt={ov} />;
+    case 'auth-prompt':
+      return <AuthPromptModal key={ov.requestId} prompt={ov} />;
+    case 'permission-prompt':
+      return <PermissionPromptModal key={ov.requestId} prompt={ov} />;
+    case 'extension-permission-prompt':
+      return <ExtensionPermissionPromptModal key={ov.requestId} prompt={ov} />;
+    case 'password-editor':
+      return (
+        <PasswordEditorModal
+          key={ov.passwordId ?? `new:${ov.initialUrl ?? ''}`}
+          snapshot={snapshot}
+          state={ov}
+        />
+      );
+    case 'extensions':
+      return <ExtensionsModal snapshot={snapshot} />;
+    case 'settings':
+      return <SettingsModal snapshot={snapshot} initialTab={ov.initialTab} />;
+    case 'shortcuts':
+      return <ShortcutsModal snapshot={snapshot} />;
+    case 'favorite-editor':
+      return (
+        <FavoriteEditorModal
+          key={`${ov.spaceId}:${ov.favoriteId ?? 'new'}`}
+          snapshot={snapshot}
+          state={ov}
+        />
+      );
+    case 'bookmark-editor':
+      return (
+        <BookmarkEditorModal
+          key={`${ov.spaceId}:${ov.bookmarkId}`}
+          snapshot={snapshot}
+          state={ov}
+        />
+      );
+    case 'space-editor':
+      return <SpaceEditorModal key={ov.spaceId ?? 'new'} snapshot={snapshot} state={ov} />;
+    default:
+      return null;
+  }
+};

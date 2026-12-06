@@ -1,0 +1,38 @@
+appId: studio.supervise.velvy
+productName: Velvy
+directories:
+  output: release
+  buildResources: resources
+files:
+  - out/**/*
+  - resources/icons/**/*
+  - package.json
+  - node_modules/**/*
+asar: true
+asarUnpack:
+  - node_modules/electron-chrome-extensions/dist/**/*
+  - node_modules/electron-chrome-web-store/dist/**/*
+mac:
+  target:
+    - target: dir
+      arch:
+        - arm64
+    - target: dmg
+      arch:
+        - arm64
+  category: public.app-category.productivity
+  icon: resources/icon.icns
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  identity: null
+  extendInfo:
+    NSAppTransportSecurity:
+      NSAllowsArbitraryLoads: true
+      NSAllowsLocalNetworking: true
+    CFBundleURLTypes:
+      - CFBundleURLName: Web site URL
+        CFBundleURLSchemes:
+          - http
+          - https
+dmg:
+  artifactName: Velvy-${version}-arm64.dmg

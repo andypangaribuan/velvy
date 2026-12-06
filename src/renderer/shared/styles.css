@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+:root,
+html[data-theme="dark"] {
+  --velvy-canvas: #06070a;
+  --velvy-surface: #0a0b0f;
+  --velvy-surface-glass: rgba(10, 11, 15, 0.98);
+  --velvy-surface-elevated: #0c0d12;
+  --velvy-surface-hover: #13151e;
+  --velvy-surface-subtle: rgba(14, 16, 22, 0.85);
+  --velvy-sidebar: rgba(7, 8, 12, 0.85);
+  --velvy-sidebar-solid: rgba(7, 8, 12, 0.95);
+  --velvy-sidebar-bar: #07080c;
+  --velvy-input: #050608;
+  --velvy-input-translucent: rgba(5, 6, 8, 0.8);
+  --velvy-chrome-bar: rgba(5, 6, 9, 0.92);
+  --velvy-chrome-drawer: rgba(5, 6, 9, 0.95);
+  --velvy-inset-tint: rgba(0, 0, 0, 0.3);
+  --velvy-pill-bg: rgba(0, 0, 0, 0.65);
+  --velvy-scrim: rgba(0, 0, 0, 0.72);
+  --velvy-scrim-soft: rgba(0, 0, 0, 0.62);
+  --velvy-scroll-thumb: rgba(255, 255, 255, 0.14);
+  --velvy-scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+  --velvy-action-hover: rgba(255, 255, 255, 0.12);
+  --velvy-switch-off: rgba(255, 255, 255, 0.16);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  color: #0f172a;
+
+  /* Semantic surfaces (Apple macOS Light Mode palette — solid surfaces for razor-sharp Retina text) */
+  --velvy-canvas: #f8f9fc;
+  --velvy-surface: #ffffff;
+  --velvy-surface-glass: #ffffff;
+  --velvy-surface-elevated: #ffffff;
+  --velvy-surface-hover: #eef1f8;
+  --velvy-surface-subtle: #f4f6fb;
+  --velvy-sidebar: #eef1f7;
+  --velvy-sidebar-solid: #f3f5fa;
+  --velvy-sidebar-bar: #f1f4fa;
+  --velvy-input: #eef1f7;
+  --velvy-input-translucent: #f1f4fa;
+  --velvy-chrome-bar: #eceff6;
+  --velvy-chrome-drawer: #ffffff;
+  --velvy-inset-tint: rgba(15, 23, 42, 0.045);
+  --velvy-pill-bg: rgba(255, 255, 255, 0.94);
+  --velvy-scrim: rgba(15, 23, 42, 0.28);
+  --velvy-scrim-soft: rgba(15, 23, 42, 0.22);
+  --velvy-scroll-thumb: rgba(15, 23, 42, 0.16);
+  --velvy-scroll-thumb-hover: rgba(15, 23, 42, 0.3);
+  --velvy-action-hover: rgba(15, 23, 42, 0.08);
+  --velvy-switch-off: rgba(15, 23, 42, 0.24);
+
+  /* Remap Tailwind v4 neutral & pastel dark-mode tokens to crisp WCAG-readable light tones */
+  --color-white: #0f172a;
+  --color-indigo-100: #3730a3;
+  --color-indigo-200: #4338ca;
+  --color-indigo-300: #4f46e5;
+  --color-indigo-400: #4f46e5;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-amber-100: #92400e;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-sky-300: #0369a1;
+  --color-cyan-300: #0e7490;
+  --color-purple-300: #7e22ce;
+  --color-fuchsia-300: #a21caf;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+    color: #e4e6ee;
+    color-scheme: dark;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  html[data-theme="light"],
+  html[data-theme="light"] body,
+  html[data-theme="light"] #root {
+    color: #0f172a;
+    color-scheme: light;
+  }
+}
+
+/* Preserve pure white ink on solid-filled primary buttons/badges & toggle knobs in Light Mode */
+html[data-theme="light"] [role="switch"] > span {
+  background-color: #ffffff;
+}
+
+html[data-theme="light"] .bg-indigo-500.text-white,
+html[data-theme="light"] .bg-indigo-600.text-white,
+html[data-theme="light"] .bg-emerald-500.text-white,
+html[data-theme="light"] .bg-emerald-600.text-white,
+html[data-theme="light"] .bg-emerald-700.text-white,
+html[data-theme="light"] .bg-amber-500.text-white,
+html[data-theme="light"] .bg-rose-500.text-white {
+  color: #ffffff;
+}
+
+/* Gamma-adjusted secondary text & placeholders for crisp WCAG readability in Light Mode */
+html[data-theme="light"] .text-white\/45 {
+  color: rgba(15, 23, 42, 0.64);
+}
+html[data-theme="light"] .text-white\/40 {
+  color: rgba(15, 23, 42, 0.58);
+}
+html[data-theme="light"] .text-white\/35 {
+  color: rgba(15, 23, 42, 0.54);
+}
+html[data-theme="light"] .text-white\/30 {
+  color: rgba(15, 23, 42, 0.48);
+}
+html[data-theme="light"] .text-white\/25 {
+  color: rgba(15, 23, 42, 0.42);
+}
+html[data-theme="light"] .placeholder-white\/35::placeholder,
+html[data-theme="light"] .placeholder\:text-white\/35::placeholder {
+  color: rgba(15, 23, 42, 0.5);
+}
+html[data-theme="light"] .placeholder-white\/40::placeholder {
+  color: rgba(15, 23, 42, 0.54);
+}
+
+/* Soften dark-mode heavy shadows into refined macOS Light Mode elevation */
+html[data-theme="light"] [class*="shadow-[0_24px_80px"],
+html[data-theme="light"] [class*="shadow-[0_28px_90px"] {
+  box-shadow: 0 22px 64px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] [class*="shadow-[0_16px_48px"] {
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.12);
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom sleek macOS scrollbars */
+.velvy-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.velvy-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.velvy-scroll::-webkit-scrollbar-thumb {
+  background: var(--velvy-scroll-thumb);
+  border-radius: 9999px;
+}
+.velvy-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--velvy-scroll-thumb-hover);
+}
+
+/* Chrome Extension <browser-action-list> styling */
+browser-action-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 22px;
+}
+
+browser-action-list::part(action) {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background-color: transparent;
+  transition: background-color 120ms ease;
+}
+
+browser-action-list::part(action):hover {
+  background-color: var(--velvy-action-hover);
+}
+
+browser-action-list::part(badge) {
+  font-size: 9px;
+  border-radius: 4px;
+}

@@ -1,0 +1,38 @@
+{
+  "name": "velvy",
+  "version": "0.1.0",
+  "description": "Personal Chromium-based, Arc-inspired macOS browser for internal applications",
+  "author": "apangaribuan",
+  "license": "MIT",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit",
+    "package:mac": "npm run build && electron-builder --mac --arm64",
+    "package:dir": "npm run build && electron-builder --mac --arm64 --dir",
+    "tech": "./tech-stack.sh"
+  },
+  "dependencies": {
+    "@ghostery/adblocker": "^2.20.3",
+    "electron-chrome-extensions": "^4.10.0",
+    "electron-chrome-web-store": "^0.13.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

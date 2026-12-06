@@ -1,0 +1,437 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Columns2,
+  Command,
+  CornerDownLeft,
+  FileJson,
+  Globe,
+  Keyboard,
+  KeyRound,
+  Printer,
+  Puzzle,
+  RotateCcw,
+  Search,
+  Settings,
+  Star,
+  Terminal,
+  Wrench
+} from 'lucide-react';
+import type { BrowserSnapshot } from '@shared/types';
+import {
+  getDisplayHost,
+  getSearchEngineLabel,
+  looksLikeUrl,
+  normalizeUrlInput
+} from '@shared/url';
+
+interface CommandItem {
+  id: string;
+  label: string;
+  subtitle: string;
+  badge?: string;
+  icon: React.ReactNode;
+  run: (inSplit: boolean) => void;
+}
+
+interface Props {
+  snapshot: BrowserSnapshot;
+  initialQuery: string;
+  target: 'new-tab' | 'current-tab' | 'split-right';
+  openNonce?: number;
+}
+
+export const CommandBarModal: React.FC<Props> = ({
+  snapshot,
+  initialQuery = '',
+  target,
+  openNonce
+}) => {
+  const safeInitialQuery = typeof initialQuery === 'string' ? initialQuery : '';
+  const [query, setQuery] = useState(safeInitialQuery);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  useEffect(() => {
+    setQuery(safeInitialQuery);
+    setSelectedIndex(0);
+    const timer = setTimeout(() => {
+      inputRef.current?.focus();
+      if (safeInitialQuery) inputRef.current?.select();
+    }, 10);
+    return () => clearTimeout(timer);
+  }, [safeInitialQuery, target, openNonce]);
+
+  const activeSpace =
+    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+    snapshot.config.spaces[0];
+
+  const items = useMemo<CommandItem[]>(() => {
+    if (!activeSpace) return [];
+    const q = query.trim().toLowerCase();
+    const list: CommandItem[] = [];
+
+    // 1. Direct URL / Search action when user typed something
+    if (query.trim().length > 0) {
+      const trimmed = query.trim();
+      const isUrl = looksLikeUrl(trimmed);
+      const normalized = normalizeUrlInput(
+        trimmed,
+        snapshot.config.searchEngine,
+        snapshot.config.customSearchUrl
+      );
+      const engineLabel = getSearchEngineLabel(snapshot.config.searchEngine);
+      list.push({
+        id: 'direct-nav',
+        label: isUrl ? trimmed : `Search ${engineLabel} for "${trimmed}"`,
+        subtitle:
+          target === 'split-right'
+            ? `Open in Split View → ${normalized}`
+            : target === 'current-tab'
+              ? `Navigate current tab → ${normalized}`
+              : `Open in new tab → ${normalized}`,
+        badge: target === 'split-right' ? 'Split' : isUrl ? 'Go' : engineLabel,
+        icon: isUrl ? (
+          <Globe className="w-4 h-4 text-indigo-300" />
+        ) : (
+          <Search className="w-4 h-4 text-indigo-300" />
+        ),
+        run: (inSplit) =>
+          void window.velvy.openUrl(trimmed, inSplit ? 'split-right' : target)
+      });
+    }
+
+    // 2. Open tabs in current Space (only when picking a tab for Split View — Cmd+T / Cmd+L omit open tabs)
+    if (target === 'split-right') {
+      for (const tab of snapshot.tabs) {
+        if (tab.spaceId !== activeSpace.id) continue;
+        const displayTitle = tab.customTitle || tab.title || getDisplayHost(tab.url);
+        const hay = `${displayTitle} ${tab.title} ${tab.url}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          list.push({
+            id: `tab-${tab.id}`,
+            label: displayTitle,
+            subtitle: `${activeSpace.icon} ${activeSpace.name} • ${tab.url}`,
+            badge: tab.appMode ? 'Tab • IDE' : 'Open Tab',
+            icon: <Command className="w-4 h-4 text-emerald-300" />,
+            run: () => {
+              void window.velvy.hideOverlay();
+              void window.velvy.openSplitView(tab.id);
+            }
+          });
+        }
+      }
+    }
+
+    // 3. Favorites for the active Space only
+    for (const fav of activeSpace.favorites) {
+      const hay = `${fav.title} ${fav.url}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        list.push({
+          id: `fav-${activeSpace.id}-${fav.id}`,
+          label: fav.title,
+          subtitle: `${activeSpace.icon} ${activeSpace.name} • ${fav.url}`,
+          badge: fav.appMode ? 'Favorite • IDE' : 'Favorite',
+          icon: <Star className="w-4 h-4 text-amber-300" />,
+          run: (inSplit) => {
+            void window.velvy.hideOverlay();
+            void window.velvy.openFavorite(
+              activeSpace.id,
+              fav.id,
+              inSplit || target === 'split-right'
+            );
+          }
+        });
+      }
+    }
+
+    // 4. Built-in Commands
+    const builtinCommands: Array<{
+      id: string;
+      label: string;
+      subtitle: string;
+      keywords: string;
+      icon: React.ReactNode;
+      action: () => void;
+    }> = [
+      {
+        id: 'cmd-webstore',
+        label: 'Open Chrome Web Store',
+        subtitle: 'Browse and install Chrome extensions directly',
+        keywords: 'chrome web store extensions install add',
+        icon: <Puzzle className="w-4 h-4 text-indigo-300" />,
+        action: () => void window.velvy.openWebStore()
+      },
+      {
+        id: 'cmd-extensions',
+        label: 'Manage Chrome Extensions',
+        subtitle: 'Install by ID/URL, load unpacked folder, enable/disable',
+        keywords: 'extensions plugins unpacked crx',
+        icon: <Puzzle className="w-4 h-4 text-purple-300" />,
+        action: () => void window.velvy.showOverlay({ type: 'extensions' })
+      },
+      {
+        id: 'cmd-ide-mode',
+        label: 'Toggle IDE Shortcut Passthrough Mode',
+        subtitle: 'Pass Cmd+W, Cmd+P, Cmd+F directly to code-server',
+        keywords: 'ide app mode code-server shortcuts passthrough',
+        icon: <Terminal className="w-4 h-4 text-amber-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.toggleAppMode();
+        }
+      },
+      {
+        id: 'cmd-split',
+        label: snapshot.splitRightTabId ? 'Close Split View' : 'Open Split View',
+        subtitle: 'View two internal apps side-by-side',
+        keywords: 'split view pane side by side',
+        icon: <Columns2 className="w-4 h-4 text-sky-300" />,
+        action: () => {
+          if (snapshot.splitRightTabId) {
+            void window.velvy.hideOverlay();
+            void window.velvy.closeSplitView();
+          } else {
+            void window.velvy.showOverlay({
+              type: 'command-bar',
+              initialQuery: '',
+              target: 'split-right'
+            });
+          }
+        }
+      },
+      {
+        id: 'cmd-devtools',
+        label: 'Toggle Chrome DevTools',
+        subtitle: 'Inspect active tab in Chromium DevTools (⌘⌥I)',
+        keywords: 'devtools inspect console network debug',
+        icon: <Wrench className="w-4 h-4 text-cyan-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.openDevTools();
+        }
+      },
+      ...(snapshot.canReopenClosedTab
+        ? [
+            {
+              id: 'cmd-reopen-closed',
+              label: 'Reopen Closed Tab',
+              subtitle: `Restore the last closed tab in ${activeSpace.name} (⌘⇧T)`,
+              keywords: 'reopen undo restore closed tab history',
+              icon: <RotateCcw className="w-4 h-4 text-indigo-300" />,
+              action: () => {
+                void window.velvy.hideOverlay();
+                void window.velvy.reopenClosedTab(activeSpace.id);
+              }
+            }
+          ]
+        : []),
+      {
+        id: 'cmd-print',
+        label: 'Print / Save Page as PDF',
+        subtitle: 'Export active page to PDF (or press ⌘P to print)',
+        keywords: 'print pdf export save page',
+        icon: <Printer className="w-4 h-4 text-sky-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.savePageAsPdf();
+        }
+      },
+      {
+        id: 'cmd-passwords',
+        label: 'Local Password Vault',
+        subtitle: `Manage ${snapshot.savedPasswords.length} macOS Keychain-encrypted logins`,
+        keywords: 'password vault login autofill credentials keychain',
+        icon: <KeyRound className="w-4 h-4 text-emerald-300" />,
+        action: () =>
+          void window.velvy.showOverlay({ type: 'settings', initialTab: 'passwords' })
+      },
+      {
+        id: 'cmd-save-login',
+        label: 'Save Login from Current Page',
+        subtitle: 'Capture username & password into local Keychain vault',
+        keywords: 'save password login credential capture',
+        icon: <KeyRound className="w-4 h-4 text-indigo-300" />,
+        action: () => void window.velvy.capturePageLogin()
+      },
+      {
+        id: 'cmd-config',
+        label: 'Open ~/.config/velvy/config.json',
+        subtitle: 'Edit Spaces, Favorites, and trusted certificates directly',
+        keywords: 'config json file edit',
+        icon: <FileJson className="w-4 h-4 text-emerald-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.openConfigFile();
+        }
+      },
+      {
+        id: 'cmd-settings',
+        label: 'Settings & Preferences',
+        subtitle: 'Search engine, shortcuts, Space routing, permissions, certificates & updates',
+        keywords: 'settings cert tls ssl preferences permissions routing search updates privacy',
+        icon: <Settings className="w-4 h-4 text-white/75" />,
+        action: () => void window.velvy.showOverlay({ type: 'settings' })
+      },
+      {
+        id: 'cmd-shortcuts',
+        label: 'Keyboard Shortcuts Reference',
+        subtitle: 'View Normal Mode and IDE Passthrough Mode chords',
+        keywords: 'shortcuts keys help cheat sheet',
+        icon: <Keyboard className="w-4 h-4 text-white/75" />,
+        action: () => void window.velvy.showOverlay({ type: 'shortcuts' })
+      }
+    ];
+
+    for (const cmd of builtinCommands) {
+      const hay = `${cmd.label} ${cmd.subtitle} ${cmd.keywords}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        list.push({
+          id: cmd.id,
+          label: cmd.label,
+          subtitle: cmd.subtitle,
+          badge: 'Command',
+          icon: cmd.icon,
+          run: () => cmd.action()
+        });
+      }
+    }
+
+    // 5. Recent URLs
+    if (q) {
+      for (const rec of snapshot.config.recentUrls.slice(0, 15)) {
+        const hay = `${rec.title} ${rec.url}`.toLowerCase();
+        if (hay.includes(q)) {
+          list.push({
+            id: `recent-${rec.url}`,
+            label: rec.title || getDisplayHost(rec.url),
+            subtitle: rec.url,
+            badge: 'Recent',
+            icon: <Globe className="w-4 h-4 text-white/45" />,
+            run: (inSplit) =>
+              void window.velvy.openUrl(rec.url, inSplit ? 'split-right' : target)
+          });
+        }
+      }
+    }
+
+    return list.slice(0, 14);
+  }, [activeSpace, query, snapshot, target]);
+
+  const clampedIdx = Math.min(selectedIndex, Math.max(0, items.length - 1));
+
+  useEffect(() => {
+    const el = itemRefs.current[clampedIdx];
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [clampedIdx, items.length]);
+
+  useEffect(() => {
+    const handleWindowKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        void window.velvy.hideOverlay();
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        if (items.length > 0) {
+          setSelectedIndex(
+            e.shiftKey
+              ? (clampedIdx - 1 + items.length) % items.length
+              : (clampedIdx + 1) % items.length
+          );
+        }
+        inputRef.current?.focus();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelectedIndex(items.length ? (clampedIdx + 1) % items.length : 0);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelectedIndex(items.length ? (clampedIdx - 1 + items.length) % items.length : 0);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const picked = items[clampedIdx];
+        if (picked) {
+          picked.run(e.shiftKey || e.altKey);
+        } else if (query.trim()) {
+          void window.velvy.openUrl(query.trim(), e.shiftKey ? 'split-right' : target);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => window.removeEventListener('keydown', handleWindowKeyDown);
+  }, [clampedIdx, items, query, target]);
+
+  if (!activeSpace) return null;
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) void window.velvy.hideOverlay();
+      }}
+      className="h-full w-full flex items-start justify-center pt-[12vh] px-4 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
+    >
+      <div className="w-full max-w-2xl rounded-2xl border border-white/[0.09] bg-[var(--velvy-surface-glass)] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden">
+        <div className="flex items-center gap-3 px-4 py-3.5 border-b border-white/[0.08]">
+          <Search className="w-4 h-4 text-white/50 shrink-0" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIndex(0);
+            }}
+            placeholder={
+              target === 'split-right'
+                ? 'Choose tab or enter URL to open in Split View…'
+                : `Enter internal URL (e.g. localhost:8080, sftp.local) or search ${activeSpace.name}…`
+            }
+            className="flex-1 bg-transparent text-sm text-white placeholder-white/40 outline-none select-text"
+          />
+          <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/8 text-white/60 shrink-0">
+            {target === 'split-right' ? 'Split Pane' : target === 'current-tab' ? 'Navigate' : 'New Tab'}
+          </span>
+        </div>
+
+        <div className="max-h-[52vh] overflow-y-auto velvy-scroll py-1.5">
+          {items.map((item, idx) => {
+            const active = idx === clampedIdx;
+            return (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
+                onMouseEnter={() => setSelectedIndex(idx)}
+                onClick={(e) => item.run(e.shiftKey || e.altKey)}
+                className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors ${
+                  active ? 'bg-indigo-500/22 text-white' : 'text-white/80 hover:bg-white/[0.05]'
+                }`}
+              >
+                <div className="shrink-0">{item.icon}</div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-medium truncate">{item.label}</div>
+                  <div className="text-[11px] text-white/45 truncate">{item.subtitle}</div>
+                </div>
+                {item.badge && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-white/55 shrink-0">
+                    {item.badge}
+                  </span>
+                )}
+                {active && <CornerDownLeft className="w-3.5 h-3.5 text-white/55 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="px-4 py-2 border-t border-white/[0.08] bg-[var(--velvy-input)] flex items-center justify-between text-[10px] text-white/45">
+          <span>
+            <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">↵</kbd> Open &nbsp;&bull;&nbsp;{' '}
+            <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">⇧↵</kbd> Open in Split View
+          </span>
+          <span>
+            <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">Esc</kbd> Dismiss
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,116 @@
+# AGENTS.md — Velvy Browser
+
+> **IMPORTANT FOR AI AGENTS:** Before making architectural changes or implementing new features in this repository, read all categorized documentation files located in the `./md/` directory:
+> - [`./md/architecture.md`](./md/architecture.md) — 3+1 layer `BaseWindow` + `WebContentsView` architecture, layout/Z-order, IPC, security isolation, isolated worlds.
+> - [`./md/technology.md`](./md/technology.md) — Technology stack, exact versions, Electron 45 API notes, standalone packaging.
+> - [`./md/design.md`](./md/design.md) — Arc/Zen-inspired macOS UI/UX, Dark/Light/System themes, selectable App Icons, minimal Home screen, Glance, Split View, shortcuts.
+> - [`./md/extensions.md`](./md/extensions.md) — Chrome Extension support (`electron-chrome-extensions`, `electron-chrome-web-store`, `<browser-action-list>`, Ad Blocker handoff).
+> - [`./md/internal-apps.md`](./md/internal-apps.md) — `code-server` IDE Mode, `sftpgo` downloads, TLS pinning, Basic Auth, Ad Blocker, Local Password Vault, Space Routing, PNA/permissions, `config.json`.
+> - [`./md/development.md`](./md/development.md) — Commands, TypeScript 7 / Vite 8 build setup, macOS Apple Silicon `.app` packaging, verification & E2E testing runbook.
+
+---
+
+## Project Summary
+
+**Velvy** is a personal, local-first, Chromium-based, Arc/Zen-inspired **macOS Apple Silicon (`arm64`)** desktop browser built for daily work with internal self-hosted web applications (`code-server`, `sftpgo`, Grafana, Portainer, Proxmox, etc.) alongside regular web browsing, with full Chrome Extension support, a built-in `@ghostery/adblocker`, and a local macOS Keychain-encrypted password vault.
+
+- **Target OS**: macOS Apple Silicon (`arm64`) only.
+- **Bundle Identity**: `appId: studio.supervise.velvy`, `productName: Velvy`.
+- **Distribution**: Self-contained `/Applications/Velvy.app` — **no Node.js required on macOS at runtime** (Electron bundles Chromium + V8 + Node internally).
+- **User Data**: `~/.config/velvy/config.json`, `passwords.enc.json`, `credentials.enc.json`, `adblocker-engine-*.bin`, `adblocker-meta-*.json`, and `extensions/` (all private files `0o600` with atomic writes).
+- **Tech Stack Check**: Run `./tech-stack.sh` (or `npm run tech`) to inspect exact live versions of every component.
+
+---
+
+## Quick Command Reference
+
+```bash
+# Inspect exact live versions of Electron, Chromium, V8, React, Tailwind, Vite, TS, etc.
+./tech-stack.sh
+
+# Run Velvy in development mode with Vite HMR
+npm run dev
+
+# Typecheck (TypeScript 7) & production build (electron-vite 6 / Vite 8)
+npm run typecheck
+npm run build
+
+# Package standalone macOS Apple Silicon Velvy.app (no host Node.js required)
+npm run package:dir   # -> release/mac-arm64/Velvy.app
+npm run package:mac   # -> release/mac-arm64/Velvy.app + release/Velvy-<ver>-arm64.dmg
+```
+
+---
+
+## Repository Map
+
+```text
+velvy/
+├── AGENTS.md                   # Always-on project rule & entry point for AI agents
+├── README.md                   # User overview & quick start
+├── .taskfile                   # Personal task runner (check / run / build)
+├── tech-stack.sh               # Executable script showing all technologies & exact versions
+├── .agents/skills/             # Portable Antigravity workspace skills (verification, themes/icons)
+├── md/                         # Categorized project documentation (READ THESE FIRST!)
+│   ├── architecture.md
+│   ├── design.md
+│   ├── development.md
+│   ├── extensions.md
+│   ├── internal-apps.md
+│   └── technology.md
+├── electron.vite.config.ts     # Main / Preload / Renderer Vite 8 build + production CSP plugin
+├── electron-builder.yml        # macOS arm64 standalone packaging & asarUnpack rules
+├── tsconfig.json               # TypeScript 7 strict config (no baseUrl; relative paths)
+├── resources/
+│   ├── icon.icns               # Default native macOS Retina app icon (Warm Sunset)
+│   └── icons/*.png             # 512px Dock icon PNGs (warm-sunset, velvet-ribbon, luminous-glass)
+└── src/
+    ├── shared/                 # Shared types, IPC channels, layout math, shortcuts, tab-order, URL helpers
+    ├── preload/ui-preload.ts   # Sandboxed contextBridge + <browser-action-list> injection
+    ├── main/                   # Electron Main Process managers & BrowserController
+    └── renderer/
+        ├── shared/             # Tailwind v4 Dark/Light styles, 160px icons/*.png, env.d.ts, useSnapshot
+        ├── shell/              # Layer 1: Arc sidebar, Spaces, Favorites, Downloads, Welcome
+        └── overlay/            # Layer 3: Command Bar, Find, Tab Switcher, Glance chrome, Extensions,
+                                #          Security/Permission/Password modals, Workspace modals, Settings
+```
+
+---
+
+## Product & UX Decisions (Preserve User Preferences)
+
+1. **Minimalist Home Screen (`WelcomeCanvas.tsx`)** — Keep the empty-tab Home screen clean and minimal: only `Velvy / <Space>`, the Command Bar button, and the Space Favorites section. Do **not** re-add the top space icon box, subtitle/session pill, bottom action pills (`Chrome Extensions` / `Edit config.json` / `Shortcuts & IDE Mode`), or bottom engine footer.
+2. **Clean First Install** — Default `space-work` and `space-personal` start with empty `favorites: []`, `pinned: []`, and `bookmarks: []` (do **not** pre-pin Chrome Web Store or any starter URLs).
+3. **Defaults** — Default theme is `'dark'` (`theme: 'dark' | 'light' | 'system'`); default app icon is `'warm-sunset'` (selectable among `warm-sunset`, `velvet-ribbon`, `luminous-glass` in **Settings → General**).
+4. **Sidebar Shortcut** — `Cmd+.` toggles sidebar collapse/expand in Normal Mode and Shell/Overlay; `Cmd+Opt+.` (`ideToggleSidebar`) toggles it in IDE Mode so `code-server` retains `Cmd+.` Quick Fix.
+5. **Tab Closing Order (`src/shared/tab-order.ts`)** — Closing an active tab focuses the closest **awake** tab in sidebar order (Favorites → Pinned → Today); ties always go to the tab above.
+
+---
+
+## Core Architectural & Security Invariants (Do Not Break)
+
+1. **Modern `BaseWindow` + `WebContentsView` Only** — Never use legacy `<webview>`, `BrowserView`, or `<iframe>` for web tabs (`will-attach-webview` is blocked globally). Content views run with `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, and **zero preload scripts**.
+2. **3+1 Layer Z-Order (`LayoutManager`)** — Layer 1 (`shellView`) renders the sidebar and window frame; Layer 2 renders active tab `WebContentsView`(s) bezel-less (`FRAME_PADDING = 0`, `setBorderRadius(0)`); Layer 3 (`overlayView`, transparent `#00000000`) renders floating modals, Command Bar, Find, Glance chrome, and resize pointer-capture *above* web views; Layer 4 (`glanceView`, conditional) mounts the live Glance web view aligned inside the Glance card when no blocking modal is above it. Never render modals inside `shellView`.
+3. **Dark & Light Theme Rendering Rules** —
+   - `BaseWindow` uses `backgroundColor: '#00000000'` with `vibrancy: 'under-window'` (never set an opaque `win.setBackgroundColor` that blocks translucency), and `ShellApp` returns `null` until `snapshot` loads so Light Mode never flashes dark on boot.
+   - Light Mode surfaces in `src/renderer/shared/styles.css` (`--velvy-surface-glass: #ffffff`, `--velvy-sidebar: #eef1f7`, `--velvy-sidebar-solid: #f3f5fa`) **must remain solid opaque** to prevent Chromium subpixel text fringing on transparent `WebContentsView`s.
+   - Solid primary CTAs (`bg-indigo-600`, `bg-emerald-700`) and `[role="switch"] > span` must keep pure white ink overrides in Light Mode.
+4. **Minimal macOS Menu + `before-input-event` Shortcut Routing** — Never add global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, or `Cmd+K` accelerators to the Electron `Menu`. Route all shortcuts through `src/main/shortcut-manager.ts` so `code-server` IDE Mode passes editor keys untouched while `Cmd+Opt+<key>` chords control Velvy.
+5. **Strict Web Navigation, IPC & Permission Boundaries** —
+   - Every web-initiated target (`setWindowOpenHandler`, page/Glance context menus, child popups via `did-create-window`) must pass `isAllowedWebOriginTarget(targetUrl, openerUrl)` in `src/shared/url.ts`. *(Note: WHATWG `new URL('chrome-extension://...').origin` is `"null"`, so compare `.host` + `/^[a-p]{32}$/`.)*
+   - All `ipcMain.handle` calls must enforce BOTH `controller.isTrustedUiWebContents(event.sender)` AND `event.senderFrame === event.sender.mainFrame`.
+   - `ELECTRON_RENDERER_URL` is ignored when `app.isPackaged` and limited to loopback `http://localhost` / `http://127.0.0.1` in dev.
+   - Private Network Access (`local-network`, `local-network-access`, `loopback-network`) is auto-allowed **only** for internal/local/LAN origins (`isInternalOrLocalHostname`) and `chrome-extension://`; public origins must prompt.
+   - `"Allow Once"` is strictly one-shot; `openExternal` prompts always show exact `targetUrl` + `externalScheme`, never coalesce distinct targets, and never persist blanket `allow-always`.
+6. **Keychain, Isolated Worlds & Electron 45 APIs** —
+   - Always use async `safeStorage` APIs (`isAsyncEncryptionAvailable`, `encryptStringAsync`, `decryptStringAsync`) on demand only — **never** unlock Keychain at startup.
+   - Isolated worlds: `991` for password detection/capture/autofill (`src/main/password-autofill.ts`, with in-world `window.location.host` + `https:` TOCTOU verification) and `992` for visual element picker (`src/main/element-picker.ts`).
+   - Electron 45 `clipboard` is async W3C-aligned (`await clipboard.write([new ClipboardItem(...)])`, `await clipboard.readText()`); password copies attach macOS `org.nspasteboard.ConcealedType`/`TransientType` and auto-clear after 30s.
+7. **WebContents Teardown, Focus & Extension Packaging** —
+   - Cache `webContentsId` and maintain `wcToTabIdWeak` in `BrowserController` so destroyed `WebContents` never crash reading `wc.id`; **always delete from BOTH `webContentsToTabId` and `wcToTabIdWeak`** on `sleepTab`, `closeTab`, stale-view replacement, and `destroyed` so `sleepTab` never triggers `extensionManager.removeTab` → `closeTab`.
+   - Preserve the `window-added` `WeakSet` guard in `ExtensionManager` (prevents upstream `electron-chrome-extensions` `BaseWindow` listener leaks), load extensions with `allowFileAccess: false`, and validate IDs with `/^[a-p]{32}$/` + `resolveSafeChildPath`.
+   - `electron-builder.yml` must keep `resources/icons/**/*` in `files` and `node_modules/electron-chrome-extensions/dist/**/*` + `node_modules/electron-chrome-web-store/dist/**/*` in `asarUnpack`; `electron.vite.config.ts` must externalize both in `main` and keep `isolatedEntries: true` + `externalizeDeps: false` in `preload`.
+   - When Built-in Ad Blocker is disabled, detach `ses.webRequest.onBeforeRequest(null)` so Chrome Web Store blockers (`uBlock Origin`, etc.) have full control.
+8. **Single Source of Truth Config (`~/.config/velvy/config.json`) & TypeScript 7** —
+   - All config writes go through `ConfigStore.update()` using atomic write-to-temp + rename (`0o600`). Never store plaintext passwords in `config.json`.
+   - `tsconfig.json` intentionally omits `baseUrl` (removed in TS 7) and uses relative `"@shared/*": ["./src/shared/*"]`. Always run `npm run typecheck && npm run build` after changes.

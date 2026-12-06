@@ -1,0 +1,1418 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowLeftRight,
+  Bookmark,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Columns2,
+  Copy,
+  Edit3,
+  FolderPlus,
+  Globe,
+  HelpCircle,
+  KeyRound,
+  Lock,
+  Moon,
+  PanelLeftClose,
+  Pin,
+  Plus,
+  Puzzle,
+  RotateCw,
+  Search,
+  Settings,
+  Shield,
+  ShieldOff,
+  Terminal,
+  Trash2,
+  Undo2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X
+} from 'lucide-react';
+import type { BookmarkEntry, FavoriteApp, PinnedItem, TabInfo } from '@shared/types';
+import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
+import { getDisplayHost, isInternalOrLocalHostname, normalizeBlockerHost } from '@shared/url';
+import { useSnapshot } from '../shared/useSnapshot';
+import { DownloadsDrawer } from './components/DownloadsDrawer';
+import { WelcomeCanvas } from './components/WelcomeCanvas';
+
+const FaviconImg: React.FC<{ src?: string; fallback: React.ReactNode; className?: string }> = ({
+  src,
+  fallback,
+  className = 'w-3.5 h-3.5 rounded-sm shrink-0 object-contain'
+}) => {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) return <>{fallback}</>;
+  return <img src={src} alt="" className={className} onError={() => setFailed(true)} />;
+};
+
+export const ShellApp: React.FC = () => {
+  const snapshot = useSnapshot();
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [showBookmarks, setShowBookmarks] = useState(false);
+  const [bookmarkFilter, setBookmarkFilter] = useState('');
+  const [dragItem, setDragItem] = useState<{
+    kind: 'favorite' | 'pinned' | 'today' | 'bookmark';
+    id: string;
+  } | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{
+    targetType: 'tab' | 'pinned' | 'bookmark';
+    id: string;
+    spaceId: string;
+  } | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameDoneRef = useRef(false);
+  const renameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+
+  useEffect(() => {
+    return () => {
+      if (renameTimerRef.current) clearTimeout(renameTimerRef.current);
+      if (copyUrlTimerRef.current) clearTimeout(copyUrlTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsub = window.velvy.onStartInlineRename((payload) => {
+      const snap = snapshotRef.current;
+      let currentTitle = '';
+      if (snap) {
+        if (payload.targetType === 'tab') {
+          const t = snap.tabs.find((x) => x.id === payload.id);
+          currentTitle = t?.customTitle || t?.title || '';
+        } else if (payload.targetType === 'bookmark') {
+          const sp = snap.config.spaces.find((s) => s.id === payload.spaceId);
+          const bm = sp?.bookmarks.find((b) => b.id === payload.id);
+          currentTitle = bm?.title || '';
+        } else {
+          const sp = snap.config.spaces.find((s) => s.id === payload.spaceId);
+          const rt = snap.tabs.find(
+            (x) => x.spaceId === payload.spaceId && x.pinnedId === payload.id
+          );
+          let pinTitle = '';
+          if (sp) {
+            for (const item of sp.pinned) {
+              if (item.type === 'tab' && item.id === payload.id) {
+                pinTitle = item.customTitle || item.title;
+              } else if (item.type === 'folder') {
+                const child = item.children.find((c) => c.id === payload.id);
+                if (child) pinTitle = child.customTitle || child.title;
+              }
+            }
+          }
+          currentTitle = rt?.customTitle || pinTitle || rt?.title || '';
+        }
+      }
+      renameDoneRef.current = false;
+      setRenaming(payload);
+      setRenameDraft(currentTitle);
+      if (renameTimerRef.current) clearTimeout(renameTimerRef.current);
+      renameTimerRef.current = setTimeout(() => {
+        renameInputRef.current?.focus();
+        renameInputRef.current?.select();
+      }, 20);
+    });
+    return unsub;
+  }, []);
+
+  const commitRename = (): void => {
+    if (!renaming || renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    const target = renaming;
+    const nextName = renameDraft;
+    setRenaming(null);
+    if (target.targetType === 'tab') {
+      void window.velvy.renameTab(target.id, nextName);
+    } else if (target.targetType === 'bookmark') {
+      void window.velvy.renameBookmark(target.spaceId, target.id, nextName);
+    } else {
+      void window.velvy.renamePinned(target.spaceId, target.id, nextName);
+    }
+  };
+
+  const cancelRename = (): void => {
+    renameDoneRef.current = true;
+    setRenaming(null);
+  };
+
+  useEffect(() => {
+    if (!snapshot?.draggingResize) return;
+    const onEnd = (): void => {
+      void window.velvy.endResizeDrag();
+    };
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('blur', onEnd);
+    return () => {
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('blur', onEnd);
+    };
+  }, [snapshot?.draggingResize]);
+
+  useEffect(() => {
+    if (renaming) {
+      renameDoneRef.current = true;
+      setRenaming(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot?.activeSpaceId, showBookmarks]);
+
+  const startResizeDrag = (e: React.MouseEvent, mode: 'sidebar' | 'split'): void => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    void window.velvy.beginResizeDrag(mode);
+  };
+
+  if (!snapshot) {
+    return null;
+  }
+
+  const activeSpace =
+    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+    snapshot.config.spaces[0];
+
+  if (!activeSpace) {
+    return null;
+  }
+
+  const spaceTabs = snapshot.tabs.filter((t) => t.spaceId === activeSpace.id);
+  const leftTab = spaceTabs.find((t) => t.id === snapshot.activeTabId) || null;
+  const rightTab = spaceTabs.find((t) => t.id === snapshot.splitRightTabId) || null;
+  const focusedTab = snapshot.focusedPane === 'right' && rightTab ? rightTab : leftTab;
+
+  const todayTabs = spaceTabs.filter((t) => t.kind === 'today');
+  const accent = activeSpace.accentColor || '#6366f1';
+  const shortcuts = resolveShortcuts(snapshot.config.shortcuts);
+
+  const findRuntimeTabForFavorite = (favId: string): TabInfo | undefined =>
+    spaceTabs.find((t) => t.favoriteId === favId);
+
+  const findRuntimeTabForPinned = (pinnedId: string): TabInfo | undefined =>
+    spaceTabs.find((t) => t.pinnedId === pinnedId);
+
+  const handleCopyUrl = (): void => {
+    void window.velvy.copyCurrentUrl();
+    setCopiedUrl(true);
+    if (copyUrlTimerRef.current) clearTimeout(copyUrlTimerRef.current);
+    copyUrlTimerRef.current = setTimeout(() => setCopiedUrl(false), 1200);
+  };
+
+  const renderFavoriteTile = (fav: FavoriteApp, idx: number): React.ReactNode => {
+    const rt = findRuntimeTabForFavorite(fav.id);
+    const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
+    const isMounted = Boolean(rt && !rt.isSleeping);
+    const isDragOver = dragItem?.kind === 'favorite' && dragOverId === fav.id && dragItem.id !== fav.id;
+
+    return (
+      <div
+        key={fav.id}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', fav.id);
+          setDragItem({ kind: 'favorite', id: fav.id });
+        }}
+        onDragOver={(e) => {
+          if (dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          setDragOverId(fav.id);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          if (dragOverId === fav.id) setDragOverId(null);
+        }}
+        onDrop={(e) => {
+          if (dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
+          e.preventDefault();
+          void window.velvy.reorderFavorites(activeSpace.id, dragItem.id, fav.id);
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onDragEnd={() => {
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onClick={(e) => void window.velvy.openFavorite(activeSpace.id, fav.id, e.altKey)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          void window.velvy.showTabContextMenu({
+            kind: 'favorite',
+            spaceId: activeSpace.id,
+            favoriteId: fav.id,
+            tabId: rt?.id
+          });
+        }}
+        title={`${fav.title} (${fav.url})\nClick to open • Option+Click for Split View • Drag to reorder • Right-click for options`}
+        className={`group relative flex flex-col items-center justify-center p-2 rounded-xl border transition-all cursor-pointer select-none ${
+          isDragOver
+            ? 'ring-2 ring-indigo-400 border-indigo-400/70 bg-indigo-500/15'
+            : isActive
+              ? 'bg-white/[0.11] border-white/20 shadow-sm'
+              : 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] hover:border-white/12'
+        }`}
+      >
+        {/* Status dot or clickable audio mute indicator */}
+        {rt && (rt.isAudible || rt.isMuted) ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.toggleMuteTab(rt.id);
+            }}
+            title={rt.isMuted ? 'Unmute tab' : 'Mute tab'}
+            className={`absolute top-1 left-1 p-0.5 rounded bg-[var(--velvy-pill-bg)] transition-colors ${
+              rt.isMuted ? 'text-rose-300 hover:text-rose-200' : 'text-emerald-300 hover:text-white'
+            }`}
+          >
+            {rt.isMuted ? <VolumeX className="w-2.5 h-2.5" /> : <Volume2 className="w-2.5 h-2.5" />}
+          </button>
+        ) : (
+          isMounted && (
+            <span
+              className={`absolute top-1.5 left-1.5 w-1.5 h-1.5 rounded-full ${
+                isActive ? 'bg-emerald-400' : ''
+              }`}
+              style={isActive ? undefined : { backgroundColor: accent }}
+            />
+          )
+        )}
+
+        {/* Quick hover edit / split buttons */}
+        <div className="absolute top-1 right-1 hidden group-hover:flex items-center gap-0.5 bg-[var(--velvy-pill-bg)] rounded-md p-0.5">
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.openFavorite(activeSpace.id, fav.id, true);
+            }}
+            title="Open in Split View"
+            className="p-0.5 text-white/70 hover:text-white"
+          >
+            <Columns2 className="w-2.5 h-2.5" />
+          </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.showOverlay({
+                type: 'favorite-editor',
+                spaceId: activeSpace.id,
+                favoriteId: fav.id
+              });
+            }}
+            title="Edit Favorite"
+            className="p-0.5 text-white/70 hover:text-white"
+          >
+            <Edit3 className="w-2.5 h-2.5" />
+          </button>
+        </div>
+
+        {/* Icon */}
+        <div className="w-7 h-7 rounded-lg flex items-center justify-center overflow-hidden bg-white/8 text-[11px] font-semibold text-white/90">
+          <FaviconImg
+            src={rt?.favicon || fav.iconUrl}
+            className="w-4 h-4 object-contain"
+            fallback={<span>{fav.customIcon || fav.title.slice(0, 2).toUpperCase()}</span>}
+          />
+        </div>
+
+        <span className="mt-1 text-[10px] text-white/80 truncate max-w-full leading-tight">
+          {fav.title}
+        </span>
+
+        {fav.appMode && (
+          <span className="text-[8px] text-amber-300/80 tracking-wide uppercase">IDE</span>
+        )}
+        {!fav.appMode && idx < 9 && (
+          <span className="text-[8px] text-white/30">⌘{idx + 1}</span>
+        )}
+      </div>
+    );
+  };
+
+  const renderPinnedItem = (item: PinnedItem, depth = 0): React.ReactNode => {
+    const canDragTopLevel = depth === 0;
+    const isDragOver =
+      canDragTopLevel && dragItem?.kind === 'pinned' && dragOverId === item.id && dragItem.id !== item.id;
+
+    if (item.type === 'folder') {
+      return (
+        <div
+          key={item.id}
+          onDragOver={(e) => {
+            if (!canDragTopLevel || dragItem?.kind !== 'pinned' || dragItem.id === item.id) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setDragOverId(item.id);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+            if (dragOverId === item.id) setDragOverId(null);
+          }}
+          onDrop={(e) => {
+            if (!canDragTopLevel || dragItem?.kind !== 'pinned' || dragItem.id === item.id) return;
+            e.preventDefault();
+            void window.velvy.reorderPinnedItems(activeSpace.id, dragItem.id, item.id);
+            setDragItem(null);
+            setDragOverId(null);
+          }}
+          className={`mb-0.5 ${isDragOver ? 'border-t-2 border-indigo-400' : ''}`}
+        >
+          <div
+            draggable={canDragTopLevel}
+            onDragStart={(e) => {
+              if (!canDragTopLevel) return;
+              e.dataTransfer.effectAllowed = 'move';
+              e.dataTransfer.setData('text/plain', item.id);
+              setDragItem({ kind: 'pinned', id: item.id });
+            }}
+            onDragEnd={() => {
+              setDragItem(null);
+              setDragOverId(null);
+            }}
+            className="group flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-white/[0.06] text-xs text-white/75 cursor-pointer"
+          >
+            <button
+              onClick={() => void window.velvy.togglePinnedFolder(activeSpace.id, item.id)}
+              className="flex items-center gap-1.5 flex-1 truncate text-left"
+            >
+              {item.collapsed ? (
+                <ChevronRight className="w-3.5 h-3.5 text-white/45" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-white/45" />
+              )}
+              <span className="truncate font-medium">{item.title}</span>
+            </button>
+            <button
+              onClick={() => void window.velvy.deletePinned(activeSpace.id, item.id)}
+              title="Delete folder"
+              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-white/10 text-white/45 hover:text-rose-400"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+          {!item.collapsed && (
+            <div className="pl-3 border-l border-white/10 ml-3 mt-0.5">
+              {item.children.map((child) => renderPinnedItem(child, depth + 1))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const rt = findRuntimeTabForPinned(item.id);
+    const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
+    const isRenaming = renaming?.targetType === 'pinned' && renaming.id === item.id;
+    const displayTitle = rt?.customTitle || item.customTitle || rt?.title || item.title;
+
+    return (
+      <div
+        key={item.id}
+        draggable={canDragTopLevel && !isRenaming}
+        onDragStart={(e) => {
+          if (!canDragTopLevel || isRenaming) return;
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', item.id);
+          setDragItem({ kind: 'pinned', id: item.id });
+        }}
+        onDragOver={(e) => {
+          if (!canDragTopLevel || dragItem?.kind !== 'pinned' || dragItem.id === item.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          setDragOverId(item.id);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          if (dragOverId === item.id) setDragOverId(null);
+        }}
+        onDrop={(e) => {
+          if (!canDragTopLevel || dragItem?.kind !== 'pinned' || dragItem.id === item.id) return;
+          e.preventDefault();
+          void window.velvy.reorderPinnedItems(activeSpace.id, dragItem.id, item.id);
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onDragEnd={() => {
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onClick={(e) => {
+          if (isRenaming) return;
+          void window.velvy.openPinned(activeSpace.id, item.id, e.altKey);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          void window.velvy.showTabContextMenu({
+            kind: 'pinned',
+            spaceId: activeSpace.id,
+            pinnedId: item.id,
+            tabId: rt?.id
+          });
+        }}
+        className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors ${
+          isDragOver ? 'border-t-2 border-indigo-400 ' : ''
+        }${
+          isActive
+            ? 'bg-white/[0.1] text-white font-medium'
+            : 'text-white/65 hover:bg-white/[0.055] hover:text-white'
+        }`}
+      >
+        {rt?.isLoading ? (
+          <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+        ) : rt?.isSleeping ? (
+          <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
+        ) : (
+          <FaviconImg
+            src={rt?.favicon || item.iconUrl}
+            fallback={<Pin className="w-3.5 h-3.5 text-white/40 shrink-0" />}
+          />
+        )}
+
+        {isRenaming ? (
+          <input
+            ref={renameInputRef}
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+            placeholder="Custom name (empty = auto)"
+            className="flex-1 min-w-0 bg-[var(--velvy-input)] text-white text-xs px-1.5 py-0.5 rounded border border-indigo-400/70 outline-none select-text"
+          />
+        ) : (
+          <span className={`truncate flex-1 ${rt?.isSleeping ? 'opacity-60 italic' : ''}`}>
+            {displayTitle}
+          </span>
+        )}
+
+        {!isRenaming && rt && (rt.isAudible || rt.isMuted) && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.toggleMuteTab(rt.id);
+            }}
+            title={rt.isMuted ? 'Unmute tab' : 'Mute tab'}
+            className={`p-0.5 rounded hover:bg-white/15 shrink-0 ${
+              rt.isMuted ? 'text-rose-300' : 'text-emerald-300'
+            }`}
+          >
+            {rt.isMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+          </button>
+        )}
+
+        {!isRenaming && (
+          <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+            {rt && rt.url !== item.url && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void window.velvy.resetPinnedTab(rt.id);
+                }}
+                title="Reset to pinned URL"
+                className="p-0.5 rounded hover:bg-white/15 text-white/60 hover:text-white"
+              >
+                <RotateCw className="w-3 h-3" />
+              </button>
+            )}
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void window.velvy.deletePinned(activeSpace.id, item.id);
+              }}
+              title="Unpin"
+              className="p-0.5 rounded hover:bg-white/15 text-white/60 hover:text-rose-400"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderTodayTab = (tab: TabInfo): React.ReactNode => {
+    const isLeft = tab.id === snapshot.activeTabId;
+    const isRight = tab.id === snapshot.splitRightTabId;
+    const isActive = isLeft || isRight;
+    const isRenaming = renaming?.targetType === 'tab' && renaming.id === tab.id;
+    const displayTitle = tab.customTitle || tab.title || getDisplayHost(tab.url);
+    const isDragOver = dragItem?.kind === 'today' && dragOverId === tab.id && dragItem.id !== tab.id;
+
+    return (
+      <div
+        key={tab.id}
+        draggable={!isRenaming}
+        onDragStart={(e) => {
+          if (isRenaming) return;
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', tab.id);
+          setDragItem({ kind: 'today', id: tab.id });
+        }}
+        onDragOver={(e) => {
+          if (dragItem?.kind !== 'today' || dragItem.id === tab.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          setDragOverId(tab.id);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+          if (dragOverId === tab.id) setDragOverId(null);
+        }}
+        onDrop={(e) => {
+          if (dragItem?.kind !== 'today' || dragItem.id === tab.id) return;
+          e.preventDefault();
+          void window.velvy.reorderTodayTabs(tab.spaceId, dragItem.id, tab.id);
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onDragEnd={() => {
+          setDragItem(null);
+          setDragOverId(null);
+        }}
+        onClick={(e) => {
+          if (isRenaming) return;
+          if (e.altKey) {
+            void window.velvy.openSplitView(tab.id);
+          } else {
+            void window.velvy.activateTab(tab.id);
+          }
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1 && !isRenaming) {
+            e.preventDefault();
+            void window.velvy.closeTab(tab.id);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          void window.velvy.showTabContextMenu({
+            kind: 'today',
+            spaceId: tab.spaceId,
+            tabId: tab.id
+          });
+        }}
+        className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors ${
+          isDragOver ? 'border-t-2 border-indigo-400 ' : ''
+        }${
+          isActive
+            ? 'bg-white/[0.1] text-white font-medium'
+            : 'text-white/60 hover:bg-white/[0.055] hover:text-white'
+        }`}
+      >
+        {tab.isLoading ? (
+          <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+        ) : tab.isSleeping ? (
+          <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
+        ) : (
+          <FaviconImg
+            src={tab.favicon}
+            fallback={<Globe className="w-3.5 h-3.5 text-white/40 shrink-0" />}
+          />
+        )}
+
+        {isRenaming ? (
+          <input
+            ref={renameInputRef}
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+            placeholder="Custom name (empty = auto)"
+            className="flex-1 min-w-0 bg-[var(--velvy-input)] text-white text-xs px-1.5 py-0.5 rounded border border-indigo-400/70 outline-none select-text"
+          />
+        ) : (
+          <span className={`truncate flex-1 ${tab.isSleeping ? 'opacity-55 italic' : ''}`}>
+            {displayTitle}
+          </span>
+        )}
+
+        {!isRenaming && (tab.isAudible || tab.isMuted) && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.toggleMuteTab(tab.id);
+            }}
+            title={tab.isMuted ? 'Unmute tab' : 'Mute tab'}
+            className={`p-0.5 rounded hover:bg-white/15 shrink-0 ${
+              tab.isMuted ? 'text-rose-300' : 'text-emerald-300'
+            }`}
+          >
+            {tab.isMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+          </button>
+        )}
+
+        {!isRenaming && tab.appMode && (
+          <span className="text-[9px] px-1 rounded bg-amber-500/20 text-amber-300 shrink-0">
+            IDE
+          </span>
+        )}
+        {!isRenaming && isRight && (
+          <span className="text-[9px] px-1 rounded bg-indigo-500/25 text-indigo-200 shrink-0">
+            R
+          </span>
+        )}
+
+        {!isRenaming && (
+          <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+            {!tab.isSleeping && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void window.velvy.sleepTab(tab.id);
+                }}
+                title="Sleep tab to free RAM"
+                className="p-0.5 rounded hover:bg-white/15 text-white/55 hover:text-amber-300"
+              >
+                <Moon className="w-3 h-3" />
+              </button>
+            )}
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void window.velvy.closeTab(tab.id);
+              }}
+              title="Close Tab"
+              className="p-0.5 rounded hover:bg-white/15 text-white/55 hover:text-rose-400"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const isLight = snapshot.resolvedTheme === 'light';
+
+  return (
+    <div
+      className="h-full w-full flex flex-col relative overflow-hidden"
+      style={{
+        background: isLight
+          ? `linear-gradient(160deg, ${accent}1a 0%, rgba(244,246,251,0.97) 34%, rgba(238,241,248,0.99) 100%)`
+          : `linear-gradient(160deg, ${accent}16 0%, rgba(9,10,14,0.97) 34%, rgba(5,6,9,0.99) 100%)`
+      }}
+    >
+      {/* Main Row: Smoothly Animated Sidebar + Bezel-less Content Frame */}
+      <div className="flex-1 flex min-h-0 w-full overflow-hidden">
+        <aside
+          style={{
+            width: `${snapshot.sidebarWidth}px`,
+            marginLeft: snapshot.sidebarCollapsed ? `-${snapshot.sidebarWidth}px` : '0px',
+            opacity: snapshot.sidebarCollapsed ? 0 : 1,
+            transition:
+              snapshot.draggingResize === 'sidebar'
+                ? 'none'
+                : 'margin-left 190ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out',
+            pointerEvents: snapshot.sidebarCollapsed ? 'none' : 'auto'
+          }}
+          className="relative h-full flex flex-col shrink-0 select-none border-r border-white/[0.07] bg-[var(--velvy-sidebar)] will-change-[margin-left,opacity]"
+        >
+              {/* Top Window Drag Strip + Traffic Light Clearance + Nav Controls */}
+              <div className="app-drag h-[42px] flex items-center justify-between pl-[76px] pr-2.5 shrink-0">
+                <div className="app-no-drag flex items-center gap-0.5">
+                  <button
+                    onClick={() => void window.velvy.toggleSidebar()}
+                    title={`Collapse Sidebar (${formatShortcutDisplay(shortcuts.toggleSidebar)})`}
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white transition-colors"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="app-no-drag flex items-center gap-0.5">
+                  <button
+                    onClick={() => void window.velvy.goBack()}
+                    disabled={!focusedTab?.canGoBack}
+                    title="Back (⌘[)"
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white disabled:opacity-25"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => void window.velvy.goForward()}
+                    disabled={!focusedTab?.canGoForward}
+                    title="Forward (⌘])"
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white disabled:opacity-25"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={(e) => void window.velvy.reloadTab(undefined, e.shiftKey)}
+                    title="Reload (⌘R • Shift+Click Hard Reload)"
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white"
+                  >
+                    <RotateCw
+                      className={`w-3.5 h-3.5 ${focusedTab?.isLoading ? 'animate-spin text-indigo-300' : ''}`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* Arc-Style Address / URL Pill */}
+              <div className="px-2.5 pb-2 shrink-0">
+                <div className="flex items-center gap-1 rounded-xl bg-white/[0.04] hover:bg-white/[0.075] border border-white/[0.07] px-2.5 py-1.5 transition-colors">
+                  <button
+                    onClick={() =>
+                      void window.velvy.showOverlay({
+                        type: 'command-bar',
+                        initialQuery: focusedTab?.url || '',
+                        target: 'current-tab'
+                      })
+                    }
+                    className="flex items-center gap-1.5 flex-1 min-w-0 text-left text-xs text-white/80"
+                    title={focusedTab?.url || 'Open URL (⌘L)'}
+                  >
+                    {focusedTab?.url.startsWith('https://') ? (
+                      <Lock className="w-3 h-3 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Globe className="w-3 h-3 text-white/40 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {focusedTab ? getDisplayHost(focusedTab.url) : 'Search or enter URL…'}
+                    </span>
+                  </button>
+
+                  {focusedTab &&
+                    (focusedTab.url.startsWith('http://') ||
+                      focusedTab.url.startsWith('https://')) &&
+                    (() => {
+                      const hostname = normalizeBlockerHost(focusedTab.url);
+                      if (!hostname || isInternalOrLocalHostname(hostname)) return null;
+                      const adBlocker = snapshot.config.adBlocker;
+                      const pausedOnHost = adBlocker.disabledHosts.includes(hostname);
+                      const blocked = focusedTab.blockedCount ?? 0;
+                      const isOff = !adBlocker.enabled || pausedOnHost;
+                      return (
+                        <button
+                          onClick={() => void window.velvy.showAdBlockerMenu()}
+                          title={
+                            !adBlocker.enabled
+                              ? 'Built-in Ad Blocker is Off (Extension Mode) — Click to manage'
+                              : pausedOnHost
+                                ? `Ad Blocker paused on ${hostname} — Click to resume`
+                                : `Ad & Tracker Blocker active on ${hostname} (${blocked} blocked) — Click to toggle`
+                          }
+                          className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded-md hover:bg-white/15 shrink-0 transition-colors ${
+                            !adBlocker.enabled
+                              ? 'text-white/30 hover:text-white/70'
+                              : pausedOnHost
+                                ? 'text-amber-300/80 hover:text-amber-200'
+                                : blocked > 0
+                                  ? 'text-emerald-300 hover:text-emerald-200'
+                                  : 'text-white/50 hover:text-white'
+                          }`}
+                        >
+                          {isOff ? (
+                            <ShieldOff className="w-3 h-3" />
+                          ) : (
+                            <Shield className="w-3 h-3" />
+                          )}
+                          {!isOff && blocked > 0 && (
+                            <span className="text-[9px] font-mono leading-none">
+                              {blocked > 99 ? '99+' : blocked}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })()}
+
+                  {focusedTab &&
+                    (focusedTab.url.startsWith('http://') ||
+                      focusedTab.url.startsWith('https://')) &&
+                    (() => {
+                      const host = getDisplayHost(focusedTab.url).toLowerCase();
+                      const matchCount = snapshot.savedPasswords.filter(
+                        (p) => p.host === host
+                      ).length;
+                      if (matchCount === 0 && !focusedTab.hasPasswordForm) return null;
+                      return (
+                        <button
+                          onClick={() => void window.velvy.showPasswordMenu()}
+                          title={
+                            matchCount > 0
+                              ? `${matchCount} saved ${matchCount === 1 ? 'login' : 'logins'} for ${host} (⌘⇧\\ to autofill)`
+                              : `Save login for ${host}`
+                          }
+                          className={`p-1 rounded-md hover:bg-white/15 shrink-0 transition-colors ${
+                            matchCount > 0
+                              ? 'text-emerald-300 hover:text-emerald-200'
+                              : 'text-white/50 hover:text-white'
+                          }`}
+                        >
+                          <KeyRound className="w-3 h-3" />
+                        </button>
+                      );
+                    })()}
+
+                  {focusedTab && (
+                    <button
+                      onClick={handleCopyUrl}
+                      title="Copy URL (⌘⇧C)"
+                      className="p-1 rounded-md hover:bg-white/15 text-white/50 hover:text-white shrink-0"
+                    >
+                      {copiedUrl ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {/* Active Tab Status Bar: IDE Mode toggle + Split View + DevTools + Extensions Strip */}
+                <div className="mt-1.5 flex items-center justify-between gap-1 px-0.5">
+                  <div className="flex items-center gap-1 min-w-0">
+                    {focusedTab && (
+                      <button
+                        onClick={() => void window.velvy.toggleAppMode(focusedTab.id)}
+                        title={
+                          focusedTab.appMode
+                            ? 'IDE Shortcut Passthrough ON: Cmd+W/P/F/K go to app. Use Cmd+Opt+... for Velvy. Click to disable.'
+                            : 'Normal Browser Shortcuts. Click to enable IDE Shortcut Passthrough for code-server.'
+                        }
+                        className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium border transition-colors shrink-0 ${
+                          focusedTab.appMode
+                            ? 'bg-amber-500/20 border-amber-400/35 text-amber-200'
+                            : 'bg-white/[0.04] border-white/10 text-white/50 hover:text-white/80'
+                        }`}
+                      >
+                        <Terminal className="w-2.5 h-2.5" />
+                        <span>{focusedTab.appMode ? 'IDE' : 'Std'}</span>
+                      </button>
+                    )}
+                    <button
+                      onClick={() => {
+                        if (rightTab) {
+                          void window.velvy.closeSplitView();
+                        } else {
+                          void window.velvy.showOverlay({
+                            type: 'command-bar',
+                            initialQuery: '',
+                            target: 'split-right'
+                          });
+                        }
+                      }}
+                      title={rightTab ? 'Close Split View (⌘⌥D)' : 'Open Split View (⌘⇧D / ⌘⌥D)'}
+                      className={`p-1 rounded-md transition-colors ${
+                        rightTab
+                          ? 'bg-indigo-500/25 text-indigo-200'
+                          : 'hover:bg-white/10 text-white/55 hover:text-white'
+                      }`}
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => void window.velvy.openDevTools()}
+                      title={`Toggle Chrome DevTools (${formatShortcutDisplay(shortcuts.toggleDevTools)})`}
+                      className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white"
+                    >
+                      <Wrench className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Chrome Extensions <browser-action-list> + Bookmarks + Extensions */}
+                  <div className="flex items-center gap-1 min-w-0">
+                    <browser-action-list
+                      key={snapshot.activePartition}
+                      partition={snapshot.activePartition}
+                      tab={
+                        snapshot.activeWebContentsId
+                          ? String(snapshot.activeWebContentsId)
+                          : undefined
+                      }
+                      alignment="bottom left"
+                    />
+                    <button
+                      onClick={() => setShowBookmarks((v) => !v)}
+                      title={showBookmarks ? 'Back to Tabs' : 'Bookmarks'}
+                      className={`p-1 rounded-md transition-colors shrink-0 ${
+                        showBookmarks
+                          ? 'bg-indigo-500/25 text-indigo-200'
+                          : 'hover:bg-white/10 text-white/55 hover:text-white'
+                      }`}
+                    >
+                      <Bookmark className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={() => void window.velvy.showOverlay({ type: 'extensions' })}
+                      title={`Manage & Install Chrome Extensions (${formatShortcutDisplay(shortcuts.openExtensions)})`}
+                      className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white shrink-0"
+                    >
+                      <Puzzle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Scrollable Sidebar Body: Either Bookmarks View OR Favorites + Pinned + Today */}
+              <div className="flex-1 overflow-y-auto velvy-scroll px-2.5 pb-2 space-y-3">
+                {showBookmarks ? (
+                  <div className="space-y-2.5 pt-0.5">
+                    <div className="flex items-center justify-between px-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white/90">
+                        <Bookmark className="w-3.5 h-3.5 text-indigo-300" />
+                        <span>Bookmarks</span>
+                        <span className="text-[10px] font-normal text-white/40">
+                          ({activeSpace.bookmarks.length})
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => setShowBookmarks(false)}
+                        title="Back to Pages"
+                        className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-white/65 hover:text-white transition-colors"
+                      >
+                        Done
+                      </button>
+                    </div>
+
+                    {/* Quick Filter */}
+                    <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08]">
+                      <Search className="w-3 h-3 text-white/40 shrink-0" />
+                      <input
+                        value={bookmarkFilter}
+                        onChange={(e) => setBookmarkFilter(e.target.value)}
+                        placeholder={`Filter ${activeSpace.name} bookmarks…`}
+                        className="flex-1 min-w-0 bg-transparent text-[11px] text-white placeholder-white/35 outline-none select-text"
+                      />
+                      {bookmarkFilter && (
+                        <button
+                          onClick={() => setBookmarkFilter('')}
+                          className="text-white/40 hover:text-white"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Quick Save Current Tab */}
+                    {focusedTab && (
+                      <button
+                        onClick={() =>
+                          void window.velvy.addBookmark(activeSpace.id, {
+                            title: focusedTab.customTitle || focusedTab.title || focusedTab.url,
+                            url: focusedTab.url,
+                            iconUrl: focusedTab.favicon
+                          })
+                        }
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          Bookmark &ldquo;{focusedTab.customTitle || focusedTab.title}&rdquo;
+                        </span>
+                      </button>
+                    )}
+
+                    {/* Bookmark Items */}
+                    <div className="space-y-0.5">
+                      {(() => {
+                        const q = bookmarkFilter.trim().toLowerCase();
+                        const filtered = activeSpace.bookmarks.filter(
+                          (b: BookmarkEntry) =>
+                            !q ||
+                            b.title.toLowerCase().includes(q) ||
+                            b.url.toLowerCase().includes(q)
+                        );
+                        if (filtered.length === 0) {
+                          return (
+                            <div className="px-2 py-6 text-center text-[11px] text-white/40">
+                              {activeSpace.bookmarks.length === 0
+                                ? 'No bookmarks in this Space yet. Right-click any tab and click "Save to Bookmarks".'
+                                : 'No bookmarks match your filter.'}
+                            </div>
+                          );
+                        }
+                        return filtered.map((bm: BookmarkEntry) => {
+                          const isRenamingBm =
+                            renaming?.targetType === 'bookmark' && renaming.id === bm.id;
+                          const canDragBm = !q && !isRenamingBm;
+                          const isDragOverBm =
+                            canDragBm &&
+                            dragItem?.kind === 'bookmark' &&
+                            dragOverId === bm.id &&
+                            dragItem.id !== bm.id;
+                          return (
+                            <div
+                              key={bm.id}
+                              draggable={canDragBm}
+                              onDragStart={(e) => {
+                                if (!canDragBm) return;
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', bm.id);
+                                setDragItem({ kind: 'bookmark', id: bm.id });
+                              }}
+                              onDragOver={(e) => {
+                                if (!canDragBm || dragItem?.kind !== 'bookmark' || dragItem.id === bm.id)
+                                  return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                setDragOverId(bm.id);
+                              }}
+                              onDragLeave={(e) => {
+                                if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                                if (dragOverId === bm.id) setDragOverId(null);
+                              }}
+                              onDrop={(e) => {
+                                if (!canDragBm || dragItem?.kind !== 'bookmark' || dragItem.id === bm.id)
+                                  return;
+                                e.preventDefault();
+                                void window.velvy.reorderBookmarks(
+                                  activeSpace.id,
+                                  dragItem.id,
+                                  bm.id
+                                );
+                                setDragItem(null);
+                                setDragOverId(null);
+                              }}
+                              onDragEnd={() => {
+                                setDragItem(null);
+                                setDragOverId(null);
+                              }}
+                              onClick={(e) => {
+                                if (isRenamingBm) return;
+                                const target = e.altKey
+                                  ? 'split-right'
+                                  : e.metaKey && !e.shiftKey
+                                    ? 'background-tab'
+                                    : 'new-tab';
+                                void window.velvy.openUrl(bm.url, target);
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                void window.velvy.showBookmarkContextMenu(activeSpace.id, bm.id);
+                              }}
+                              title={`${bm.title}\n${bm.url}\nClick to open • Option+Click for Split View • Drag to reorder • Right-click for options`}
+                              className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs text-white/75 hover:bg-white/[0.06] hover:text-white cursor-pointer transition-colors ${
+                                isDragOverBm ? 'border-t-2 border-indigo-400' : ''
+                              }`}
+                            >
+                              <FaviconImg
+                                src={bm.iconUrl}
+                                fallback={<Bookmark className="w-3.5 h-3.5 text-white/40 shrink-0" />}
+                              />
+                              {isRenamingBm ? (
+                                <input
+                                  ref={renameInputRef}
+                                  value={renameDraft}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onBlur={commitRename}
+                                  onKeyDown={(e) => {
+                                    e.stopPropagation();
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitRename();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      cancelRename();
+                                    }
+                                  }}
+                                  className="flex-1 min-w-0 bg-[var(--velvy-input)] text-white text-xs px-1.5 py-0.5 rounded border border-indigo-400/70 outline-none select-text"
+                                />
+                              ) : (
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate leading-tight">{bm.title}</div>
+                                  <div className="text-[10px] text-white/35 truncate leading-tight mt-0.5">
+                                    {getDisplayHost(bm.url)}
+                                  </div>
+                                </div>
+                              )}
+                              {!isRenamingBm && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void window.velvy.deleteBookmark(activeSpace.id, bm.id);
+                                  }}
+                                  title="Delete Bookmark"
+                                  className="hidden group-hover:flex p-0.5 rounded hover:bg-white/15 text-white/50 hover:text-rose-400 shrink-0"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                {/* Space Header */}
+                <div className="flex items-center justify-between px-1 pt-0.5">
+                  <button
+                    onClick={() =>
+                      void window.velvy.showOverlay({
+                        type: 'space-editor',
+                        spaceId: activeSpace.id
+                      })
+                    }
+                    className="flex items-center gap-1.5 text-xs font-semibold text-white/85 hover:text-white"
+                    title="Edit Space"
+                  >
+                    <span>{activeSpace.icon}</span>
+                    <span>{activeSpace.name}</span>
+                  </button>
+                  <button
+                    onClick={() =>
+                      void window.velvy.showOverlay({
+                        type: 'favorite-editor',
+                        spaceId: activeSpace.id,
+                        initialUrl: focusedTab?.url,
+                        initialTitle: focusedTab?.title
+                      })
+                    }
+                    title="Add Favorite App"
+                    className="p-1 rounded-md hover:bg-white/10 text-white/45 hover:text-white"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Favorites Grid (Arc Top Tiles) */}
+                {activeSpace.favorites.length > 0 && (
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {activeSpace.favorites.map((fav, idx) => renderFavoriteTile(fav, idx))}
+                  </div>
+                )}
+
+                {/* Active Split View Control Strip */}
+                {leftTab && rightTab && (
+                  <div className="rounded-xl bg-indigo-500/15 border border-indigo-400/25 p-2 text-[11px]">
+                    <div className="flex items-center justify-between text-indigo-200 font-medium mb-1">
+                      <span className="flex items-center gap-1">
+                        <Columns2 className="w-3 h-3" /> Split View
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => void window.velvy.swapSplitPanes()}
+                          title="Swap Left & Right Panes"
+                          className="p-0.5 rounded hover:bg-white/15"
+                        >
+                          <ArrowLeftRight className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={() => void window.velvy.closeSplitView('right')}
+                          title="Close Split View"
+                          className="p-0.5 rounded hover:bg-white/15"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      <button
+                        onClick={() => void window.velvy.focusPane('left')}
+                        className={`px-1.5 py-1 rounded truncate text-left ${
+                          snapshot.focusedPane === 'left'
+                            ? 'bg-white/20 text-white'
+                            : 'bg-[var(--velvy-inset-tint)] text-white/65'
+                        }`}
+                      >
+                        L: {leftTab.customTitle || leftTab.title}
+                      </button>
+                      <button
+                        onClick={() => void window.velvy.focusPane('right')}
+                        className={`px-1.5 py-1 rounded truncate text-left ${
+                          snapshot.focusedPane === 'right'
+                            ? 'bg-white/20 text-white'
+                            : 'bg-[var(--velvy-inset-tint)] text-white/65'
+                        }`}
+                      >
+                        R: {rightTab.customTitle || rightTab.title}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Pinned Tabs & Folders */}
+                <div>
+                  <div className="flex items-center justify-between px-1 mb-1">
+                    <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
+                      Pinned
+                    </span>
+                    <button
+                      onClick={() => {
+                        const name = `Folder ${activeSpace.pinned.length + 1}`;
+                        void window.velvy.createPinnedFolder(activeSpace.id, name);
+                      }}
+                      title="New Pinned Folder"
+                      className="p-0.5 rounded hover:bg-white/10 text-white/40 hover:text-white"
+                    >
+                      <FolderPlus className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <div className="space-y-0.5">
+                    {activeSpace.pinned.map((item) => renderPinnedItem(item))}
+                  </div>
+                </div>
+
+                {/* Divider + New Tab + Today Tabs */}
+                <div className="pt-1 border-t border-white/10">
+                  <div className="flex items-center justify-between px-1 mb-1.5">
+                    <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
+                      Today
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {snapshot.canReopenClosedTab && (
+                        <button
+                          onClick={() => void window.velvy.reopenClosedTab(activeSpace.id)}
+                          title={`Reopen Closed Tab (${formatShortcutDisplay(shortcuts.reopenClosedTab)})`}
+                          className="text-[10px] text-white/45 hover:text-indigo-300 flex items-center gap-0.5"
+                        >
+                          <Undo2 className="w-2.5 h-2.5" /> Reopen
+                        </button>
+                      )}
+                      {todayTabs.length > 0 && (
+                        <button
+                          onClick={() => void window.velvy.clearTodayTabs(activeSpace.id)}
+                          title="Clear inactive Today tabs"
+                          className="text-[10px] text-white/40 hover:text-white/80 flex items-center gap-0.5"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" /> Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={() =>
+                      void window.velvy.showOverlay({
+                        type: 'command-bar',
+                        initialQuery: '',
+                        target: 'new-tab'
+                      })
+                    }
+                    className="w-full flex items-center gap-2 px-2 py-1.5 mb-1 rounded-lg text-xs text-white/65 hover:text-white hover:bg-white/[0.08] transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>New Tab</span>
+                    <kbd className="ml-auto text-[10px] text-white/35">
+                      {formatShortcutDisplay(shortcuts.commandBar)}
+                    </kbd>
+                  </button>
+
+                  <div className="space-y-0.5">{todayTabs.map((t) => renderTodayTab(t))}</div>
+                </div>
+                  </>
+                )}
+              </div>
+
+              {/* Downloads Drawer (for sftpgo & files) */}
+              <DownloadsDrawer downloads={snapshot.downloads} />
+
+              {/* Bottom Space Switcher & Settings Footer */}
+              <div className="h-[42px] px-2.5 border-t border-white/[0.07] flex items-center justify-between shrink-0 bg-[var(--velvy-chrome-bar)]">
+                <div className="flex items-center gap-1 overflow-x-auto velvy-scroll py-1">
+                  {snapshot.config.spaces.map((sp) => {
+                    const active = sp.id === activeSpace.id;
+                    return (
+                      <button
+                        key={sp.id}
+                        onClick={() => void window.velvy.switchSpace(sp.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          void window.velvy.showOverlay({
+                            type: 'space-editor',
+                            spaceId: sp.id
+                          });
+                        }}
+                        title={`${sp.name}${sp.isolatedSession ? ' (Isolated session)' : ' (Shared session)'}\nRight-click to edit`}
+                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-all shrink-0 ${
+                          active
+                            ? 'bg-white/18 ring-1 ring-white/30 scale-105'
+                            : 'opacity-55 hover:opacity-100 hover:bg-white/10'
+                        }`}
+                      >
+                        {sp.icon}
+                      </button>
+                    );
+                  })}
+                  <button
+                    onClick={() => void window.velvy.showOverlay({ type: 'space-editor' })}
+                    title="Create Space"
+                    className="w-7 h-7 rounded-lg flex items-center justify-center text-white/45 hover:text-white hover:bg-white/10 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    onClick={() => void window.velvy.showOverlay({ type: 'shortcuts' })}
+                    title="Keyboard Shortcuts"
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => void window.velvy.showOverlay({ type: 'settings' })}
+                    title="Settings & Trusted Certs (⌘,)"
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              {/* Draggable Sidebar Resize Handle (flush on right edge, zero bezel gap) */}
+              <div
+                onMouseDown={(e) => startResizeDrag(e, 'sidebar')}
+                title="Drag to resize sidebar"
+                className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-400/50 transition-colors z-30"
+              />
+        </aside>
+
+        {/* Bezel-less Full-Bleed Content Viewport */}
+        <main className="flex-1 h-full min-w-0 relative">
+          <div className="w-full h-full overflow-hidden relative bg-[var(--velvy-canvas)]">
+            {!leftTab && !rightTab && <WelcomeCanvas activeSpace={activeSpace} />}
+
+            {/* Split View Center Divider Handle (visible in the 4px seam between left & right views) */}
+            {leftTab && rightTab && (
+              <div
+                onMouseDown={(e) => startResizeDrag(e, 'split')}
+                title="Drag to resize Split View panes"
+                style={{ left: `calc(${snapshot.splitRatio * 100}% - 2px)` }}
+                className="absolute top-0 bottom-0 w-1 cursor-col-resize flex items-center justify-center group z-20 bg-white/10 hover:bg-indigo-400 transition-colors"
+              />
+            )}
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+};

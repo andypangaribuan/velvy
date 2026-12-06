@@ -1,0 +1,141 @@
+# Internal Applications, Privacy & Configuration — Velvy Browser
+
+Velvy is engineered for daily personal use with internal self-hosted services (`code-server`, `sftpgo`, Grafana, Portainer, Proxmox, Authentik, reverse-proxied homelab apps) alongside everyday web browsing.
+
+---
+
+## 1. `code-server` & IDE Shortcut Passthrough Mode (`appMode`)
+
+Standard browsers break web-based IDEs because macOS accelerators hijack `Cmd+W` (closing your editor tab), `Cmd+P`, `Cmd+Shift+P`, `Cmd+K`, `Cmd+F`, `Cmd+B`, and `Cmd+.` (Quick Fix).
+
+Velvy solves this in [`src/main/shortcut-manager.ts`](../src/main/shortcut-manager.ts) and [`src/main/index.ts`](../src/main/index.ts):
+- The native macOS Application Menu omits global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, `Cmd+T`, and `Cmd+.` accelerators.
+- All browser shortcuts are routed through `webContents.on('before-input-event')` using physical `input.code` matching so macOS `Option+<key>` dead/remapped characters resolve reliably.
+- When a tab has **`appMode: true`** ("IDE Mode"):
+  - Standard `Cmd+W`, `Cmd+P`, `Cmd+Shift+P`, `Cmd+K`, `Cmd+F`, `Cmd+B`, `Cmd+L`, `Cmd+T`, `Cmd+R`, and `Cmd+.` pass **100% untouched** to `code-server`.
+  - Velvy controls remain available via `⌃Tab` / `⌃⇧Tab` (Space Page Switcher HUD) and `Cmd+Option+<key>` chords (`⌘⌥.` collapse/expand sidebar, `⌘⌥T` / `⌘⌥L` Command Bar, `⌘⌥W` close tab, `⌘⌥R` reload, `⌘⌥F` find, `⌘⌥D` split view, `⌘⌥A` toggle IDE Mode, `⌘⌥E` extensions, `⌘⌥I` DevTools, `⌘⌥1..9` Favorites, `⌘⌥←/→` Spaces).
+  - Outside IDE Mode (Normal Mode and Shell/Overlay), plain `⌘.` collapses/expands the sidebar directly.
+- **Auto-Activation**: Any URL matching `defaultAppModePatterns` in `config.json` (default: `["code-server", "vscode", ":8080", ":8443/code"]`) or any Favorite with `appMode: true` enables IDE Mode automatically.
+- **Keep-Alive**: Favorites default to `keepAlive: true`, preserving WebSocket connections and integrated terminals when switching tabs or Spaces.
+
+---
+
+## 2. `sftpgo` & Safe File Downloads
+
+- Native macOS file pickers for multi-file uploads work natively in Chromium.
+- [`src/main/download-manager.ts`](../src/main/download-manager.ts) hooks `will-download` on every Space session, auto-saves deduplicated files into `~/Downloads` without blocking Save-As modals, and drives the sidebar **Downloads Drawer** (determinate/indeterminate progress, Cancel, Open, Reveal in Finder).
+- `sanitizeDownloadFilename()` strips path traversal (`../`), leading dots (`.zshrc`, `.`, `..`), ASCII control chars, Unicode BiDi spoofing overrides (`\u202A–\u202E`, `\u2066–\u2069`), and over-long stems (`<= 180` chars), releases finished `DownloadItem` handles on `'done'`, and bounds retained completed entries to 50.
+
+---
+
+## 3. Self-Signed TLS / Internal CA Certificates
+
+Managed by [`src/main/cert-manager.ts`](../src/main/cert-manager.ts):
+- Intercepts Chromium's `certificate-error` event on internal HTTPS services (`*.local`, `*.internal`, `*.ts.net`, LAN IPs).
+- Displays a Layer 3 modal with **Host**, **TLS Error**, **Subject**, **Issuer**, **Valid Until**, and **SHA-256 Fingerprint**.
+- Options: **Trust Permanently** (pins `{ host, fingerprint, ... }` in `config.json`), **Trust This Session** (memory-only), or **Cancel**.
+- **Fingerprint Rotation Protection**: If a previously trusted host presents a *different* SHA-256 fingerprint, Velvy refuses auto-trust and displays a prominent red rotation warning before accepting the new certificate.
+
+---
+
+## 4. HTTP Basic Auth & Internal SSO Popups
+
+- **HTTP Basic Auth**: Reverse-proxied services triggering Electron's `login` event open a Layer 3 modal with optional **macOS Keychain persistence** (encrypted asynchronously via Electron `safeStorage` into `~/.config/velvy/credentials.enc.json`, mode `0o600`).
+- **SSO / OAuth Popups**: `setWindowOpenHandler` opens popup windows (`width=/height=` features, `new-window`, or opener `about:blank` popups) sharing the Space session partition so Authentik, Authelia, Keycloak, GitHub, and Google OAuth flows complete cleanly via `window.opener`. Child popups inherit navigation & external-protocol hardening via `did-create-window`.
+
+---
+
+## 5. Site Permissions & Private Network Access (PNA)
+
+Managed by [`src/main/cert-manager.ts`](../src/main/cert-manager.ts):
+- **Auto-Allowed Safe Capabilities**: `fullscreen`, `clipboard-sanitized-write`, `mediaKeySystem`, and `pointerLock`.
+- **Private Network Access (`local-network`, `local-network-access`, `loopback-network`)**: Auto-allowed **only** for internal/local/LAN origins (`isInternalOrLocalHostname()`) and `chrome-extension://` so `code-server`, Grafana, and homelab apps work effortlessly while public internet sites cannot silently probe `localhost` or LAN services without explicit user consent.
+- **Interactive Per-Host Prompts**: `media` (Camera/Microphone with coalesced `mediaTypes` union), `display-capture` (macOS ScreenCaptureKit), `notifications`, `clipboard-read`, `geolocation`, public-origin `local-network`, and `openExternal`.
+- **Strict `"Allow Once"` & External Protocol Protection**: `"Allow Once"` grants only the current prompt (never elevates to session-wide permission). `openExternal` prompts (`mailto:`, `tel:`, `vscode:`, `cursor:`, `slack:`, `zoommtg:`, `sftp:`, `ssh:`, etc.) display the exact target URL and scheme badge, never coalesce distinct URLs, and never persist blanket `"Always Allow"` rules.
+
+---
+
+## 6. Built-in Ad & Tracker Blocker (`@ghostery/adblocker`)
+
+Managed by [`src/main/ad-blocker.ts`](../src/main/ad-blocker.ts):
+- Blocks network ad/tracker requests using EasyList + EasyPrivacy (`ads-and-trackers` default, or `ads-only`) plus optional cosmetic CSS (`insertCSS`) with zero preload scripts.
+- Automatically bypasses all `localhost`, loopback, RFC 1918/4193/6598 (LAN/Tailscale/IPv6/IPv4-mapped IPv6), single-label intranet hostnames, Chrome extensions, and Chrome Web Store infrastructure.
+- Caches serialized binary filter engines locally at `~/.config/velvy/adblocker-engine-<mode>.bin` (`0o600`) with 7-day background refresh.
+- Disabling globally detaches `ses.webRequest.onBeforeRequest(null)` on every Space session so Chrome Web Store blockers (`uBlock Origin`) run cleanly with zero conflict.
+
+---
+
+## 7. Local Password Vault (`⌘⇧\`)
+
+Managed by [`src/main/password-store.ts`](../src/main/password-store.ts) and [`src/main/password-autofill.ts`](../src/main/password-autofill.ts):
+- Stored locally at `~/.config/velvy/passwords.enc.json` (`0o600`, atomic temp+rename) encrypted via Electron's async `safeStorage` (macOS Keychain). Never synced to any cloud.
+- **Lazy On-Demand Unlock**: Never accesses macOS Keychain during startup; unlocks only when the user unlocks the vault, autofills, reveals, copies, or saves a login (and can be re-locked anytime).
+- **Strict Matching & Anti-Downgrade**: Enforces exact `host[:port]` equality and blocks HTTPS → HTTP credential downgrade. Isolated-world (`991`) autofill re-verifies `window.location.host` and `window.location.protocol === 'https:'` right before filling, supports open Shadow DOM forms, and skips navbar search inputs.
+- **Concealed Clipboard Copy**: Copies passwords atomically using Electron 45's `clipboard.write([new ClipboardItem(...)])` with macOS `org.nspasteboard.ConcealedType` + `org.nspasteboard.TransientType` markers and auto-clears the clipboard after 30 seconds (or window close) if unchanged.
+
+---
+
+## 8. Session Restore, Auto-Sleep, Space Routing & `config.json`
+
+- **Sleep-on-Relaunch Session Restore**: Open **Today** and **Pinned** tabs across all Spaces save to `sessionRestore` and restore on launch in sleeping state (`isSleeping: true`, zero views mounted) until clicked or selected via `⌃Tab`.
+- **Favorites Stay Closed**: **Favorite** apps are excluded from `sessionRestore` and stay closed on launch until explicitly opened (`⌘1`–`⌘9` or click).
+- **Configurable Idle Auto-Sleep (`autoSleepMinutes`)**: Defaults to `10` minutes (`0` disables). Sleeps idle background Today tabs only; Pinned, Favorites, `keepAlive`, audible, and visible panes never auto-sleep.
+- **Space Auto-Routing (`spaceRoutingRules`)**: Matches host-only wildcards (`*.internal` — checked strictly against host/hostname, never query strings), URL/path wildcards (`https://github.com/myorg/*`), or substrings to route links into their target Space.
+- **Persistent Page Element Removal (`pageModifications`)**: Right-click any page → **Remove an Element…** launches an isolated Shadow DOM (`992`) picker (`↑`/`↓` parent/child, `Esc` cancel). Sanitized selectors save per host and re-apply via `insertCSS(..., { cssOrigin: 'user' })`.
+- **Customizable Keyboard Shortcuts (`shortcuts`)**: Override any Universal or Normal shortcut in **Settings (`⌘,`)** or `config.json` (`""` unbinds).
+
+All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../src/main/config-store.ts):
+
+```json
+{
+  "schemaVersion": 1,
+  "activeSpaceId": "space-work",
+  "appIcon": "warm-sunset",
+  "theme": "dark",
+  "sidebarWidth": 248,
+  "sidebarCollapsed": false,
+  "hoverPeekEnabled": true,
+  "autoSleepMinutes": 10,
+  "searchEngine": "google",
+  "customSearchUrl": "",
+  "defaultAppModePatterns": ["code-server", "vscode", ":8080", ":8443/code"],
+  "shortcuts": {},
+  "spaces": [
+    {
+      "id": "space-work",
+      "name": "Work",
+      "icon": "💻",
+      "accentColor": "#6366f1",
+      "partition": "persist:space-work",
+      "isolatedSession": true,
+      "favorites": [],
+      "pinned": [],
+      "bookmarks": []
+    },
+    {
+      "id": "space-personal",
+      "name": "Personal",
+      "icon": "🌐",
+      "accentColor": "#10b981",
+      "partition": "persist:space-personal",
+      "isolatedSession": true,
+      "favorites": [],
+      "pinned": [],
+      "bookmarks": []
+    }
+  ],
+  "spaceRoutingRules": [],
+  "trustedCerts": [],
+  "sitePermissions": [],
+  "adBlocker": {
+    "enabled": true,
+    "mode": "ads-and-trackers",
+    "cosmeticFiltering": true,
+    "disabledHosts": []
+  },
+  "pageModifications": [],
+  "unpackedExtensions": [],
+  "disabledExtensionIds": [],
+  "recentUrls": []
+}
+```

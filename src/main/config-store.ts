@@ -1,0 +1,559 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { safeStorage } from 'electron';
+import {
+  APP_ICON_IDS,
+  DEFAULT_APP_ICON,
+  DEFAULT_THEME_MODE,
+  THEME_MODES,
+  type AdBlockerConfig,
+  type AdBlockerMode,
+  type AppIconId,
+  type ThemeMode,
+  type VelvyConfig,
+  type PageModificationRule,
+  type SearchEngineId,
+  type SitePermissionDecision,
+  type SitePermissionRule,
+  type SitePermissionType,
+  type SpaceRoutingRule,
+  type TrustedCertRule
+} from '@shared/types';
+import { normalizeBlockerHost } from '@shared/url';
+import { sanitizeCssSelector } from './element-picker';
+
+export const VELVY_CONFIG_DIR = path.join(os.homedir(), '.config', 'velvy');
+export const VELVY_CONFIG_PATH = path.join(VELVY_CONFIG_DIR, 'config.json');
+export const VELVY_EXTENSIONS_DIR = path.join(VELVY_CONFIG_DIR, 'extensions');
+const CREDENTIALS_PATH = path.join(VELVY_CONFIG_DIR, 'credentials.enc.json');
+
+interface StoredCredentialMap {
+  [key: string]: string; // base64 encrypted JSON { username, password }
+}
+
+function normalizeAdBlockerConfig(
+  raw: Partial<AdBlockerConfig> | undefined,
+  defaults: AdBlockerConfig
+): AdBlockerConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...defaults, disabledHosts: [...defaults.disabledHosts] };
+  }
+  const mode: AdBlockerMode =
+    raw.mode === 'ads-only' || raw.mode === 'ads-and-trackers' ? raw.mode : defaults.mode;
+  const disabledSet = new Set<string>();
+  if (Array.isArray(raw.disabledHosts)) {
+    for (const entry of raw.disabledHosts) {
+      if (typeof entry !== 'string') continue;
+      const clean = normalizeBlockerHost(entry);
+      if (clean) disabledSet.add(clean);
+    }
+  }
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : defaults.enabled,
+    mode,
+    cosmeticFiltering:
+      typeof raw.cosmeticFiltering === 'boolean'
+        ? raw.cosmeticFiltering
+        : defaults.cosmeticFiltering,
+    disabledHosts: Array.from(disabledSet).sort()
+  };
+}
+
+export function createDefaultConfig(): VelvyConfig {
+  return {
+    schemaVersion: 1,
+    activeSpaceId: 'space-work',
+    appIcon: DEFAULT_APP_ICON,
+    theme: DEFAULT_THEME_MODE,
+    sidebarWidth: 248,
+    sidebarCollapsed: false,
+    hoverPeekEnabled: true,
+    autoSleepMinutes: 10,
+    searchEngine: 'google',
+    customSearchUrl: '',
+    defaultAppModePatterns: ['code-server', 'vscode', ':8080', ':8443/code'],
+    shortcuts: {},
+    spaces: [
+      {
+        id: 'space-work',
+        name: 'Work',
+        icon: '💻',
+        accentColor: '#6366f1',
+        partition: 'persist:space-work',
+        isolatedSession: true,
+        favorites: [],
+        pinned: [],
+        bookmarks: []
+      },
+      {
+        id: 'space-personal',
+        name: 'Personal',
+        icon: '🌐',
+        accentColor: '#10b981',
+        partition: 'persist:space-personal',
+        isolatedSession: true,
+        favorites: [],
+        pinned: [],
+        bookmarks: []
+      }
+    ],
+    spaceRoutingRules: [],
+    trustedCerts: [],
+    sitePermissions: [],
+    adBlocker: {
+      enabled: true,
+      mode: 'ads-and-trackers',
+      cosmeticFiltering: true,
+      disabledHosts: []
+    },
+    pageModifications: [],
+    unpackedExtensions: [],
+    disabledExtensionIds: [],
+    recentUrls: []
+  };
+}
+
+export class ConfigStore {
+  private config: VelvyConfig;
+
+  constructor() {
+    this.ensureDirectories();
+    this.config = this.load();
+  }
+
+  private ensureDirectories(): void {
+    fs.mkdirSync(VELVY_CONFIG_DIR, { recursive: true });
+    fs.mkdirSync(VELVY_EXTENSIONS_DIR, { recursive: true });
+  }
+
+  private load(): VelvyConfig {
+    if (!fs.existsSync(VELVY_CONFIG_PATH)) {
+      const defaults = createDefaultConfig();
+      this.writeAtomic(defaults);
+      return defaults;
+    }
+
+    try {
+      const raw = fs.readFileSync(VELVY_CONFIG_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<VelvyConfig>;
+      const defaults = createDefaultConfig();
+
+      const rawSpaces =
+        Array.isArray(parsed.spaces) && parsed.spaces.length > 0 ? parsed.spaces : defaults.spaces;
+      const seenSpaceIds = new Set<string>();
+      const normalizedSpaces = rawSpaces
+        .filter((s): s is VelvyConfig['spaces'][number] => Boolean(s && typeof s === 'object'))
+        .map((s, idx) => {
+          const baseId =
+            typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `space-${idx + 1}`;
+          let id = baseId;
+          let suffix = 2;
+          while (seenSpaceIds.has(id)) {
+            id = `${baseId}-${suffix}`;
+            suffix += 1;
+          }
+          seenSpaceIds.add(id);
+          return {
+            id,
+            name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : `Space ${idx + 1}`,
+            icon: typeof s.icon === 'string' && s.icon.trim() ? s.icon.trim() : '🌐',
+            accentColor:
+              typeof s.accentColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(s.accentColor.trim())
+                ? s.accentColor.trim()
+                : '#6366f1',
+            partition:
+              typeof s.partition === 'string' && s.partition.trim()
+                ? s.partition.trim()
+                : `persist:${id}`,
+            isolatedSession: typeof s.isolatedSession === 'boolean' ? s.isolatedSession : true,
+            favorites: Array.isArray(s.favorites) ? s.favorites : [],
+            pinned: Array.isArray(s.pinned) ? s.pinned : [],
+            bookmarks: Array.isArray(s.bookmarks) ? s.bookmarks : []
+          };
+        });
+      const spaces = normalizedSpaces.length > 0 ? normalizedSpaces : defaults.spaces;
+
+      const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId)
+        ? (parsed.activeSpaceId as string)
+        : spaces[0].id;
+
+      const merged: VelvyConfig = {
+        schemaVersion: 1,
+        activeSpaceId,
+        appIcon: (APP_ICON_IDS as readonly string[]).includes(parsed.appIcon as string)
+          ? (parsed.appIcon as AppIconId)
+          : defaults.appIcon,
+        theme: (THEME_MODES as readonly string[]).includes(parsed.theme as string)
+          ? (parsed.theme as ThemeMode)
+          : defaults.theme,
+        sidebarWidth:
+          typeof parsed.sidebarWidth === 'number'
+            ? Math.max(190, Math.min(400, parsed.sidebarWidth))
+            : defaults.sidebarWidth,
+        sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
+        hoverPeekEnabled: parsed.hoverPeekEnabled ?? defaults.hoverPeekEnabled,
+        autoSleepMinutes:
+          typeof parsed.autoSleepMinutes === 'number' && Number.isFinite(parsed.autoSleepMinutes)
+            ? Math.max(0, Math.round(parsed.autoSleepMinutes))
+            : defaults.autoSleepMinutes,
+        searchEngine: (
+          ['google', 'duckduckgo', 'brave', 'bing', 'kagi', 'perplexity', 'custom'] as SearchEngineId[]
+        ).includes(parsed.searchEngine as SearchEngineId)
+          ? (parsed.searchEngine as SearchEngineId)
+          : defaults.searchEngine,
+        customSearchUrl:
+          typeof parsed.customSearchUrl === 'string' &&
+          /^https?:\/\//i.test(parsed.customSearchUrl.trim())
+            ? parsed.customSearchUrl.trim()
+            : defaults.customSearchUrl,
+        defaultAppModePatterns: Array.isArray(parsed.defaultAppModePatterns)
+          ? parsed.defaultAppModePatterns
+          : defaults.defaultAppModePatterns,
+        shortcuts:
+          parsed.shortcuts && typeof parsed.shortcuts === 'object' && !Array.isArray(parsed.shortcuts)
+            ? parsed.shortcuts
+            : {},
+        spaces,
+        spaceRoutingRules: Array.isArray(parsed.spaceRoutingRules)
+          ? parsed.spaceRoutingRules.filter(
+              (r): r is SpaceRoutingRule =>
+                Boolean(
+                  r &&
+                    typeof r.id === 'string' &&
+                    typeof r.pattern === 'string' &&
+                    typeof r.spaceId === 'string'
+                )
+            )
+          : [],
+        trustedCerts: Array.isArray(parsed.trustedCerts)
+          ? parsed.trustedCerts.filter(
+              (c): c is TrustedCertRule =>
+                Boolean(
+                  c &&
+                    typeof c === 'object' &&
+                    typeof c.host === 'string' &&
+                    c.host.trim().length > 0 &&
+                    typeof c.fingerprint === 'string' &&
+                    c.fingerprint.trim().length > 0
+                )
+            )
+          : [],
+        sitePermissions: Array.isArray(parsed.sitePermissions)
+          ? parsed.sitePermissions.filter(
+              (r): r is SitePermissionRule =>
+                Boolean(
+                  r &&
+                    typeof r.host === 'string' &&
+                    typeof r.permission === 'string' &&
+                    (r.decision === 'allow' || r.decision === 'deny')
+                )
+            )
+          : [],
+        adBlocker: normalizeAdBlockerConfig(parsed.adBlocker, defaults.adBlocker),
+        pageModifications: Array.isArray(parsed.pageModifications)
+          ? parsed.pageModifications
+              .filter(
+                (r): r is PageModificationRule =>
+                  Boolean(r && typeof r.host === 'string' && Array.isArray(r.selectors))
+              )
+              .map((r) => ({
+                ...r,
+                selectors: r.selectors
+                  .map((s) => (typeof s === 'string' ? sanitizeCssSelector(s) : null))
+                  .filter((s): s is string => Boolean(s))
+              }))
+              .filter((r) => r.selectors.length > 0)
+          : [],
+        unpackedExtensions: Array.isArray(parsed.unpackedExtensions)
+          ? parsed.unpackedExtensions
+          : [],
+        disabledExtensionIds: Array.isArray(parsed.disabledExtensionIds)
+          ? parsed.disabledExtensionIds
+          : [],
+        recentUrls: Array.isArray(parsed.recentUrls) ? parsed.recentUrls.slice(0, 100) : [],
+        sessionRestore:
+          parsed.sessionRestore &&
+          Array.isArray(parsed.sessionRestore.tabs) &&
+          parsed.sessionRestore.spaces &&
+          typeof parsed.sessionRestore.spaces === 'object'
+            ? parsed.sessionRestore
+            : undefined,
+        windowBounds: parsed.windowBounds
+      };
+
+      return merged;
+    } catch (err) {
+      console.error('[velvy] Failed to parse config.json, backing up and resetting:', err);
+      try {
+        fs.copyFileSync(VELVY_CONFIG_PATH, `${VELVY_CONFIG_PATH}.bak-${Date.now()}`);
+      } catch {
+        // ignore backup error
+      }
+      const defaults = createDefaultConfig();
+      this.writeAtomic(defaults);
+      return defaults;
+    }
+  }
+
+  private writeAtomic(data: VelvyConfig): void {
+    this.ensureDirectories();
+    const tmpPath = `${VELVY_CONFIG_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600
+      });
+      fs.renameSync(tmpPath, VELVY_CONFIG_PATH);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  }
+
+  get(): VelvyConfig {
+    return this.config;
+  }
+
+  update(mutator: (draft: VelvyConfig) => void): VelvyConfig {
+    const clone = structuredClone(this.config);
+    mutator(clone);
+    this.writeAtomic(clone);
+    this.config = clone;
+    return this.config;
+  }
+
+  getTrustedCert(host: string): TrustedCertRule | undefined {
+    return this.config.trustedCerts.find((c) => c.host.toLowerCase() === host.toLowerCase());
+  }
+
+  upsertTrustedCert(rule: TrustedCertRule): void {
+    this.update((draft) => {
+      const idx = draft.trustedCerts.findIndex(
+        (c) => c.host.toLowerCase() === rule.host.toLowerCase()
+      );
+      if (idx >= 0) {
+        draft.trustedCerts[idx] = rule;
+      } else {
+        draft.trustedCerts.push(rule);
+      }
+    });
+  }
+
+  revokeTrustedCert(host: string): void {
+    this.update((draft) => {
+      draft.trustedCerts = draft.trustedCerts.filter(
+        (c) => c.host.toLowerCase() !== host.toLowerCase()
+      );
+    });
+  }
+
+  getSitePermission(
+    host: string,
+    permission: SitePermissionType
+  ): SitePermissionRule | undefined {
+    const cleanHost = host.trim().toLowerCase();
+    return this.config.sitePermissions.find(
+      (r) => r.host.toLowerCase() === cleanHost && r.permission === permission
+    );
+  }
+
+  upsertSitePermission(
+    host: string,
+    permission: SitePermissionType,
+    decision: SitePermissionDecision
+  ): void {
+    const cleanHost = host.trim().toLowerCase();
+    if (!cleanHost) return;
+    const rule: SitePermissionRule = {
+      host: cleanHost,
+      permission,
+      decision,
+      updatedAt: new Date().toISOString()
+    };
+    this.update((draft) => {
+      const idx = draft.sitePermissions.findIndex(
+        (r) => r.host.toLowerCase() === cleanHost && r.permission === permission
+      );
+      if (idx >= 0) {
+        draft.sitePermissions[idx] = rule;
+      } else {
+        draft.sitePermissions.push(rule);
+      }
+    });
+  }
+
+  revokeSitePermission(host: string, permission: SitePermissionType): void {
+    const cleanHost = host.trim().toLowerCase();
+    this.update((draft) => {
+      draft.sitePermissions = draft.sitePermissions.filter(
+        (r) => !(r.host.toLowerCase() === cleanHost && r.permission === permission)
+      );
+    });
+  }
+
+  getPageModification(host: string): PageModificationRule | undefined {
+    return this.config.pageModifications.find(
+      (m) => m.host.toLowerCase() === host.toLowerCase()
+    );
+  }
+
+  addPageSelector(host: string, selector: string): void {
+    const cleanHost = host.trim().toLowerCase();
+    const cleanSel = sanitizeCssSelector(selector);
+    if (!cleanHost || !cleanSel) return;
+
+    this.update((draft) => {
+      const existing = draft.pageModifications.find(
+        (m) => m.host.toLowerCase() === cleanHost
+      );
+      if (existing) {
+        if (!existing.selectors.includes(cleanSel)) {
+          existing.selectors.push(cleanSel);
+        }
+        existing.updatedAt = new Date().toISOString();
+      } else {
+        draft.pageModifications.push({
+          host: cleanHost,
+          selectors: [cleanSel],
+          updatedAt: new Date().toISOString()
+        });
+      }
+    });
+  }
+
+  removePageSelector(host: string, selector: string): void {
+    const cleanHost = host.trim().toLowerCase();
+    this.update((draft) => {
+      const target = draft.pageModifications.find(
+        (m) => m.host.toLowerCase() === cleanHost
+      );
+      if (!target) return;
+      target.selectors = target.selectors.filter((s) => s !== selector);
+      target.updatedAt = new Date().toISOString();
+      if (target.selectors.length === 0) {
+        draft.pageModifications = draft.pageModifications.filter(
+          (m) => m.host.toLowerCase() !== cleanHost
+        );
+      }
+    });
+  }
+
+  undoLastPageSelector(host: string): boolean {
+    const cleanHost = host.trim().toLowerCase();
+    let changed = false;
+    this.update((draft) => {
+      const target = draft.pageModifications.find(
+        (m) => m.host.toLowerCase() === cleanHost
+      );
+      if (!target || target.selectors.length === 0) return;
+      target.selectors.pop();
+      target.updatedAt = new Date().toISOString();
+      changed = true;
+      if (target.selectors.length === 0) {
+        draft.pageModifications = draft.pageModifications.filter(
+          (m) => m.host.toLowerCase() !== cleanHost
+        );
+      }
+    });
+    return changed;
+  }
+
+  clearPageModifications(host: string): void {
+    const cleanHost = host.trim().toLowerCase();
+    this.update((draft) => {
+      draft.pageModifications = draft.pageModifications.filter(
+        (m) => m.host.toLowerCase() !== cleanHost
+      );
+    });
+  }
+
+  recordRecentUrl(url: string, title: string): void {
+    if (!url || url.startsWith('about:') || url.startsWith('chrome-extension://')) return;
+    this.update((draft) => {
+      draft.recentUrls = [
+        { url, title: title || url, visitedAt: new Date().toISOString() },
+        ...draft.recentUrls.filter((r) => r.url !== url)
+      ].slice(0, 80);
+    });
+  }
+
+  private basicAuthWriteChain: Promise<void> = Promise.resolve();
+
+  // Optional macOS Keychain-backed HTTP Basic Auth credential storage
+  hasSavedBasicAuth(storageKey: string): boolean {
+    if (!fs.existsSync(CREDENTIALS_PATH)) return false;
+    try {
+      const raw = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')) as StoredCredentialMap;
+      return Boolean(raw[storageKey]);
+    } catch {
+      return false;
+    }
+  }
+
+  async getSavedBasicAuth(
+    storageKey: string
+  ): Promise<{ username: string; password: string } | null> {
+    if (!fs.existsSync(CREDENTIALS_PATH)) return null;
+    try {
+      if (!(await safeStorage.isAsyncEncryptionAvailable())) return null;
+      const raw = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')) as StoredCredentialMap;
+      const encoded = raw[storageKey];
+      if (!encoded) return null;
+      const { result: decrypted } = await safeStorage.decryptStringAsync(
+        Buffer.from(encoded, 'base64')
+      );
+      return JSON.parse(decrypted) as { username: string; password: string };
+    } catch {
+      return null;
+    }
+  }
+
+  saveBasicAuth(storageKey: string, username: string, password: string): Promise<void> {
+    const run = this.basicAuthWriteChain.then(async () => {
+      try {
+        if (!(await safeStorage.isAsyncEncryptionAvailable())) return;
+        this.ensureDirectories();
+        let map: StoredCredentialMap = {};
+        if (fs.existsSync(CREDENTIALS_PATH)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              map = parsed as StoredCredentialMap;
+            }
+          } catch {
+            map = {};
+          }
+        }
+        const encrypted = await safeStorage.encryptStringAsync(
+          JSON.stringify({ username, password })
+        );
+        map[storageKey] = encrypted.toString('base64');
+        const tmp = `${CREDENTIALS_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        try {
+          fs.writeFileSync(tmp, `${JSON.stringify(map, null, 2)}\n`, {
+            encoding: 'utf8',
+            mode: 0o600
+          });
+          fs.renameSync(tmp, CREDENTIALS_PATH);
+        } catch (writeErr) {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup error
+          }
+          throw writeErr;
+        }
+      } catch (err) {
+        console.error('[velvy] Failed to save Basic Auth credential:', err);
+      }
+    });
+    this.basicAuthWriteChain = run.catch(() => {});
+    return run;
+  }
+}

@@ -1,0 +1,474 @@
+import type { ShortcutOverrides } from './shortcuts';
+
+export interface FavoriteApp {
+  id: string;
+  title: string;
+  url: string;
+  iconUrl?: string;
+  customIcon?: string; // emoji or short label fallback
+  appMode: boolean; // IDE/App shortcut passthrough (ideal for code-server)
+  keepAlive: boolean; // never auto-sleep background tab
+}
+
+export interface PinnedTabEntry {
+  id: string;
+  type: 'tab';
+  title: string;
+  customTitle?: string;
+  url: string;
+  iconUrl?: string;
+  appMode?: boolean;
+}
+
+export interface PinnedFolderEntry {
+  id: string;
+  type: 'folder';
+  title: string;
+  collapsed: boolean;
+  children: PinnedTabEntry[];
+}
+
+export type PinnedItem = PinnedTabEntry | PinnedFolderEntry;
+
+export interface BookmarkEntry {
+  id: string;
+  title: string;
+  url: string;
+  iconUrl?: string;
+  createdAt: string;
+}
+
+export interface SpaceConfig {
+  id: string;
+  name: string;
+  icon: string;
+  accentColor: string;
+  partition: string; // e.g. "persist:space-dev" or "persist:velvy-shared"
+  isolatedSession: boolean;
+  favorites: FavoriteApp[];
+  pinned: PinnedItem[];
+  bookmarks: BookmarkEntry[];
+}
+
+export interface TrustedCertRule {
+  host: string;
+  fingerprint: string;
+  issuerName: string;
+  subjectName: string;
+  validExpiry: number;
+  trustedAt: string;
+}
+
+export type SearchEngineId =
+  | 'google'
+  | 'duckduckgo'
+  | 'brave'
+  | 'bing'
+  | 'kagi'
+  | 'perplexity'
+  | 'custom';
+
+export type SitePermissionType =
+  | 'media'
+  | 'display-capture'
+  | 'notifications'
+  | 'clipboard-read'
+  | 'geolocation'
+  | 'local-network'
+  | 'openExternal';
+
+export type SitePermissionDecision = 'allow' | 'deny';
+
+export interface SitePermissionRule {
+  host: string;
+  permission: SitePermissionType;
+  decision: SitePermissionDecision;
+  updatedAt: string;
+}
+
+export interface SpaceRoutingRule {
+  id: string;
+  pattern: string; // glob or substring e.g. "*.internal", "localhost:8080"
+  spaceId: string;
+  enabled: boolean;
+}
+
+export interface PageModificationRule {
+  host: string;
+  selectors: string[];
+  updatedAt: string;
+}
+
+export type AdBlockerMode = 'ads-and-trackers' | 'ads-only';
+
+export interface AdBlockerConfig {
+  enabled: boolean;
+  mode: AdBlockerMode;
+  cosmeticFiltering: boolean;
+  disabledHosts: string[];
+}
+
+export interface AdBlockerStatus {
+  ready: boolean;
+  updating: boolean;
+  mode: AdBlockerMode;
+  lastUpdatedAt: string | null;
+  error: string | null;
+}
+
+export interface UnpackedExtensionEntry {
+  path: string;
+  id?: string;
+  name?: string;
+  enabled: boolean;
+}
+
+export interface RecentUrlEntry {
+  url: string;
+  title: string;
+  visitedAt: string;
+}
+
+export interface PersistedTabEntry {
+  id: string;
+  spaceId: string;
+  kind: 'pinned' | 'today';
+  pinnedId?: string;
+  pinnedUrl?: string;
+  title: string;
+  customTitle?: string;
+  url: string;
+  favicon?: string;
+  appMode: boolean;
+  keepAlive: boolean;
+}
+
+export interface PersistedSpaceSession {
+  activeTabId: string | null;
+  splitRightTabId: string | null;
+  splitRatio: number;
+  focusedPane: 'left' | 'right';
+}
+
+export interface PersistedSessionState {
+  tabs: PersistedTabEntry[];
+  spaces: Record<string, PersistedSpaceSession>;
+}
+
+export const APP_ICON_IDS = ['warm-sunset', 'velvet-ribbon', 'luminous-glass'] as const;
+export type AppIconId = (typeof APP_ICON_IDS)[number];
+export const DEFAULT_APP_ICON: AppIconId = 'warm-sunset';
+
+export const THEME_MODES = ['dark', 'light', 'system'] as const;
+export type ThemeMode = (typeof THEME_MODES)[number];
+export type ResolvedTheme = 'dark' | 'light';
+export const DEFAULT_THEME_MODE: ThemeMode = 'dark';
+
+export interface VelvyConfig {
+  schemaVersion: 1;
+  activeSpaceId: string;
+  appIcon: AppIconId;
+  theme: ThemeMode;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  hoverPeekEnabled: boolean;
+  autoSleepMinutes: number; // 0 = disabled; pinned & favorite tabs never auto-sleep
+  searchEngine: SearchEngineId;
+  customSearchUrl: string;
+  defaultAppModePatterns: string[];
+  shortcuts: ShortcutOverrides;
+  spaces: SpaceConfig[];
+  spaceRoutingRules: SpaceRoutingRule[];
+  trustedCerts: TrustedCertRule[];
+  sitePermissions: SitePermissionRule[];
+  adBlocker: AdBlockerConfig;
+  pageModifications: PageModificationRule[];
+  unpackedExtensions: UnpackedExtensionEntry[];
+  disabledExtensionIds: string[];
+  recentUrls: RecentUrlEntry[];
+  sessionRestore?: PersistedSessionState;
+  windowBounds?: {
+    x?: number;
+    y?: number;
+    width: number;
+    height: number;
+  };
+}
+
+export type TabKind = 'favorite' | 'pinned' | 'today';
+
+export interface TabInfo {
+  id: string;
+  webContentsId: number | null;
+  spaceId: string;
+  kind: TabKind;
+  favoriteId?: string;
+  pinnedId?: string;
+  pinnedUrl?: string;
+  title: string;
+  customTitle?: string;
+  url: string;
+  favicon?: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+  isSleeping: boolean;
+  appMode: boolean;
+  keepAlive: boolean;
+  zoomFactor: number;
+  hasPasswordForm?: boolean;
+  blockedCount?: number;
+  loadError?: string;
+}
+
+export interface SavedPasswordSummary {
+  id: string;
+  host: string;
+  origin: string;
+  username: string;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface SavePasswordInput {
+  id?: string;
+  urlOrHost: string;
+  username: string;
+  password: string;
+  note?: string;
+}
+
+export interface DownloadItemInfo {
+  id: string;
+  filename: string;
+  url: string;
+  savePath: string;
+  totalBytes: number;
+  receivedBytes: number;
+  state: 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+  startedAt: number;
+}
+
+export interface InstalledExtensionInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  path: string;
+  isUnpacked: boolean;
+  enabled: boolean;
+  optionsUrl?: string;
+  iconDataUrl?: string;
+}
+
+export interface TabSwitcherEntry {
+  key: string;
+  kind: TabKind;
+  tabId?: string;
+  favoriteId?: string;
+  pinnedId?: string;
+  folderTitle?: string;
+  title: string;
+  url: string;
+  favicon?: string;
+  customIcon?: string;
+  isOpen: boolean;
+  isActive: boolean;
+  isSplitRight: boolean;
+  isSleeping: boolean;
+  appMode: boolean;
+}
+
+export type SettingsTab =
+  | 'general'
+  | 'shortcuts'
+  | 'passwords'
+  | 'routing'
+  | 'pages'
+  | 'privacy'
+  | 'about';
+
+export type OverlayState =
+  | null
+  | {
+      type: 'command-bar';
+      initialQuery: string;
+      target: 'new-tab' | 'current-tab' | 'split-right';
+      openNonce?: number;
+    }
+  | {
+      type: 'tab-switcher';
+      entries: TabSwitcherEntry[];
+      selectedIndex: number;
+    }
+  | {
+      type: 'find';
+      query: string;
+      activeMatchOrdinal: number;
+      matches: number;
+      openNonce?: number;
+    }
+  | {
+      type: 'cert-prompt';
+      requestId: string;
+      host: string;
+      url: string;
+      error: string;
+      fingerprint: string;
+      issuerName: string;
+      subjectName: string;
+      validStart: number;
+      validExpiry: number;
+      previouslyTrustedFingerprint?: string;
+    }
+  | {
+      type: 'auth-prompt';
+      requestId: string;
+      host: string;
+      realm: string;
+      url: string;
+      isProxy: boolean;
+      hasSavedCredential?: boolean;
+    }
+  | {
+      type: 'permission-prompt';
+      requestId: string;
+      host: string;
+      url: string;
+      permission: SitePermissionType;
+      mediaTypes?: string[];
+      targetUrl?: string;
+      externalScheme?: string;
+    }
+  | {
+      type: 'extension-permission-prompt';
+      requestId: string;
+      extensionId: string;
+      extensionName: string;
+      permissions: string[];
+      origins: string[];
+    }
+  | { type: 'extensions' }
+  | { type: 'settings'; initialTab?: SettingsTab }
+  | { type: 'shortcuts' }
+  | { type: 'favorite-editor'; spaceId: string; favoriteId?: string; initialUrl?: string; initialTitle?: string }
+  | { type: 'bookmark-editor'; spaceId: string; bookmarkId: string }
+  | {
+      type: 'password-editor';
+      passwordId?: string;
+      initialUrl?: string;
+      initialUsername?: string;
+      initialPassword?: string;
+    }
+  | { type: 'space-editor'; spaceId?: string };
+
+export interface RuntimeVersions {
+  app: string;
+  electron: string;
+  chrome: string;
+  node: string;
+  v8: string;
+}
+
+export type TechCategory = 'runtime' | 'extensions' | 'ui' | 'toolchain';
+
+export type VersionCheckStatus = 'idle' | 'latest' | 'update-available' | 'error';
+
+export interface TechStackItem {
+  id: string;
+  name: string;
+  packageName?: string;
+  category: TechCategory;
+  description: string;
+  currentVersion: string;
+  latestVersion?: string;
+  status: VersionCheckStatus;
+  error?: string;
+}
+
+export interface TechStackCheckResult {
+  checkedAt: string;
+  items: TechStackItem[];
+  updatesCount: number;
+  errorsCount: number;
+}
+
+export interface GlanceBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  headerHeight: number;
+}
+
+export interface GlanceInfo {
+  spaceId: string;
+  url: string;
+  title: string;
+  favicon?: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isAudible: boolean;
+  isMuted: boolean;
+  blockedCount?: number;
+  bounds: GlanceBounds;
+}
+
+export interface BrowserSnapshot {
+  config: VelvyConfig;
+  resolvedTheme: ResolvedTheme;
+  activeSpaceId: string;
+  tabs: TabInfo[];
+  activeTabId: string | null;
+  splitRightTabId: string | null;
+  focusedPane: 'left' | 'right';
+  splitRatio: number;
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  draggingResize: 'sidebar' | 'split' | null;
+  overlay: OverlayState;
+  glance: GlanceInfo | null;
+  downloads: DownloadItemInfo[];
+  extensions: InstalledExtensionInfo[];
+  activePartition: string;
+  activeWebContentsId: number | null;
+  configPath: string;
+  extensionsDir: string;
+  versions: RuntimeVersions;
+  techStack: TechStackItem[];
+  techStackCheckedAt: string | null;
+  canReopenClosedTab: boolean;
+  isDefaultBrowser: boolean;
+  savedPasswords: SavedPasswordSummary[];
+  passwordVaultAvailable: boolean;
+  passwordVaultLocked: boolean;
+  adBlockerStatus: AdBlockerStatus;
+}
+
+export interface CreateSpaceInput {
+  name: string;
+  icon: string;
+  accentColor: string;
+  isolatedSession: boolean;
+}
+
+export interface UpdateSpaceInput {
+  id: string;
+  name: string;
+  icon: string;
+  accentColor: string;
+  isolatedSession: boolean;
+}
+
+export interface SaveFavoriteInput {
+  spaceId: string;
+  id?: string;
+  title: string;
+  url: string;
+  customIcon?: string;
+  appMode: boolean;
+  keepAlive: boolean;
+}

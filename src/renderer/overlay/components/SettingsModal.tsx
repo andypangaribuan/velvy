@@ -1,0 +1,2584 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  Check,
+  Copy,
+  Cpu,
+  Database,
+  Edit3,
+  Eraser,
+  Eye,
+  EyeOff,
+  FileJson,
+  FolderOpen,
+  Globe,
+  Keyboard,
+  KeyRound,
+  Lock,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Route,
+  Search,
+  Settings,
+  ShieldCheck,
+  ShieldOff,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Terminal,
+  Trash2,
+  Unlock,
+  X
+} from 'lucide-react';
+import type {
+  AppIconId,
+  BrowserSnapshot,
+  SearchEngineId,
+  SettingsTab,
+  SitePermissionType,
+  SpaceRoutingRule,
+  TechCategory,
+  TechStackItem,
+  ThemeMode
+} from '@shared/types';
+import warmSunsetIcon from '../../shared/icons/warm-sunset.png';
+import velvetRibbonIcon from '../../shared/icons/velvet-ribbon.png';
+import luminousGlassIcon from '../../shared/icons/luminous-glass.png';
+import { SEARCH_ENGINES } from '@shared/url';
+import {
+  buildComboFromEvent,
+  DEFAULT_SHORTCUTS,
+  formatShortcutDisplay,
+  resolveShortcuts,
+  SHORTCUT_DEFINITIONS,
+  type ShortcutActionId,
+  type ShortcutMap,
+  type ShortcutOverrides
+} from '@shared/shortcuts';
+
+const THEME_OPTIONS: ReadonlyArray<{
+  id: ThemeMode;
+  name: string;
+  description: string;
+  isDefault?: boolean;
+}> = [
+  {
+    id: 'dark',
+    name: 'Dark',
+    description: 'Deep obsidian chrome',
+    isDefault: true
+  },
+  {
+    id: 'light',
+    name: 'Light',
+    description: 'Bright macOS surface'
+  },
+  {
+    id: 'system',
+    name: 'System',
+    description: 'Matches macOS'
+  }
+];
+
+const APP_ICON_OPTIONS: ReadonlyArray<{
+  id: AppIconId;
+  name: string;
+  description: string;
+  src: string;
+  isDefault?: boolean;
+}> = [
+  {
+    id: 'warm-sunset',
+    name: 'Warm Sunset',
+    description: 'Coral & velvet magenta',
+    src: warmSunsetIcon,
+    isDefault: true
+  },
+  {
+    id: 'velvet-ribbon',
+    name: 'Velvet Ribbon',
+    description: 'Violet & orchid silk',
+    src: velvetRibbonIcon
+  },
+  {
+    id: 'luminous-glass',
+    name: 'Luminous Glass',
+    description: 'Sapphire & cyan panes',
+    src: luminousGlassIcon
+  }
+];
+
+const AUTO_SLEEP_PRESETS = [
+  { label: 'Off', minutes: 0 },
+  { label: '5m', minutes: 5 },
+  { label: '10m', minutes: 10 },
+  { label: '30m', minutes: 30 },
+  { label: '60m', minutes: 60 }
+] as const;
+
+type ShortcutFilter = 'all' | 'universal' | 'normal' | 'modified';
+
+const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
+  general: {
+    title: 'General',
+    subtitle: 'Default browser, theme, app icon, search engine, sidebar behavior, and auto-sleep.'
+  },
+  shortcuts: {
+    title: 'Keyboard Shortcuts',
+    subtitle: 'Click any binding pill and press a key chord. Press Esc to cancel recording.'
+  },
+  passwords: {
+    title: 'Local Password Vault',
+    subtitle: 'Encrypted locally with macOS Keychain (safeStorage). Never synced or stored in plaintext.'
+  },
+  routing: {
+    title: 'Space Auto-Routing',
+    subtitle: 'Automatically open matching URLs and external links in their designated Space.'
+  },
+  pages: {
+    title: 'Modified Pages',
+    subtitle: 'Elements hidden permanently with Remove an Element, grouped by host.'
+  },
+  privacy: {
+    title: 'Privacy & Security',
+    subtitle: 'Site permissions, trusted self-signed TLS certificates, and Space cookies/cache.'
+  },
+  about: {
+    title: 'About & Engine',
+    subtitle: 'Standalone macOS Apple Silicon runtime stack and local configuration paths.'
+  }
+};
+
+const PERMISSION_LABELS: Record<SitePermissionType, string> = {
+  media: 'Camera & Microphone',
+  'display-capture': 'Screen Share',
+  notifications: 'Notifications',
+  'clipboard-read': 'Clipboard Read',
+  geolocation: 'Location',
+  'local-network': 'Local Network',
+  openExternal: 'External App'
+};
+
+const TECH_LIBRARY_GROUPS: Array<{ category: Exclude<TechCategory, 'runtime'>; label: string }> = [
+  { category: 'extensions', label: 'Browser Capabilities & Extensions' },
+  { category: 'ui', label: 'UI Framework & Styling' },
+  { category: 'toolchain', label: 'Build, Language & Packaging' }
+];
+
+function formatDateShort(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return '';
+  return new Date(parsed).toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric'
+  });
+}
+
+function formatTimeShort(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return '';
+  return new Date(parsed).toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+async function copyToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    // Fallback for file:// renderer contexts
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
+}
+
+export const SettingsModal: React.FC<{
+  snapshot: BrowserSnapshot;
+  initialTab?: SettingsTab;
+}> = ({ snapshot, initialTab }) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
+  const [hoverPeek, setHoverPeek] = useState(snapshot.config.hoverPeekEnabled);
+  const [autoSleepMinutes, setAutoSleepMinutes] = useState(
+    String(snapshot.config.autoSleepMinutes ?? 10)
+  );
+  const [searchEngine, setSearchEngine] = useState<SearchEngineId>(
+    snapshot.config.searchEngine ?? 'google'
+  );
+  const [customSearchUrl, setCustomSearchUrl] = useState(snapshot.config.customSearchUrl ?? '');
+  const [patternsText, setPatternsText] = useState(
+    snapshot.config.defaultAppModePatterns.join(', ')
+  );
+  const [routingRulesDraft, setRoutingRulesDraft] = useState<SpaceRoutingRule[]>(() =>
+    snapshot.config.spaceRoutingRules.map((r) => ({ ...r }))
+  );
+  const [newRulePattern, setNewRulePattern] = useState('');
+  const [newRuleSpaceId, setNewRuleSpaceId] = useState(
+    snapshot.activeSpaceId || snapshot.config.spaces[0]?.id || ''
+  );
+  const [shortcutDraft, setShortcutDraft] = useState<ShortcutMap>(() =>
+    resolveShortcuts(snapshot.config.shortcuts)
+  );
+  const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [shortcutQuery, setShortcutQuery] = useState('');
+  const [shortcutFilter, setShortcutFilter] = useState<ShortcutFilter>('all');
+  const [pageQuery, setPageQuery] = useState('');
+  const [passwordQuery, setPasswordQuery] = useState('');
+  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, string>>({});
+  const [copiedPasswordId, setCopiedPasswordId] = useState<string | null>(null);
+  const [vaultUnlocking, setVaultUnlocking] = useState(false);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [clearedNotice, setClearedNotice] = useState<string | null>(null);
+  const [savedToast, setSavedToast] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [showOnlyTechUpdates, setShowOnlyTechUpdates] = useState(false);
+  const [copiedUpdates, setCopiedUpdates] = useState(false);
+  const [showHiddenEngineTools, setShowHiddenEngineTools] = useState(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyPwdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyUpdatesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const clearedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const settingsIconClicksRef = useRef(0);
+  const settingsIconClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const vaultSessionRef = useRef(0);
+
+  const clearAllRevealTimers = (): void => {
+    for (const t of revealTimersRef.current.values()) clearTimeout(t);
+    revealTimersRef.current.clear();
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      vaultSessionRef.current += 1;
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (copyPwdTimerRef.current) clearTimeout(copyPwdTimerRef.current);
+      if (copyUpdatesTimerRef.current) clearTimeout(copyUpdatesTimerRef.current);
+      clearAllRevealTimers();
+      if (clearedTimerRef.current) clearTimeout(clearedTimerRef.current);
+      if (settingsIconClickTimerRef.current) clearTimeout(settingsIconClickTimerRef.current);
+    };
+  }, []);
+
+  const handleSettingsIconClick = (): void => {
+    settingsIconClicksRef.current += 1;
+    if (settingsIconClickTimerRef.current) clearTimeout(settingsIconClickTimerRef.current);
+    if (settingsIconClicksRef.current >= 3) {
+      settingsIconClicksRef.current = 0;
+      setShowHiddenEngineTools((prev) => !prev);
+      return;
+    }
+    settingsIconClickTimerRef.current = setTimeout(() => {
+      settingsIconClicksRef.current = 0;
+    }, 650);
+  };
+
+  // Sync recording lock with main process so ShortcutManager never intercepts recorded keys
+  useEffect(() => {
+    void window.velvy.setRecordingShortcut(recordingId !== null);
+    return () => {
+      void window.velvy.setRecordingShortcut(false);
+    };
+  }, [recordingId]);
+
+  useEffect(() => {
+    if (!recordingId) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        setRecordingId(null);
+        return;
+      }
+
+      const combo = buildComboFromEvent({
+        meta: e.metaKey,
+        control: e.ctrlKey,
+        alt: e.altKey,
+        shift: e.shiftKey,
+        code: e.code,
+        key: e.key
+      });
+      if (!combo) return;
+
+      setShortcutDraft((prev) => ({ ...prev, [recordingId]: combo }));
+      setRecordingId(null);
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingId]);
+
+  const selectTab = (tab: SettingsTab): void => {
+    setRecordingId(null);
+    if (tab !== 'passwords') {
+      vaultSessionRef.current += 1;
+      clearAllRevealTimers();
+      setRevealedPasswords({});
+    }
+    setActiveTab(tab);
+  };
+
+  useEffect(() => {
+    if (initialTab) {
+      selectTab(initialTab);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTab]);
+
+  const savedShortcuts = useMemo(
+    () => resolveShortcuts(snapshot.config.shortcuts),
+    [snapshot.config.shortcuts]
+  );
+
+  const parsedPatterns = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          patternsText
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ),
+    [patternsText]
+  );
+
+  const normalizedSleepMinutes = useMemo(() => {
+    const parsed = Number.parseInt(autoSleepMinutes, 10);
+    return Number.isNaN(parsed) ? 10 : Math.max(0, Math.min(1440, parsed));
+  }, [autoSleepMinutes]);
+
+  const isDirty = useMemo(() => {
+    if (hoverPeek !== snapshot.config.hoverPeekEnabled) return true;
+    if (normalizedSleepMinutes !== (snapshot.config.autoSleepMinutes ?? 10)) return true;
+    if (searchEngine !== (snapshot.config.searchEngine ?? 'google')) return true;
+    if (customSearchUrl.trim() !== (snapshot.config.customSearchUrl ?? '').trim()) return true;
+    if (parsedPatterns.join('\0') !== snapshot.config.defaultAppModePatterns.join('\0')) {
+      return true;
+    }
+    if (
+      JSON.stringify(routingRulesDraft) !== JSON.stringify(snapshot.config.spaceRoutingRules)
+    ) {
+      return true;
+    }
+    for (const def of SHORTCUT_DEFINITIONS) {
+      if (shortcutDraft[def.id] !== savedShortcuts[def.id]) return true;
+    }
+    return false;
+  }, [
+    hoverPeek,
+    normalizedSleepMinutes,
+    searchEngine,
+    customSearchUrl,
+    parsedPatterns,
+    routingRulesDraft,
+    shortcutDraft,
+    savedShortcuts,
+    snapshot.config
+  ]);
+
+  const modifiedShortcutCount = useMemo(() => {
+    let count = 0;
+    for (const def of SHORTCUT_DEFINITIONS) {
+      if (shortcutDraft[def.id] !== def.defaultCombo) count += 1;
+    }
+    return count;
+  }, [shortcutDraft]);
+
+  useEffect(() => {
+    if (shortcutFilter === 'modified' && modifiedShortcutCount === 0) {
+      setShortcutFilter('all');
+    }
+  }, [shortcutFilter, modifiedShortcutCount]);
+
+  // Detect duplicate bindings across active shortcuts
+  const duplicateCombos = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const def of SHORTCUT_DEFINITIONS) {
+      const val = shortcutDraft[def.id]?.toLowerCase();
+      if (!val) continue;
+      counts.set(val, (counts.get(val) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, c] of counts) {
+      if (c > 1) dups.add(k);
+    }
+    return dups;
+  }, [shortcutDraft]);
+
+  const filteredShortcutGroups = useMemo(() => {
+    const q = shortcutQuery.trim().toLowerCase();
+    const groups: Array<'universal' | 'normal'> =
+      shortcutFilter === 'universal'
+        ? ['universal']
+        : shortcutFilter === 'normal'
+          ? ['normal']
+          : ['universal', 'normal'];
+
+    return groups
+      .map((group) => {
+        const defs = SHORTCUT_DEFINITIONS.filter((def) => {
+          if (def.group !== group) return false;
+          if (shortcutFilter === 'modified' && shortcutDraft[def.id] === def.defaultCombo) {
+            return false;
+          }
+          if (!q) return true;
+          const combo = shortcutDraft[def.id] ?? '';
+          const display = formatShortcutDisplay(combo);
+          return (
+            def.label.toLowerCase().includes(q) ||
+            def.id.toLowerCase().includes(q) ||
+            combo.toLowerCase().includes(q) ||
+            display.toLowerCase().includes(q)
+          );
+        });
+        return { group, defs };
+      })
+      .filter((entry) => entry.defs.length > 0);
+  }, [shortcutDraft, shortcutFilter, shortcutQuery]);
+
+  const totalRemovedElements = useMemo(
+    () => snapshot.config.pageModifications.reduce((sum, m) => sum + m.selectors.length, 0),
+    [snapshot.config.pageModifications]
+  );
+
+  const filteredPageMods = useMemo(() => {
+    const q = pageQuery.trim().toLowerCase();
+    if (!q) return snapshot.config.pageModifications;
+    return snapshot.config.pageModifications.filter(
+      (mod) =>
+        mod.host.toLowerCase().includes(q) ||
+        mod.selectors.some((sel) => sel.toLowerCase().includes(q))
+    );
+  }, [pageQuery, snapshot.config.pageModifications]);
+
+  const filteredPasswords = useMemo(() => {
+    const q = passwordQuery.trim().toLowerCase();
+    if (!q) return snapshot.savedPasswords;
+    return snapshot.savedPasswords.filter(
+      (p) =>
+        p.host.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q) ||
+        (p.note && p.note.toLowerCase().includes(q))
+    );
+  }, [passwordQuery, snapshot.savedPasswords]);
+
+  const handleToggleRevealPassword = async (id: string): Promise<void> => {
+    const existingTimer = revealTimersRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      revealTimersRef.current.delete(id);
+    }
+    if (revealedPasswords[id]) {
+      setRevealedPasswords((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    const sessionToken = vaultSessionRef.current;
+    const secret = await window.velvy.revealPassword(id);
+    if (!secret || !isMountedRef.current || vaultSessionRef.current !== sessionToken) return;
+    setRevealedPasswords((prev) => ({ ...prev, [id]: secret.password }));
+    const timer = setTimeout(() => {
+      revealTimersRef.current.delete(id);
+      if (!isMountedRef.current) return;
+      setRevealedPasswords((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }, 15000);
+    revealTimersRef.current.set(id, timer);
+  };
+
+  const handleCopySavedPassword = async (id: string): Promise<void> => {
+    const ok = await window.velvy.copyPassword(id);
+    if (!ok || !isMountedRef.current) return;
+    setCopiedPasswordId(id);
+    if (copyPwdTimerRef.current) clearTimeout(copyPwdTimerRef.current);
+    copyPwdTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setCopiedPasswordId(null);
+    }, 1600);
+  };
+
+  const runtimeTechItems = useMemo(
+    () => snapshot.techStack.filter((item) => item.category === 'runtime'),
+    [snapshot.techStack]
+  );
+
+  const libraryTechItems = useMemo(
+    () => snapshot.techStack.filter((item) => item.category !== 'runtime'),
+    [snapshot.techStack]
+  );
+
+  const outdatedTechItems = useMemo(
+    () => snapshot.techStack.filter((item) => item.status === 'update-available'),
+    [snapshot.techStack]
+  );
+
+  const outdatedLibraryCount = useMemo(
+    () => libraryTechItems.filter((item) => item.status === 'update-available').length,
+    [libraryTechItems]
+  );
+
+  const errorTechCount = useMemo(
+    () => snapshot.techStack.filter((item) => item.status === 'error').length,
+    [snapshot.techStack]
+  );
+
+  useEffect(() => {
+    if (showOnlyTechUpdates && outdatedLibraryCount === 0) {
+      setShowOnlyTechUpdates(false);
+    }
+  }, [showOnlyTechUpdates, outdatedLibraryCount]);
+
+  const handleCheckTechStack = async (): Promise<void> => {
+    if (checkingUpdates) return;
+    setCheckingUpdates(true);
+    try {
+      await window.velvy.checkTechStackUpdates();
+    } finally {
+      if (isMountedRef.current) setCheckingUpdates(false);
+    }
+  };
+
+  const handleCopyUpdates = async (): Promise<void> => {
+    if (outdatedTechItems.length === 0) return;
+    const lines = [
+      'Please update these technologies in Velvy:',
+      ...outdatedTechItems.map(
+        (item) => `- ${item.name}: ${item.currentVersion} -> ${item.latestVersion ?? 'latest'}`
+      )
+    ];
+    await copyToClipboard(lines.join('\n'));
+    if (!isMountedRef.current) return;
+    setCopiedUpdates(true);
+    if (copyUpdatesTimerRef.current) clearTimeout(copyUpdatesTimerRef.current);
+    copyUpdatesTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setCopiedUpdates(false);
+    }, 1800);
+  };
+
+  useEffect(() => {
+    if (!snapshot.config.spaces.some((s) => s.id === newRuleSpaceId)) {
+      setNewRuleSpaceId(snapshot.activeSpaceId || snapshot.config.spaces[0]?.id || '');
+    }
+  }, [snapshot.config.spaces, snapshot.activeSpaceId, newRuleSpaceId]);
+
+  const handleAddRoutingRule = (): void => {
+    const cleanPattern = newRulePattern.trim();
+    if (!cleanPattern || !newRuleSpaceId) return;
+    setRoutingRulesDraft((prev) => {
+      if (
+        prev.some(
+          (r) =>
+            r.pattern.toLowerCase() === cleanPattern.toLowerCase() && r.spaceId === newRuleSpaceId
+        )
+      ) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          id: `route-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          pattern: cleanPattern,
+          spaceId: newRuleSpaceId,
+          enabled: true
+        }
+      ];
+    });
+    setNewRulePattern('');
+  };
+
+  const handleClearSpaceData = async (
+    spaceId: string,
+    scope: 'cache' | 'all',
+    spaceName: string
+  ): Promise<void> => {
+    await window.velvy.clearSpaceData(spaceId, scope);
+    if (!isMountedRef.current) return;
+    setClearedNotice(
+      scope === 'cache'
+        ? `Cleared cache for ${spaceName}`
+        : `Cleared cookies & site data for ${spaceName}`
+    );
+    if (clearedTimerRef.current) clearTimeout(clearedTimerRef.current);
+    clearedTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setClearedNotice(null);
+    }, 2400);
+  };
+
+  const handleDiscard = (): void => {
+    setRecordingId(null);
+    setHoverPeek(snapshot.config.hoverPeekEnabled);
+    setAutoSleepMinutes(String(snapshot.config.autoSleepMinutes ?? 10));
+    setSearchEngine(snapshot.config.searchEngine ?? 'google');
+    setCustomSearchUrl(snapshot.config.customSearchUrl ?? '');
+    setPatternsText(snapshot.config.defaultAppModePatterns.join(', '));
+    setRoutingRulesDraft(snapshot.config.spaceRoutingRules.map((r) => ({ ...r })));
+    setShortcutDraft(resolveShortcuts(snapshot.config.shortcuts));
+  };
+
+  const hasInvalidCustomSearch =
+    searchEngine === 'custom' && !/^https?:\/\//i.test(customSearchUrl.trim());
+
+  const handleSave = async (): Promise<void> => {
+    if (hasInvalidCustomSearch) return;
+    setRecordingId(null);
+    const overrides: ShortcutOverrides = {};
+    for (const def of SHORTCUT_DEFINITIONS) {
+      if (shortcutDraft[def.id] !== DEFAULT_SHORTCUTS[def.id]) {
+        overrides[def.id] = shortcutDraft[def.id];
+      }
+    }
+    const validSpaceIds = new Set(snapshot.config.spaces.map((s) => s.id));
+    const cleanedRules = routingRulesDraft
+      .filter((r) => Boolean(r && r.pattern.trim() && validSpaceIds.has(r.spaceId)))
+      .map((r) => ({ ...r, pattern: r.pattern.trim() }));
+    const cleanedCustomUrl = /^https?:\/\//i.test(customSearchUrl.trim())
+      ? customSearchUrl.trim()
+      : '';
+    await window.velvy.updateSettings({
+      hoverPeekEnabled: hoverPeek,
+      autoSleepMinutes: normalizedSleepMinutes,
+      searchEngine,
+      customSearchUrl: cleanedCustomUrl,
+      defaultAppModePatterns: parsedPatterns,
+      spaceRoutingRules: cleanedRules,
+      shortcuts: overrides
+    });
+    if (!isMountedRef.current) return;
+    setAutoSleepMinutes(String(normalizedSleepMinutes));
+    setCustomSearchUrl(cleanedCustomUrl);
+    setPatternsText(parsedPatterns.join(', '));
+    setRoutingRulesDraft(cleanedRules);
+    setSavedToast(true);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setSavedToast(false);
+    }, 2000);
+  };
+
+  const privacyBadgeCount =
+    snapshot.config.sitePermissions.length + snapshot.config.trustedCerts.length;
+
+  const navItems: Array<{
+    id: SettingsTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: string | number;
+    badgeTone?: 'neutral' | 'indigo' | 'amber';
+  }> = [
+    {
+      id: 'general',
+      label: 'General',
+      icon: <SlidersHorizontal className="w-3.5 h-3.5" />
+    },
+    {
+      id: 'shortcuts',
+      label: 'Shortcuts',
+      icon: <Keyboard className="w-3.5 h-3.5" />,
+      badge:
+        duplicateCombos.size > 0
+          ? '!'
+          : modifiedShortcutCount > 0
+            ? modifiedShortcutCount
+            : undefined,
+      badgeTone: duplicateCombos.size > 0 ? 'amber' : 'indigo'
+    },
+    {
+      id: 'passwords',
+      label: 'Passwords',
+      icon: <KeyRound className="w-3.5 h-3.5" />,
+      badge: snapshot.savedPasswords.length > 0 ? snapshot.savedPasswords.length : undefined,
+      badgeTone: 'neutral'
+    },
+    {
+      id: 'routing',
+      label: 'Space Routing',
+      icon: <Route className="w-3.5 h-3.5" />,
+      badge: routingRulesDraft.length > 0 ? routingRulesDraft.length : undefined,
+      badgeTone: 'neutral'
+    },
+    {
+      id: 'pages',
+      label: 'Modified Pages',
+      icon: <Eraser className="w-3.5 h-3.5" />,
+      badge:
+        snapshot.config.pageModifications.length > 0
+          ? snapshot.config.pageModifications.length
+          : undefined,
+      badgeTone: 'neutral'
+    },
+    {
+      id: 'privacy',
+      label: 'Privacy & Security',
+      icon: <ShieldCheck className="w-3.5 h-3.5" />,
+      badge: privacyBadgeCount > 0 ? privacyBadgeCount : undefined,
+      badgeTone: 'neutral'
+    },
+    {
+      id: 'about',
+      label: 'About & Engine',
+      icon: <Cpu className="w-3.5 h-3.5" />,
+      badge:
+        showHiddenEngineTools && outdatedTechItems.length > 0
+          ? outdatedTechItems.length
+          : undefined,
+      badgeTone: 'amber'
+    }
+  ];
+
+  const meta = TAB_META[activeTab];
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) void window.velvy.hideOverlay();
+      }}
+      className="h-full w-full flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
+    >
+      <div className="w-full max-w-3xl h-[76vh] max-h-[620px] min-h-[460px] flex rounded-2xl border border-white/[0.09] bg-[var(--velvy-surface-glass)] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden">
+        {/* Left Navigation Sidebar */}
+        <aside className="w-48 sm:w-52 shrink-0 bg-[var(--velvy-sidebar-bar)] border-r border-white/[0.08] flex flex-col">
+          <div className="px-4 py-3.5 border-b border-white/[0.06] flex items-center gap-2.5">
+            <div
+              onClick={handleSettingsIconClick}
+              className="w-7 h-7 rounded-lg bg-indigo-500/15 border border-indigo-400/25 flex items-center justify-center shrink-0 select-none"
+            >
+              <Settings className="w-3.5 h-3.5 text-indigo-300" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold text-white leading-tight">Settings</div>
+              <div className="text-[10px] text-white/40 font-mono truncate">
+                Velvy v{snapshot.versions.app}
+              </div>
+            </div>
+          </div>
+
+          <nav className="flex-1 p-2 space-y-0.5 overflow-y-auto velvy-scroll">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors ${
+                    active
+                      ? 'bg-indigo-500/18 text-white font-medium border border-indigo-400/25'
+                      : 'text-white/65 hover:text-white hover:bg-white/[0.05] border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className={active ? 'text-indigo-300' : 'text-white/45'}>
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none shrink-0 ${
+                        item.badgeTone === 'amber'
+                          ? 'bg-amber-500/25 text-amber-200 border border-amber-400/35'
+                          : item.badgeTone === 'indigo'
+                            ? 'bg-indigo-500/25 text-indigo-200'
+                            : 'bg-white/[0.08] text-white/60'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="p-2.5 border-t border-white/[0.06]">
+            <button
+              type="button"
+              onClick={() => void window.velvy.openConfigFile()}
+              className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.07] text-[11px] text-white/70 hover:text-white transition-colors"
+            >
+              <FileJson className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="truncate">Open config.json</span>
+            </button>
+          </div>
+        </aside>
+
+        {/* Right Detail Pane */}
+        <div className="flex-1 flex flex-col min-w-0">
+          {/* Pane Header */}
+          <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-white leading-tight">{meta.title}</h2>
+              <p className="text-[11px] text-white/45 truncate mt-0.5">{meta.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void window.velvy.hideOverlay()}
+              title="Close Settings (Esc)"
+              className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Active Section Content */}
+          <div className="flex-1 overflow-y-auto velvy-scroll p-5 text-xs">
+            {activeTab === 'general' && (
+              <div className="space-y-4">
+                {/* Default Browser */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-white">
+                      <Globe className="w-3.5 h-3.5 text-sky-300" />
+                      Default macOS Browser
+                    </div>
+                    <div className="text-[11px] text-white/50 mt-0.5">
+                      Open <code>http://</code> and <code>https://</code> links clicked in Slack,
+                      Mail, or Terminal directly in Velvy.
+                    </div>
+                  </div>
+                  {snapshot.isDefaultBrowser ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 text-[11px] font-medium shrink-0">
+                      <Check className="w-3 h-3" />
+                      Default
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void window.velvy.setAsDefaultBrowser()}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-indigo-100 text-[11px] font-medium shrink-0 transition-colors"
+                    >
+                      Set as Default
+                    </button>
+                  )}
+                </div>
+
+                {/* Appearance / Theme */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-white">
+                      {snapshot.resolvedTheme === 'light' ? (
+                        <Sun className="w-3.5 h-3.5 text-amber-300" />
+                      ) : (
+                        <Moon className="w-3.5 h-3.5 text-indigo-300" />
+                      )}
+                      Appearance
+                    </div>
+                    <div className="text-[11px] text-white/50 mt-0.5">
+                      Switch Velvy&apos;s interface and website color preference between Dark, Light,
+                      or macOS System.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {THEME_OPTIONS.map((opt) => {
+                      const activeTheme = snapshot.config.theme ?? 'dark';
+                      const selected = activeTheme === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => void window.velvy.updateSettings({ theme: opt.id })}
+                          aria-pressed={selected}
+                          className={`group relative flex flex-col items-center gap-2 p-3 rounded-xl border transition-all text-center ${
+                            selected
+                              ? 'bg-indigo-500/15 border-indigo-400/50 shadow-[0_0_0_1px_rgba(129,140,248,0.2)]'
+                              : 'bg-[var(--velvy-input-translucent)] border-white/[0.07] hover:border-white/20 hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          {selected && (
+                            <span
+                              aria-label="Active theme"
+                              className="absolute top-2 right-2 w-4 h-4 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                            </span>
+                          )}
+                          {/* Mini macOS window swatch with explicit hex colors so preview stays accurate in both modes */}
+                          <div
+                            className="w-20 h-12 rounded-lg overflow-hidden border flex shadow-sm"
+                            style={{
+                              borderColor:
+                                opt.id === 'light'
+                                  ? 'rgba(15, 23, 42, 0.16)'
+                                  : 'rgba(255, 255, 255, 0.14)',
+                              backgroundColor: opt.id === 'light' ? '#f5f6fa' : '#0a0b0f'
+                            }}
+                          >
+                            {opt.id === 'system' ? (
+                              <>
+                                <div
+                                  className="w-1/2 h-full flex flex-col gap-1 p-1.5"
+                                  style={{ backgroundColor: '#0c0d12' }}
+                                >
+                                  <div className="flex gap-0.5">
+                                    <span className="w-1 h-1 rounded-full bg-rose-400" />
+                                    <span className="w-1 h-1 rounded-full bg-amber-400" />
+                                    <span className="w-1 h-1 rounded-full bg-emerald-400" />
+                                  </div>
+                                  <div
+                                    className="h-1.5 w-5 rounded-sm"
+                                    style={{ backgroundColor: 'rgba(255,255,255,0.22)' }}
+                                  />
+                                  <div
+                                    className="h-1.5 w-6 rounded-sm"
+                                    style={{ backgroundColor: 'rgba(99,102,241,0.55)' }}
+                                  />
+                                </div>
+                                <div
+                                  className="w-1/2 h-full flex flex-col gap-1 p-1.5"
+                                  style={{
+                                    backgroundColor: '#f5f6fa',
+                                    borderLeft: '1px solid rgba(15,23,42,0.12)'
+                                  }}
+                                >
+                                  <div
+                                    className="mt-2 h-1.5 w-6 rounded-sm"
+                                    style={{ backgroundColor: 'rgba(15,23,42,0.18)' }}
+                                  />
+                                  <div
+                                    className="h-1.5 w-4 rounded-sm"
+                                    style={{ backgroundColor: 'rgba(79,70,229,0.45)' }}
+                                  />
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div
+                                  className="w-6 h-full flex flex-col gap-1 p-1.5 shrink-0"
+                                  style={{
+                                    backgroundColor: opt.id === 'light' ? '#eaeef6' : '#07080c',
+                                    borderRight:
+                                      opt.id === 'light'
+                                        ? '1px solid rgba(15,23,42,0.08)'
+                                        : '1px solid rgba(255,255,255,0.08)'
+                                  }}
+                                >
+                                  <div className="flex gap-0.5">
+                                    <span className="w-1 h-1 rounded-full bg-rose-400" />
+                                    <span className="w-1 h-1 rounded-full bg-amber-400" />
+                                  </div>
+                                  <div
+                                    className="h-1 w-full rounded-sm"
+                                    style={{
+                                      backgroundColor:
+                                        opt.id === 'light'
+                                          ? 'rgba(79,70,229,0.55)'
+                                          : 'rgba(129,140,248,0.6)'
+                                    }}
+                                  />
+                                  <div
+                                    className="h-1 w-2.5 rounded-sm"
+                                    style={{
+                                      backgroundColor:
+                                        opt.id === 'light'
+                                          ? 'rgba(15,23,42,0.18)'
+                                          : 'rgba(255,255,255,0.22)'
+                                    }}
+                                  />
+                                </div>
+                                <div
+                                  className="flex-1 h-full p-1.5 flex flex-col justify-center gap-1"
+                                  style={{
+                                    backgroundColor: opt.id === 'light' ? '#ffffff' : '#0d0f15'
+                                  }}
+                                >
+                                  <div
+                                    className="h-1.5 w-8 rounded-sm"
+                                    style={{
+                                      backgroundColor:
+                                        opt.id === 'light'
+                                          ? 'rgba(15,23,42,0.2)'
+                                          : 'rgba(255,255,255,0.22)'
+                                    }}
+                                  />
+                                  <div
+                                    className="h-1.5 w-10 rounded-sm"
+                                    style={{
+                                      backgroundColor:
+                                        opt.id === 'light'
+                                          ? 'rgba(15,23,42,0.1)'
+                                          : 'rgba(255,255,255,0.1)'
+                                    }}
+                                  />
+                                </div>
+                              </>
+                            )}
+                          </div>
+                          <div className="min-w-0 w-full">
+                            <div className="text-[11px] font-medium text-white flex items-center justify-center gap-1">
+                              {opt.id === 'dark' ? (
+                                <Moon className="w-3 h-3 text-indigo-300" />
+                              ) : opt.id === 'light' ? (
+                                <Sun className="w-3 h-3 text-amber-300" />
+                              ) : (
+                                <Monitor className="w-3 h-3 text-sky-300" />
+                              )}
+                              <span>{opt.name}</span>
+                              {opt.isDefault && (
+                                <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-white/55 font-normal">
+                                  Default
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-white/45 truncate mt-0.5">
+                              {opt.description}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* App Icon */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium text-white">
+                        <Sparkles className="w-3.5 h-3.5 text-fuchsia-300" />
+                        App Icon
+                      </div>
+                      <div className="text-[11px] text-white/50 mt-0.5">
+                        Choose Velvy&apos;s icon — applies immediately to the macOS Dock and App
+                        Switcher.
+                      </div>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {APP_ICON_OPTIONS.map((opt) => {
+                      const activeIcon = snapshot.config.appIcon ?? 'warm-sunset';
+                      const selected = activeIcon === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => void window.velvy.updateSettings({ appIcon: opt.id })}
+                          aria-pressed={selected}
+                          className={`group relative flex flex-col items-center gap-2 p-3 rounded-xl border transition-all text-center ${
+                            selected
+                              ? 'bg-indigo-500/15 border-indigo-400/50 shadow-[0_0_0_1px_rgba(129,140,248,0.2)]'
+                              : 'bg-[var(--velvy-input-translucent)] border-white/[0.07] hover:border-white/20 hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          {selected && (
+                            <span
+                              aria-label="Active icon"
+                              className="absolute top-2 right-2 w-4 h-4 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                            </span>
+                          )}
+                          <img
+                            src={opt.src}
+                            alt={opt.name}
+                            draggable={false}
+                            className="w-14 h-14 object-contain drop-shadow-md transition-transform group-hover:scale-[1.04]"
+                          />
+                          <div className="min-w-0 w-full">
+                            <div className="text-[11px] font-medium text-white flex items-center justify-center gap-1">
+                              <span>{opt.name}</span>
+                              {opt.isDefault && (
+                                <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-white/55 font-normal">
+                                  Default
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-white/45 truncate mt-0.5">
+                              {opt.description}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Default Search Engine */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-1.5 font-medium text-white">
+                    <Search className="w-3.5 h-3.5 text-indigo-300" />
+                    Default Search Engine
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {SEARCH_ENGINES.map((eng) => {
+                      const selected = searchEngine === eng.id;
+                      return (
+                        <button
+                          key={eng.id}
+                          type="button"
+                          onClick={() => setSearchEngine(eng.id)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            selected
+                              ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
+                              : 'bg-[var(--velvy-input)] text-white/60 hover:text-white border border-white/[0.07]'
+                          }`}
+                        >
+                          {eng.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {searchEngine === 'custom' && (
+                    <div className="space-y-1 pt-1">
+                      <input
+                        value={customSearchUrl}
+                        onChange={(e) => setCustomSearchUrl(e.target.value)}
+                        placeholder="https://search.internal/?q=%s"
+                        className="w-full px-3 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
+                      />
+                      <div className="text-[10px] text-white/45">
+                        Must start with <code>http://</code> or <code>https://</code>. Use{' '}
+                        <code>%s</code> where the search query should be inserted.
+                      </div>
+                      {hasInvalidCustomSearch && (
+                        <div className="text-[10px] text-amber-300">
+                          {customSearchUrl.trim().length === 0
+                            ? 'Enter a custom search URL starting with http:// or https:// before saving.'
+                            : 'Invalid URL scheme — only http:// and https:// search templates are allowed.'}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Sidebar Behavior */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="font-medium text-white">Hover-to-Peek Sidebar</div>
+                    <div className="text-[11px] text-white/50 mt-0.5">
+                      Move the pointer to the left screen edge while collapsed to slide out the
+                      sidebar.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={hoverPeek}
+                    onClick={() => setHoverPeek((prev) => !prev)}
+                    className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+                      hoverPeek ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                        hoverPeek ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Tab Auto-Sleep */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium text-white">
+                        <Moon className="w-3.5 h-3.5 text-indigo-300" />
+                        Auto-Sleep Idle Tabs
+                      </div>
+                      <div className="text-[11px] text-white/50 mt-0.5">
+                        Put inactive Today tabs to sleep to free memory. Pinned tabs, Favorites,
+                        and active/audible tabs never sleep.
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <input
+                        type="number"
+                        min={0}
+                        max={1440}
+                        value={autoSleepMinutes}
+                        onChange={(e) => setAutoSleepMinutes(e.target.value)}
+                        className="w-16 px-2 py-1 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-xs text-right outline-none focus:border-indigo-400 select-text"
+                      />
+                      <span className="text-[11px] text-white/45">min</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {AUTO_SLEEP_PRESETS.map((preset) => {
+                      const selected = normalizedSleepMinutes === preset.minutes;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setAutoSleepMinutes(String(preset.minutes))}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            selected
+                              ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
+                              : 'bg-[var(--velvy-input)] text-white/60 hover:text-white border border-white/[0.07]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* IDE Mode URL Patterns */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-1.5 font-medium text-white">
+                    <Terminal className="w-3.5 h-3.5 text-amber-300" />
+                    IDE Shortcut Passthrough URL Patterns
+                  </div>
+                  <p className="text-[11px] text-white/50">
+                    Comma-separated URL substrings. Matching tabs automatically pass{' '}
+                    <code>⌘W</code>, <code>⌘P</code>, <code>⌘F</code>, and <code>⌘K</code>{' '}
+                    directly to the web app (ideal for <code>code-server</code>).
+                  </p>
+                  <input
+                    value={patternsText}
+                    onChange={(e) => setPatternsText(e.target.value)}
+                    placeholder="code-server, :8080, vscode"
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
+                  />
+                  {parsedPatterns.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {parsedPatterns.map((pat) => (
+                        <span
+                          key={pat}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-400/20 text-[10px] font-mono text-amber-200/90"
+                        >
+                          {pat}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'shortcuts' && (
+              <div className="space-y-3">
+                {/* Search + Filter Toolbar */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={shortcutQuery}
+                      onChange={(e) => setShortcutQuery(e.target.value)}
+                      placeholder="Filter shortcuts…"
+                      className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-[11px] text-white placeholder:text-white/35 outline-none focus:border-indigo-400 select-text"
+                    />
+                    {shortcutQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setShortcutQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={modifiedShortcutCount === 0}
+                    onClick={() => {
+                      setRecordingId(null);
+                      setShortcutDraft({ ...DEFAULT_SHORTCUTS });
+                    }}
+                    className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] border transition-colors ${
+                      modifiedShortcutCount === 0
+                        ? 'bg-white/[0.02] border-white/[0.05] text-white/25 cursor-not-allowed'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/[0.09] text-white/75 hover:text-white'
+                    }`}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset All
+                  </button>
+                </div>
+
+                {/* Category Filter Pills */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {(
+                    [
+                      { id: 'all', label: `All (${SHORTCUT_DEFINITIONS.length})` },
+                      { id: 'universal', label: 'Universal & IDE' },
+                      { id: 'normal', label: 'Normal Mode' },
+                      ...(modifiedShortcutCount > 0
+                        ? [{ id: 'modified' as const, label: `Customized (${modifiedShortcutCount})` }]
+                        : [])
+                    ] as Array<{ id: ShortcutFilter; label: string }>
+                  ).map((pill) => {
+                    const active = shortcutFilter === pill.id;
+                    return (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        onClick={() => setShortcutFilter(pill.id)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] transition-colors ${
+                          active
+                            ? 'bg-indigo-500/22 text-indigo-200 border border-indigo-400/35 font-medium'
+                            : 'bg-white/[0.04] text-white/55 hover:text-white border border-transparent'
+                        }`}
+                      >
+                        {pill.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {duplicateCombos.size > 0 && (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 text-[11px]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    Some actions share the same keybinding (highlighted in amber below).
+                  </div>
+                )}
+
+                {filteredShortcutGroups.length === 0 ? (
+                  <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-2">
+                    <div className="text-white/55 text-xs">
+                      {shortcutQuery.trim()
+                        ? <>No shortcuts match &ldquo;{shortcutQuery.trim()}&rdquo;.</>
+                        : 'No shortcuts in this category.'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShortcutQuery('');
+                        setShortcutFilter('all');
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white/80"
+                    >
+                      Clear filter
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {filteredShortcutGroups.map(({ group, defs }) => (
+                      <div
+                        key={group}
+                        className="rounded-xl bg-white/[0.025] border border-white/[0.08] overflow-hidden"
+                      >
+                        <div className="px-3 py-1.5 border-b border-white/[0.07] bg-[var(--velvy-inset-tint)] text-[10px] uppercase tracking-wider font-semibold text-white/45">
+                          {group === 'universal'
+                            ? 'Universal & IDE Mode — Always Active'
+                            : 'Normal Mode — Passed to App in IDE Mode'}
+                        </div>
+                        <div className="divide-y divide-white/[0.045]">
+                          {defs.map((def) => {
+                            const current = shortcutDraft[def.id];
+                            const isRecording = recordingId === def.id;
+                            const isModified = current !== def.defaultCombo;
+                            const isDuplicate =
+                              Boolean(current) && duplicateCombos.has(current.toLowerCase());
+
+                            return (
+                              <div
+                                key={def.id}
+                                className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] hover:bg-white/[0.02]"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="text-white/85 truncate">{def.label}</span>
+                                  {isModified && (
+                                    <span
+                                      title={`Default: ${formatShortcutDisplay(def.defaultCombo)}`}
+                                      className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0"
+                                    />
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setRecordingId(isRecording ? null : def.id)}
+                                    className={`min-w-[92px] px-2.5 py-1 rounded-md font-mono text-[11px] border transition-all ${
+                                      isRecording
+                                        ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/40 animate-pulse'
+                                        : isDuplicate
+                                          ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25'
+                                          : !current
+                                            ? 'bg-[var(--velvy-input)] border-white/[0.08] text-white/35 hover:text-white/70'
+                                            : isModified
+                                              ? 'bg-indigo-500/10 border-indigo-400/35 text-indigo-100 hover:border-indigo-400/70'
+                                              : 'bg-[var(--velvy-input)] border-white/[0.1] text-white/90 hover:border-indigo-400/60'
+                                    }`}
+                                  >
+                                    {isRecording ? 'Press keys…' : formatShortcutDisplay(current)}
+                                  </button>
+
+                                  {current && !isRecording && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setShortcutDraft((prev) => ({ ...prev, [def.id]: '' }))
+                                      }
+                                      title="Clear / Unbind shortcut"
+                                      className="p-1 rounded hover:bg-white/10 text-white/35 hover:text-rose-300"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  )}
+
+                                  {isModified && !isRecording && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setShortcutDraft((prev) => ({
+                                          ...prev,
+                                          [def.id]: def.defaultCombo
+                                        }))
+                                      }
+                                      title={`Reset to default (${formatShortcutDisplay(def.defaultCombo)})`}
+                                      className="p-1 rounded hover:bg-white/10 text-white/35 hover:text-indigo-300"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'passwords' && (
+              <div className="space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={passwordQuery}
+                      onChange={(e) => setPasswordQuery(e.target.value)}
+                      disabled={snapshot.passwordVaultLocked}
+                      placeholder="Filter by host, username, or note…"
+                      className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-[11px] text-white placeholder:text-white/35 outline-none focus:border-indigo-400 disabled:opacity-45 select-text"
+                    />
+                    {passwordQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setPasswordQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {!snapshot.passwordVaultLocked && snapshot.savedPasswords.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          vaultSessionRef.current += 1;
+                          clearAllRevealTimers();
+                          setRevealedPasswords({});
+                          void window.velvy.lockPasswordVault();
+                        }}
+                        title="Lock password vault and clear decrypted entries from memory"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-white/75 hover:text-white text-[11px] transition-colors"
+                      >
+                        <Lock className="w-3 h-3" />
+                        Lock
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={!snapshot.passwordVaultAvailable}
+                      onClick={() => void window.velvy.showOverlay({ type: 'password-editor' })}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Password
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-emerald-500/8 border border-emerald-400/20 text-[11px] text-emerald-200/90">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                    {snapshot.passwordVaultAvailable
+                      ? 'Encrypted locally via macOS Keychain (~/.config/velvy/passwords.enc.json)'
+                      : 'macOS Keychain encryption (safeStorage) unavailable on this session'}
+                  </span>
+                  <span className="text-[10px] text-white/45 font-mono shrink-0">⌘⇧\ Autofill</span>
+                </div>
+
+                {vaultError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-400/30 text-[11px] text-rose-200">
+                    {vaultError}
+                  </div>
+                )}
+
+                {snapshot.passwordVaultLocked ? (
+                  <div className="p-6 rounded-xl border border-white/[0.1] bg-white/[0.02] text-center space-y-3">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center mx-auto">
+                      <Lock className="w-5 h-5 text-emerald-300" />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="text-white/90 font-medium">Local Password Vault is Locked</div>
+                      <p className="text-[11px] text-white/50 max-w-sm mx-auto">
+                        Velvy only unlocks your encrypted vault on demand so macOS Keychain is
+                        never prompted during startup.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={vaultUnlocking}
+                      onClick={async () => {
+                        setVaultError(null);
+                        setVaultUnlocking(true);
+                        try {
+                          const res = await window.velvy.unlockPasswordVault();
+                          if (isMountedRef.current && !res.ok) {
+                            setVaultError(res.error || 'Failed to unlock password vault.');
+                          }
+                        } catch (err) {
+                          if (isMountedRef.current) {
+                            setVaultError(
+                              err instanceof Error ? err.message : 'Failed to unlock password vault.'
+                            );
+                          }
+                        } finally {
+                          if (isMountedRef.current) setVaultUnlocking(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-medium transition-colors"
+                    >
+                      <Unlock className="w-3.5 h-3.5" />
+                      {vaultUnlocking ? 'Unlocking…' : 'Unlock Vault with macOS Keychain'}
+                    </button>
+                  </div>
+                ) : filteredPasswords.length === 0 ? (
+                  <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-2">
+                    <KeyRound className="w-5 h-5 text-emerald-300/70 mx-auto" />
+                    <div className="text-white/80 font-medium">
+                      {snapshot.savedPasswords.length === 0
+                        ? 'No saved passwords yet'
+                        : 'No saved passwords match your filter'}
+                    </div>
+                    <p className="text-[11px] text-white/45 max-w-sm mx-auto">
+                      Click <strong className="text-white/75">Add Password</strong> above, or
+                      right-click any login form and choose{' '}
+                      <strong className="text-white/75">Save Login from Page…</strong> (or click the
+                      key icon in the URL bar).
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                    {filteredPasswords.map((item) => {
+                      const revealed = revealedPasswords[item.id];
+                      const isCopied = copiedPasswordId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px] hover:bg-white/[0.02]"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-white truncate">{item.host}</span>
+                              {item.note && (
+                                <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-white/50 truncate max-w-[160px]">
+                                  {item.note}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 text-[11px] text-white/60 font-mono">
+                              <span className="truncate">{item.username}</span>
+                              <span className="text-white/25">•</span>
+                              <span className="truncate text-white/75 select-text">
+                                {revealed ? revealed : '••••••••••••'}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleRevealPassword(item.id)}
+                              title={revealed ? 'Hide password' : 'Reveal password (15s)'}
+                              className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors"
+                            >
+                              {revealed ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySavedPassword(item.id)}
+                              title="Copy password"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.13] text-[10px] text-white/80 transition-colors"
+                            >
+                              {isCopied ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-300" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.velvy.showOverlay({
+                                  type: 'password-editor',
+                                  passwordId: item.id
+                                })
+                              }
+                              title="Edit password"
+                              className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const t = revealTimersRef.current.get(item.id);
+                                if (t) {
+                                  clearTimeout(t);
+                                  revealTimersRef.current.delete(item.id);
+                                }
+                                setRevealedPasswords((prev) => {
+                                  if (!(item.id in prev)) return prev;
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
+                                void window.velvy.deletePassword(item.id);
+                              }}
+                              title="Delete password"
+                              className="p-1.5 rounded-lg hover:bg-rose-500/20 text-white/45 hover:text-rose-300 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'routing' && (
+              <div className="space-y-3.5">
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                  <div className="text-[11px] text-white/60">
+                    When opening a URL in a new tab or clicking an external link, Velvy checks
+                    these rules in order and opens the tab in the matching Space. Supports wildcards
+                    (<code>*.internal</code>, <code>github.com/myorg/*</code>) or substrings (
+                    <code>localhost:8080</code>).
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={newRulePattern}
+                      onChange={(e) => setNewRulePattern(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddRoutingRule();
+                        }
+                      }}
+                      placeholder="Pattern e.g. *.internal or localhost:8080"
+                      className="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
+                    />
+                    <select
+                      value={newRuleSpaceId}
+                      onChange={(e) => setNewRuleSpaceId(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white text-[11px] outline-none focus:border-indigo-400"
+                    >
+                      {snapshot.config.spaces.map((sp) => (
+                        <option key={sp.id} value={sp.id}>
+                          {sp.icon} {sp.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!newRulePattern.trim()}
+                      onClick={handleAddRoutingRule}
+                      className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11px] font-medium transition-colors ${
+                        newRulePattern.trim()
+                          ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                          : 'bg-white/[0.06] text-white/30 cursor-not-allowed'
+                      }`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Rule
+                    </button>
+                  </div>
+                </div>
+
+                {routingRulesDraft.length === 0 ? (
+                  <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-1.5">
+                    <Route className="w-5 h-5 text-indigo-300/70 mx-auto" />
+                    <div className="text-white/80 font-medium">No Space routing rules yet</div>
+                    <p className="text-[11px] text-white/45 max-w-sm mx-auto">
+                      Add a rule above to automatically send work, homelab, or internal links to
+                      their dedicated Space.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                    {routingRulesDraft.map((rule) => {
+                      const targetSpace = snapshot.config.spaces.find((s) => s.id === rule.spaceId);
+                      return (
+                        <div
+                          key={rule.id}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px]"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={rule.enabled}
+                              onClick={() =>
+                                setRoutingRulesDraft((prev) =>
+                                  prev.map((r) =>
+                                    r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                                  )
+                                )
+                              }
+                              className={`relative w-8 h-4 rounded-full transition-colors shrink-0 ${
+                                rule.enabled ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                              }`}
+                            >
+                              <span
+                                className={`absolute top-0.5 left-0.5 w-3 h-3 rounded-full bg-white shadow transition-transform ${
+                                  rule.enabled ? 'translate-x-4' : 'translate-x-0'
+                                }`}
+                              />
+                            </button>
+                            <code
+                              className={`px-2 py-0.5 rounded bg-[var(--velvy-input)] border border-white/[0.08] font-mono truncate ${
+                                rule.enabled ? 'text-white/90' : 'text-white/35 line-through'
+                              }`}
+                            >
+                              {rule.pattern}
+                            </code>
+                            <span className="text-white/35 shrink-0">→</span>
+                            <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-white/80 truncate">
+                              {targetSpace
+                                ? `${targetSpace.icon} ${targetSpace.name}`
+                                : 'Unknown Space'}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRoutingRulesDraft((prev) => prev.filter((r) => r.id !== rule.id))
+                            }
+                            title="Delete rule"
+                            className="p-1 rounded hover:bg-white/10 text-white/40 hover:text-rose-300 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'pages' && (
+              <div className="space-y-3">
+                {snapshot.config.pageModifications.length === 0 ? (
+                  <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-2">
+                    <Eraser className="w-5 h-5 text-rose-400/70 mx-auto" />
+                    <div className="text-white/80 font-medium">No modified pages yet</div>
+                    <p className="text-[11px] text-white/45 max-w-sm mx-auto">
+                      Right-click anywhere on a web page and choose{' '}
+                      <strong className="text-white/75">Remove an Element…</strong> to visually pick
+                      and permanently hide annoying elements on that site.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-white/50">
+                        {snapshot.config.pageModifications.length}{' '}
+                        {snapshot.config.pageModifications.length === 1 ? 'site' : 'sites'} ·{' '}
+                        {totalRemovedElements} hidden{' '}
+                        {totalRemovedElements === 1 ? 'element' : 'elements'}
+                      </span>
+                      {(snapshot.config.pageModifications.length > 3 || pageQuery.length > 0) && (
+                        <div className="relative w-48">
+                          <Search className="w-3 h-3 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            value={pageQuery}
+                            onChange={(e) => setPageQuery(e.target.value)}
+                            placeholder="Filter hosts…"
+                            className="w-full pl-7 pr-6 py-1 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-[11px] text-white placeholder:text-white/35 outline-none focus:border-indigo-400 select-text"
+                          />
+                          {pageQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setPageQuery('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-white/40 hover:text-white"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {filteredPageMods.length === 0 ? (
+                      <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-2">
+                        <div className="text-white/55 text-xs">
+                          No modified hosts match &ldquo;{pageQuery.trim()}&rdquo;.
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPageQuery('')}
+                          className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white/80"
+                        >
+                          Clear filter
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {filteredPageMods.map((mod) => (
+                          <div
+                            key={mod.host}
+                            className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex items-center gap-2">
+                                <span className="font-medium text-white truncate">{mod.host}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] font-mono text-white/60 shrink-0">
+                                  {mod.selectors.length}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void window.velvy.clearPageModifications(mod.host)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] shrink-0 transition-colors"
+                              >
+                                Restore All
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {mod.selectors.map((sel) => (
+                                <span
+                                  key={sel}
+                                  className="inline-flex items-center gap-1.5 max-w-full px-2 py-1 rounded-md bg-[var(--velvy-input)] border border-white/[0.08] text-[10px] font-mono text-white/75"
+                                  title={sel}
+                                >
+                                  <span className="truncate max-w-[260px]">{sel}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void window.velvy.removePageSelector(mod.host, sel)
+                                    }
+                                    title="Restore this element"
+                                    className="text-white/45 hover:text-rose-300 shrink-0"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'privacy' && (
+              <div className="space-y-5">
+                {/* Built-in Ad & Tracker Blocker */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                      {snapshot.config.adBlocker.enabled ? (
+                        <ShieldCheck className="w-3 h-3 text-emerald-300" />
+                      ) : (
+                        <ShieldOff className="w-3 h-3 text-white/40" />
+                      )}
+                      Built-in Ad &amp; Tracker Blocker
+                    </span>
+                    {snapshot.config.adBlocker.enabled && (
+                      <button
+                        type="button"
+                        disabled={snapshot.adBlockerStatus.updating}
+                        onClick={() => void window.velvy.updateAdBlockerLists()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-45 text-[10px] text-white/75 hover:text-white transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${snapshot.adBlockerStatus.updating ? 'animate-spin' : ''}`}
+                        />
+                        {snapshot.adBlockerStatus.updating ? 'Updating Lists…' : 'Update Filter Lists'}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="font-medium text-white">
+                          Enable Built-in Ad &amp; Tracker Blocker
+                        </div>
+                        <div className="text-[11px] text-white/50 mt-0.5">
+                          Blocks ads and trackers using EasyList &amp; EasyPrivacy (auto-skips
+                          localhost and LAN apps). Turn this off anytime if you prefer uBlock Origin
+                          or another blocker from the Chrome Web Store.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={snapshot.config.adBlocker.enabled}
+                        onClick={() =>
+                          void window.velvy.updateAdBlockerConfig({
+                            enabled: !snapshot.config.adBlocker.enabled
+                          })
+                        }
+                        className={`relative w-10 h-5 rounded-full shrink-0 transition-colors ${
+                          snapshot.config.adBlocker.enabled
+                            ? 'bg-emerald-600'
+                            : 'bg-[var(--velvy-switch-off)]'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                            snapshot.config.adBlocker.enabled ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {snapshot.config.adBlocker.enabled && (
+                      <>
+                        <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            {(
+                              [
+                                { id: 'ads-and-trackers', label: 'Ads & Trackers' },
+                                { id: 'ads-only', label: 'Ads Only' }
+                              ] as const
+                            ).map((opt) => {
+                              const active = snapshot.config.adBlocker.mode === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    void window.velvy.updateAdBlockerConfig({ mode: opt.id })
+                                  }
+                                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                    active
+                                      ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/35'
+                                      : 'bg-[var(--velvy-input)] text-white/60 hover:text-white border border-white/[0.07]'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <label className="inline-flex items-center gap-2 text-[11px] text-white/70 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={snapshot.config.adBlocker.cosmeticFiltering}
+                              onChange={(e) =>
+                                void window.velvy.updateAdBlockerConfig({
+                                  cosmeticFiltering: e.target.checked
+                                })
+                              }
+                              className="rounded border-white/25 bg-[var(--velvy-input)] accent-emerald-500"
+                            />
+                            Hide ad placeholders (cosmetic CSS)
+                          </label>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-white/45">
+                          <span>
+                            {snapshot.adBlockerStatus.updating
+                              ? 'Downloading filter lists…'
+                              : snapshot.adBlockerStatus.error
+                                ? `List update error: ${snapshot.adBlockerStatus.error}`
+                                : snapshot.adBlockerStatus.ready
+                                  ? `Engine ready${
+                                      snapshot.adBlockerStatus.lastUpdatedAt
+                                        ? ` · Updated ${new Date(
+                                            snapshot.adBlockerStatus.lastUpdatedAt
+                                          ).toLocaleDateString()}`
+                                        : ''
+                                    }`
+                                  : 'Preparing filter engine…'}
+                          </span>
+                          <span className="text-white/35">
+                            Right-click any tab or page to pause per site
+                          </span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {snapshot.config.adBlocker.disabledHosts.length > 0 && (
+                    <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                      <div className="px-3.5 py-2 flex items-center justify-between text-[10px] uppercase tracking-wider text-white/45 bg-white/[0.02]">
+                        <span>
+                          Paused Sites ({snapshot.config.adBlocker.disabledHosts.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void window.velvy.updateAdBlockerConfig({ disabledHosts: [] })
+                          }
+                          className="normal-case text-[10px] text-white/55 hover:text-white transition-colors"
+                        >
+                          Clear all
+                        </button>
+                      </div>
+                      {snapshot.config.adBlocker.disabledHosts.map((host) => (
+                        <div
+                          key={host}
+                          className="px-3.5 py-2 flex items-center justify-between gap-3 text-[11px]"
+                        >
+                          <span className="font-mono text-white/85 truncate">{host}</span>
+                          <button
+                            type="button"
+                            onClick={() => void window.velvy.toggleAdBlockerForHost(host)}
+                            className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[10px] transition-colors shrink-0"
+                          >
+                            Turn On
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Site Permissions */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                      Site Permissions ({snapshot.config.sitePermissions.length})
+                    </span>
+                  </div>
+                  {snapshot.config.sitePermissions.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-dashed border-white/12 text-[11px] text-white/45">
+                      No saved permission rules yet. When a website requests Camera, Microphone,
+                      Screen Share, Notifications, Clipboard Read, Location, or Local Network
+                      access, Velvy will ask you first.
+                    </div>
+                  ) : (
+                    <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                      {snapshot.config.sitePermissions.map((rule) => (
+                        <div
+                          key={`${rule.host}::${rule.permission}`}
+                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px]"
+                        >
+                          <div className="min-w-0 flex items-center gap-2">
+                            <span className="font-medium text-white truncate">{rule.host}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] text-white/65 shrink-0">
+                              {PERMISSION_LABELS[rule.permission] ?? rule.permission}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${
+                                rule.decision === 'allow'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25'
+                                  : 'bg-rose-500/15 text-rose-300 border border-rose-400/25'
+                              }`}
+                            >
+                              {rule.decision === 'allow' ? 'Allowed' : 'Denied'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.velvy.revokeSitePermission(
+                                  rule.host,
+                                  rule.permission
+                                )
+                              }
+                              className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-white/65 hover:text-rose-200 text-[10px] transition-colors"
+                            >
+                              Reset
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Space Cookies & Cache */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                      <Database className="w-3 h-3 text-indigo-300" />
+                      Space Cookies &amp; Cache
+                    </span>
+                    {clearedNotice && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
+                        <Check className="w-3 h-3" />
+                        {clearedNotice}
+                      </span>
+                    )}
+                  </div>
+                  <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                    {snapshot.config.spaces.map((sp) => (
+                      <div
+                        key={sp.id}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px]"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span>{sp.icon}</span>
+                          <span className="font-medium text-white truncate">{sp.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-white/45 shrink-0">
+                            {sp.isolatedSession ? 'Isolated Session' : 'Shared Session'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleClearSpaceData(sp.id, 'cache', sp.name)}
+                            className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-white/80 text-[10px] transition-colors"
+                          >
+                            Clear Cache
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleClearSpaceData(sp.id, 'all', sp.name)}
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[10px] transition-colors"
+                          >
+                            Clear Cookies &amp; Data
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Trusted Self-Signed TLS Certificates */}
+                <div className="space-y-2">
+                  <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                    Trusted Self-Signed Certificates ({snapshot.config.trustedCerts.length})
+                  </span>
+                  {snapshot.config.trustedCerts.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-dashed border-white/12 text-[11px] text-white/45">
+                      No custom certificates trusted yet. When visiting an internal HTTPS app with a
+                      self-signed certificate, Velvy prompts you to pin its SHA-256 fingerprint.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {snapshot.config.trustedCerts.map((cert) => (
+                        <div
+                          key={cert.host}
+                          className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white/[0.03] border border-white/[0.08]"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-white truncate">{cert.host}</span>
+                              {cert.trustedAt && (
+                                <span className="text-[10px] text-white/40 shrink-0">
+                                  Trusted {formatDateShort(cert.trustedAt)}
+                                </span>
+                              )}
+                            </div>
+                            {cert.issuerName && (
+                              <div className="text-[10px] text-white/50 truncate">
+                                Issuer: {cert.issuerName}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-white/40 font-mono truncate">
+                              {cert.fingerprint}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void window.velvy.revokeTrustedCert(cert.host)}
+                            title="Revoke Trust"
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] shrink-0 transition-colors"
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'about' && (
+              <div className="space-y-4">
+                {/* Runtime Engine Grid + Live Update Check */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                        Runtime Engine
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/25 text-[10px] text-indigo-200 font-medium">
+                        macOS Apple Silicon (arm64)
+                      </span>
+                    </div>
+                    {showHiddenEngineTools && (
+                      <button
+                        type="button"
+                        disabled={checkingUpdates}
+                        onClick={() => void handleCheckTechStack()}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+                          checkingUpdates
+                            ? 'bg-indigo-500/15 border-indigo-400/30 text-indigo-200 cursor-wait'
+                            : 'bg-indigo-500/20 hover:bg-indigo-500/30 border-indigo-400/35 text-indigo-100'
+                        }`}
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${checkingUpdates ? 'animate-spin' : ''}`}
+                        />
+                        {checkingUpdates ? 'Checking…' : 'Check Updates'}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Overall Update Check Summary */}
+                  {showHiddenEngineTools && snapshot.techStackCheckedAt && !checkingUpdates && (
+                    <div
+                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-[11px] ${
+                        outdatedTechItems.length > 0
+                          ? 'bg-amber-500/12 border-amber-400/30 text-amber-200'
+                          : errorTechCount > 0
+                            ? 'bg-rose-500/12 border-rose-400/30 text-rose-200'
+                            : 'bg-emerald-500/10 border-emerald-400/25 text-emerald-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {outdatedTechItems.length > 0 ? (
+                          <>
+                            <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              <strong>{outdatedTechItems.length}</strong>{' '}
+                              {outdatedTechItems.length === 1 ? 'update' : 'updates'} available
+                              {errorTechCount > 0 ? ` · ${errorTechCount} failed` : ''}
+                            </span>
+                          </>
+                        ) : errorTechCount > 0 ? (
+                          <>
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Could not check {errorTechCount}{' '}
+                              {errorTechCount === 1 ? 'package' : 'packages'} (offline or registry
+                              timeout)
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              All {snapshot.techStack.length} runtime engines &amp; libraries are up
+                              to date
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10px] opacity-65">
+                          Checked {formatTimeShort(snapshot.techStackCheckedAt)}
+                        </span>
+                        {outdatedTechItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyUpdates()}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-[10px] font-medium text-amber-100 transition-colors"
+                          >
+                            {copiedUpdates ? (
+                              <>
+                                <Check className="w-2.5 h-2.5" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-2.5 h-2.5" />
+                                Copy List
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2.5 text-[11px]">
+                    {runtimeTechItems.map((item) => (
+                      <div
+                        key={item.id}
+                        title={
+                          showHiddenEngineTools && item.error
+                            ? `${item.description} (${item.error})`
+                            : item.description
+                        }
+                        className={`p-2.5 rounded-lg bg-[var(--velvy-input)] border transition-colors ${
+                          showHiddenEngineTools && item.status === 'update-available'
+                            ? 'border-amber-400/35'
+                            : showHiddenEngineTools && item.status === 'error'
+                              ? 'border-rose-400/30'
+                              : 'border-white/[0.06]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-white/45 text-[10px]">{item.name}</span>
+                          {showHiddenEngineTools && item.status === 'latest' && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[9px] font-medium">
+                              <Check className="w-2.5 h-2.5" />
+                              Latest
+                            </span>
+                          )}
+                          {showHiddenEngineTools && item.status === 'update-available' && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/18 text-amber-200 text-[9px] font-medium">
+                              <ArrowUpCircle className="w-2.5 h-2.5" />
+                              Update
+                            </span>
+                          )}
+                          {showHiddenEngineTools && item.status === 'error' && (
+                            <span
+                              title={item.error}
+                              className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 text-[9px] font-medium"
+                            >
+                              Error
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-baseline gap-1.5 mt-1 min-w-0">
+                          <span className="font-mono text-white truncate">
+                            {item.currentVersion}
+                          </span>
+                          {showHiddenEngineTools &&
+                            item.status === 'update-available' &&
+                            item.latestVersion && (
+                              <span className="font-mono text-[10px] text-amber-300 truncate shrink-0">
+                                → {item.latestVersion}
+                              </span>
+                            )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Technologies, Libraries & Build Toolchain (revealed on Settings icon triple-click) */}
+                {showHiddenEngineTools && (
+                  <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] overflow-hidden">
+                  <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                        Technologies &amp; Libraries
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] font-mono text-white/55">
+                        {libraryTechItems.length}
+                      </span>
+                    </div>
+                    {outdatedLibraryCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowOnlyTechUpdates((prev) => !prev)}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-medium border transition-colors ${
+                          showOnlyTechUpdates
+                            ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                            : 'bg-white/[0.05] border-white/[0.08] text-white/60 hover:text-white'
+                        }`}
+                      >
+                        Updates only ({outdatedLibraryCount})
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="divide-y divide-white/[0.06]">
+                    {TECH_LIBRARY_GROUPS.map((group) => {
+                      const groupItems: TechStackItem[] = libraryTechItems.filter(
+                        (item) =>
+                          item.category === group.category &&
+                          (!showOnlyTechUpdates || item.status === 'update-available')
+                      );
+                      if (groupItems.length === 0) return null;
+
+                      return (
+                        <div key={group.category}>
+                          <div className="px-3.5 py-1.5 bg-[var(--velvy-inset-tint)] text-[10px] uppercase tracking-wider font-semibold text-white/40">
+                            {group.label}
+                          </div>
+                          <div className="divide-y divide-white/[0.045]">
+                            {groupItems.map((item) => (
+                              <div
+                                key={item.id}
+                                className="px-3.5 py-2 flex items-center justify-between gap-3 text-[11px] hover:bg-white/[0.02]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-white/90 truncate">
+                                    {item.name}
+                                  </div>
+                                  <div className="text-[10px] text-white/40 truncate">
+                                    {item.description}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="font-mono text-white/75">
+                                    v{item.currentVersion}
+                                  </span>
+
+                                  {item.status === 'latest' && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/20 text-emerald-300 text-[10px] font-medium">
+                                      <Check className="w-2.5 h-2.5" />
+                                      Latest
+                                    </span>
+                                  )}
+
+                                  {item.status === 'update-available' && item.latestVersion && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/18 border border-amber-400/35 text-amber-200 font-mono text-[10px] font-medium">
+                                      <ArrowUpCircle className="w-2.5 h-2.5 shrink-0" />
+                                      v{item.latestVersion}
+                                    </span>
+                                  )}
+
+                                  {item.status === 'error' && (
+                                    <span
+                                      title={item.error}
+                                      className="px-1.5 py-0.5 rounded-md bg-rose-500/15 border border-rose-400/25 text-rose-300 text-[10px]"
+                                    >
+                                      Error
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+                )}
+
+                {/* Local Paths */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] divide-y divide-white/[0.06]">
+                  <div className="p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium text-white">
+                        <FileJson className="w-3.5 h-3.5 text-emerald-300" />
+                        Configuration File
+                      </div>
+                      <div className="text-[11px] text-white/45 font-mono truncate mt-0.5">
+                        {snapshot.configPath}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void window.velvy.openConfigFile()}
+                      className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/16 text-white text-[11px] shrink-0 transition-colors"
+                    >
+                      Open
+                    </button>
+                  </div>
+                  <div className="p-3.5 flex items-center gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium text-white">
+                        <FolderOpen className="w-3.5 h-3.5 text-indigo-300" />
+                        Chrome Extensions Directory
+                      </div>
+                      <div className="text-[11px] text-white/45 font-mono truncate mt-0.5">
+                        {snapshot.extensionsDir}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Sticky Footer Bar */}
+          <div className="px-5 py-3 border-t border-white/[0.08] bg-[var(--velvy-sidebar-solid)] flex items-center justify-between gap-3 text-xs shrink-0">
+            <div className="min-w-0 flex items-center gap-2 text-[11px]">
+              {savedToast ? (
+                <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                  <Check className="w-3.5 h-3.5" />
+                  Saved to config.json
+                </span>
+              ) : hasInvalidCustomSearch ? (
+                <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Enter a valid http(s):// custom search URL to save
+                </span>
+              ) : isDirty ? (
+                <span className="inline-flex items-center gap-1.5 text-amber-200/90">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  Unsaved changes
+                </span>
+              ) : activeTab === 'pages' || activeTab === 'privacy' || activeTab === 'passwords' ? (
+                <span className="text-white/40">Changes on this tab apply immediately</span>
+              ) : (
+                <span className="text-white/35">All changes saved</span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isDirty && (
+                <button
+                  type="button"
+                  onClick={handleDiscard}
+                  className="px-3 py-1.5 rounded-lg hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+                >
+                  Discard
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void window.velvy.hideOverlay()}
+                className="px-3.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-white/80 transition-colors"
+              >
+                Close
+              </button>
+              {(isDirty ||
+                activeTab === 'general' ||
+                activeTab === 'shortcuts' ||
+                activeTab === 'routing') && (
+                <button
+                  type="button"
+                  disabled={!isDirty || hasInvalidCustomSearch}
+                  onClick={() => void handleSave()}
+                  className={`px-4 py-1.5 rounded-lg font-medium transition-colors ${
+                    isDirty && !hasInvalidCustomSearch
+                      ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                      : 'bg-white/[0.06] text-white/30 cursor-not-allowed'
+                  }`}
+                >
+                  Save Changes
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

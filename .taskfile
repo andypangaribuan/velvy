@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+
+# Copyright (c) 2026.
+# Created by Andy Pangaribuan. All Rights Reserved.
+# This product is protected by copyright and distributed under
+# licenses restricting copying, distribution and decompilation.
+
+
+function main {
+  local options=(
+    "check   check the codes"
+    "run     run the app"
+    "build   build the dmg installer"
+  )
+
+  local selected="$1"
+  if [[ -z "$selected" ]]; then
+    selected=$(sq choose "$1" "options: " "${options[@]}")
+  else
+    shift
+  fi
+  [[ -z "$selected" ]] && return 0
+
+  case "$selected" in
+    check) _check ;;
+    run) _run "$@" ;;
+    build) _build "$@" ;;
+    *) echo "unknown option: $selected" ;;
+  esac
+}
+
+
+function _check {
+  npm run typecheck
+}
+
+function _run {
+  npm run dev
+}
+
+
+function _build {
+  npm run package:mac || return $?
+  echo ""
+  echo "app  : release/mac-arm64/Velvy.app"
+  echo "dmg  : release/Velvy-*.dmg"
+  echo "appId: studio.supervise.velvy"
+  echo "unsigned: xattr -cr /Applications/Velvy.app"
+}
+
+
+main "$@"

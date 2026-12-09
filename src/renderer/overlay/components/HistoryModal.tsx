@@ -8,11 +8,11 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import type { BrowserSnapshot, HistoryClearRange, HistoryEntry } from '@shared/types';
+import type { HistoryClearRange, HistoryEntry, SpaceConfig } from '@shared/types';
 import { getDisplayHost } from '@shared/url';
 
 interface Props {
-  snapshot: BrowserSnapshot;
+  spaces: SpaceConfig[];
 }
 
 interface HistoryGroup {
@@ -20,15 +20,17 @@ interface HistoryGroup {
   items: HistoryEntry[];
 }
 
-function getBucketLabel(iso: string, now: Date): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return 'Earlier';
+const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+const DATE_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
-  const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
-  const ts = date.getTime();
-
+function getBucketLabel(
+  iso: string,
+  startOfToday: number,
+  startOfYesterday: number,
+  startOfWeek: number
+): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return 'Older';
   if (ts >= startOfToday) return 'Today';
   if (ts >= startOfYesterday) return 'Yesterday';
   if (ts >= startOfWeek) return 'Earlier This Week';
@@ -36,12 +38,9 @@ function getBucketLabel(iso: string, now: Date): string {
 }
 
 function formatEntryTime(iso: string, isTodayOrYesterday: boolean): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  if (isTodayOrYesterday) {
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  return isTodayOrYesterday ? TIME_FMT.format(ts) : DATE_FMT.format(ts);
 }
 
 const CLEAR_OPTIONS: Array<{ range: HistoryClearRange; label: string }> = [
@@ -51,25 +50,32 @@ const CLEAR_OPTIONS: Array<{ range: HistoryClearRange; label: string }> = [
   { range: 'all', label: 'All Time' }
 ];
 
+// Only render inline data:image/ favicons so opening History never leaks visits or fires hundreds of network GETs
 const HistoryFavicon: React.FC<{ src?: string }> = ({ src }) => {
   const [failed, setFailed] = useState(false);
+  const safeInline =
+    typeof src === 'string' && src.length <= 2048 && /^data:image\/(png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon|gif);base64,/i.test(src)
+      ? src
+      : undefined;
   useEffect(() => {
     setFailed(false);
-  }, [src]);
-  if (!src || failed) {
+  }, [safeInline]);
+  if (!safeInline || failed) {
     return <Globe className="w-4 h-4 text-white/35 shrink-0" />;
   }
   return (
     <img
-      src={src}
+      src={safeInline}
       alt=""
+      loading="lazy"
+      decoding="async"
       className="w-4 h-4 rounded-sm shrink-0 object-contain"
       onError={() => setFailed(true)}
     />
   );
 };
 
-export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
+export const HistoryModal: React.FC<Props> = React.memo(({ spaces }) => {
   const [query, setQuery] = useState('');
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -78,6 +84,15 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const querySeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      querySeqRef.current += 1;
+    };
+  }, []);
 
   const loadHistory = useCallback(async (searchText: string) => {
     const seq = ++querySeqRef.current;
@@ -125,19 +140,22 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
 
   const spaceById = useMemo(() => {
     const map = new Map<string, { name: string; icon: string }>();
-    for (const sp of snapshot.config.spaces) {
+    for (const sp of spaces) {
       map.set(sp.id, { name: sp.name, icon: sp.icon });
     }
     return map;
-  }, [snapshot.config.spaces]);
+  }, [spaces]);
 
   const groups = useMemo<HistoryGroup[]>(() => {
     const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
+    const startOfWeek = startOfToday - 6 * 24 * 60 * 60 * 1000;
     const order = ['Today', 'Yesterday', 'Earlier This Week', 'Older'];
     const map = new Map<string, HistoryEntry[]>();
     for (const label of order) map.set(label, []);
     for (const entry of entries) {
-      const label = getBucketLabel(entry.visitedAt, now);
+      const label = getBucketLabel(entry.visitedAt, startOfToday, startOfYesterday, startOfWeek);
       const bucket = map.get(label);
       if (bucket) bucket.push(entry);
       else map.set(label, [entry]);
@@ -153,10 +171,16 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
   };
 
   const handleDeleteEntry = async (id: string): Promise<void> => {
-    const ok = await window.velvy.deleteHistoryEntry(id);
-    if (ok) {
-      setEntries((prev) => prev.filter((e) => e.id !== id));
-      setTotalCount((c) => Math.max(0, c - 1));
+    try {
+      const ok = await window.velvy.deleteHistoryEntry(id);
+      if (ok && mountedRef.current) {
+        setEntries((prev) => prev.filter((e) => e.id !== id));
+        setTotalCount((c) => Math.max(0, c - 1));
+      }
+    } catch {
+      if (mountedRef.current) {
+        setStatusMessage('Could not remove history entry.');
+      }
     }
   };
 
@@ -166,13 +190,20 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
       return;
     }
     setConfirmClearAll(false);
-    const res = await window.velvy.clearHistory(range);
-    setStatusMessage(
-      res.removed > 0
-        ? `Cleared ${res.removed} history ${res.removed === 1 ? 'entry' : 'entries'}.`
-        : 'No entries matched that time range.'
-    );
-    await loadHistory(query);
+    try {
+      const res = await window.velvy.clearHistory(range);
+      if (!mountedRef.current) return;
+      setStatusMessage(
+        res.removed > 0
+          ? `Cleared ${res.removed} history ${res.removed === 1 ? 'entry' : 'entries'}.`
+          : 'No entries matched that time range.'
+      );
+      await loadHistory(query);
+    } catch {
+      if (mountedRef.current) {
+        setStatusMessage('Failed to clear history.');
+      }
+    }
   };
 
   return (
@@ -218,9 +249,10 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && entries.length > 0) {
+                  const firstVisible = groups[0]?.items[0];
+                  if (e.key === 'Enter' && firstVisible) {
                     e.preventDefault();
-                    handleOpenEntry(entries[0], e.shiftKey || e.altKey);
+                    handleOpenEntry(firstVisible, e.shiftKey || e.altKey);
                   }
                 }}
                 placeholder="Search history by page title or URL…"
@@ -324,6 +356,7 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
                     return (
                       <div
                         key={entry.id}
+                        style={{ contentVisibility: 'auto', containIntrinsicSize: '0 52px' }}
                         onClick={(e) => handleOpenEntry(entry, e.shiftKey || e.altKey)}
                         className="group flex items-center gap-3 px-2.5 py-2 rounded-xl hover:bg-white/[0.06] cursor-pointer transition-colors"
                       >
@@ -408,4 +441,5 @@ export const HistoryModal: React.FC<Props> = ({ snapshot }) => {
       </div>
     </div>
   );
-};
+});
+HistoryModal.displayName = 'HistoryModal';

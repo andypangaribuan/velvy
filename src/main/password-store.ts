@@ -94,9 +94,15 @@ export class PasswordStore {
   private unlockInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private lastKnownAvailable = true;
+  private vaultFileExistsCache: boolean;
+  private summariesCache: SavedPasswordSummary[] | null = null;
+
+  constructor() {
+    this.vaultFileExistsCache = fs.existsSync(VELVY_PASSWORDS_PATH);
+  }
 
   hasVaultFile(): boolean {
-    return fs.existsSync(VELVY_PASSWORDS_PATH);
+    return this.vaultFileExistsCache;
   }
 
   /**
@@ -104,7 +110,7 @@ export class PasswordStore {
    * via macOS Keychain during this session (lazy unlock prevents startup Keychain prompts).
    */
   isLocked(): boolean {
-    return !this.unlocked && this.hasVaultFile();
+    return !this.unlocked && this.vaultFileExistsCache;
   }
 
   /**
@@ -119,6 +125,7 @@ export class PasswordStore {
     this.lockGeneration += 1;
     this.unlockInFlight = null;
     this.entries = [];
+    this.summariesCache = null;
     this.unlocked = false;
   }
 
@@ -133,8 +140,10 @@ export class PasswordStore {
 
   async ensureUnlocked(): Promise<{ ok: boolean; error?: string }> {
     if (this.unlocked) return { ok: true };
-    if (!this.hasVaultFile()) {
+    this.vaultFileExistsCache = fs.existsSync(VELVY_PASSWORDS_PATH);
+    if (!this.vaultFileExistsCache) {
       this.entries = [];
+      this.summariesCache = null;
       this.unlocked = true;
       return { ok: true };
     }
@@ -225,6 +234,7 @@ export class PasswordStore {
       );
 
       this.entries = validEntries;
+      this.summariesCache = null;
       this.unlocked = true;
 
       if (shouldReEncrypt && this.lockGeneration === gen) {
@@ -272,6 +282,7 @@ export class PasswordStore {
         mode: 0o600
       });
       fs.renameSync(tmpPath, VELVY_PASSWORDS_PATH);
+      this.vaultFileExistsCache = true;
     } catch (err) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -295,9 +306,12 @@ export class PasswordStore {
 
   listSummaries(): SavedPasswordSummary[] {
     if (this.isLocked()) return [];
-    return [...this.entries]
-      .sort((a, b) => a.host.localeCompare(b.host) || a.username.localeCompare(b.username))
-      .map((e) => this.toSummary(e));
+    if (!this.summariesCache) {
+      this.summariesCache = [...this.entries]
+        .sort((a, b) => a.host.localeCompare(b.host) || a.username.localeCompare(b.username))
+        .map((e) => this.toSummary(e));
+    }
+    return this.summariesCache;
   }
 
   findForHost(host: string): SavedPasswordSummary[] {
@@ -343,6 +357,12 @@ export class PasswordStore {
       }
 
       const nextEntries = this.entries.map((e) => ({ ...e }));
+      // Build O(1) lookup index so importing thousands of CSV logins is O(N + M) instead of O(N * M)
+      const indexByKey = new Map<string, number>();
+      for (let i = 0; i < nextEntries.length; i += 1) {
+        const e = nextEntries[i];
+        indexByKey.set(`${e.host}\0${e.username.toLowerCase()}`, i);
+      }
       let imported = 0;
       let skipped = 0;
       const now = new Date().toISOString();
@@ -356,10 +376,9 @@ export class PasswordStore {
           continue;
         }
         const note = input.note?.trim() || undefined;
-        const existingIdx = nextEntries.findIndex(
-          (e) => e.host === target.host && e.username.toLowerCase() === username.toLowerCase()
-        );
-        if (existingIdx >= 0) {
+        const key = `${target.host}\0${username.toLowerCase()}`;
+        const existingIdx = indexByKey.get(key);
+        if (existingIdx !== undefined) {
           nextEntries[existingIdx] = {
             ...nextEntries[existingIdx],
             host: target.host,
@@ -370,6 +389,7 @@ export class PasswordStore {
             updatedAt: now
           };
         } else {
+          indexByKey.set(key, nextEntries.length);
           nextEntries.push({
             id: `pwd-${crypto.randomUUID().slice(0, 10)}`,
             host: target.host,
@@ -388,6 +408,7 @@ export class PasswordStore {
         await this.writeEntriesAtomic(nextEntries, gen);
         if (this.lockGeneration === gen && this.unlocked) {
           this.entries = nextEntries;
+          this.summariesCache = null;
         }
       }
       return { imported, skipped };
@@ -455,6 +476,7 @@ export class PasswordStore {
       await this.writeEntriesAtomic(nextEntries, gen);
       if (this.lockGeneration === gen && this.unlocked) {
         this.entries = nextEntries;
+        this.summariesCache = null;
       }
       return this.toSummary(saved);
     });
@@ -472,6 +494,7 @@ export class PasswordStore {
         await this.writeEntriesAtomic(nextEntries, gen);
         if (this.lockGeneration === gen && this.unlocked) {
           this.entries = nextEntries;
+          this.summariesCache = null;
         }
         return true;
       } catch (err) {

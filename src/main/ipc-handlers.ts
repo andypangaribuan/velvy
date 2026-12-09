@@ -18,6 +18,9 @@ import type { ShortcutOverrides } from '@shared/shortcuts';
 import type { BrowserController } from './browser-controller';
 import type { WindowManager } from './window-manager';
 
+const isNonEmptyString = (val: unknown): val is string =>
+  typeof val === 'string' && val.length > 0;
+
 export function registerIpcHandlers(windowManager: WindowManager): void {
   // Enforce that only Velvy's trusted internal Shell & Overlay WebContents (mainFrame)
   // may invoke IPC handlers, routing each call to the exact owning BrowserController window.
@@ -29,6 +32,9 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       const controller = windowManager.getControllerForUiWebContents(event.sender);
       if (!controller || event.senderFrame !== event.sender.mainFrame) {
         throw new Error(`Unauthorized IPC sender for channel ${channel}`);
+      }
+      if (controller.isClosing || controller.win.isDestroyed()) {
+        return undefined;
       }
       return handler(controller, event, ...(args as Args));
     });
@@ -52,7 +58,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     )
   );
   handleUi(IPC.DELETE_HISTORY_ENTRY, (controller, _e, id: string) =>
-    typeof id === 'string' ? controller.deleteHistoryEntry(id) : false
+    isNonEmptyString(id) ? controller.deleteHistoryEntry(id) : false
   );
   handleUi(IPC.CLEAR_HISTORY, (controller, _e, range: HistoryClearRange) => {
     const valid: HistoryClearRange =
@@ -83,34 +89,49 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       _e,
       url: string,
       target?: 'new-tab' | 'background-tab' | 'current-tab' | 'split-right'
-    ) => controller.openUrl(url, target)
+    ) => (typeof url === 'string' ? controller.openUrl(url, target) : Promise.resolve())
   );
-  handleUi(IPC.ACTIVATE_TAB, (controller, _e, tabId: string) => controller.activateTab(tabId));
-  handleUi(IPC.CLOSE_TAB, (controller, _e, tabId: string) => controller.closeTab(tabId));
+  handleUi(IPC.ACTIVATE_TAB, (controller, _e, tabId: string) =>
+    isNonEmptyString(tabId) ? controller.activateTab(tabId) : Promise.resolve()
+  );
+  handleUi(IPC.CLOSE_TAB, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.closeTab(tabId);
+  });
   handleUi(IPC.REOPEN_CLOSED_TAB, (controller, _e, spaceId?: string) =>
-    controller.reopenClosedTab(spaceId)
+    controller.reopenClosedTab(typeof spaceId === 'string' ? spaceId : undefined)
   );
   handleUi(IPC.TOGGLE_MUTE_TAB, (controller, _e, tabId?: string) =>
-    controller.toggleMuteTab(tabId)
+    controller.toggleMuteTab(typeof tabId === 'string' ? tabId : undefined)
   );
-  handleUi(IPC.PRINT_PAGE, (controller, _e, tabId?: string) => controller.printPage(tabId));
+  handleUi(IPC.PRINT_PAGE, (controller, _e, tabId?: string) =>
+    controller.printPage(typeof tabId === 'string' ? tabId : undefined)
+  );
   handleUi(IPC.SAVE_PAGE_AS_PDF, (controller, _e, tabId?: string) =>
-    controller.savePageAsPdf(tabId)
+    controller.savePageAsPdf(typeof tabId === 'string' ? tabId : undefined)
   );
   handleUi(IPC.MOVE_TAB_TO_SPACE, (controller, _e, tabId: string, targetSpaceId: string) =>
-    controller.moveTabToSpace(tabId, targetSpaceId)
+    isNonEmptyString(tabId) && isNonEmptyString(targetSpaceId)
+      ? controller.moveTabToSpace(tabId, targetSpaceId)
+      : Promise.resolve()
   );
   handleUi(
     IPC.REORDER_TODAY_TABS,
-    (controller, _e, spaceId: string, fromTabId: string, toTabId: string) =>
-      controller.reorderTodayTabs(spaceId, fromTabId, toTabId)
+    (controller, _e, spaceId: string, fromTabId: string, toTabId: string) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(fromTabId) && isNonEmptyString(toTabId)) {
+        controller.reorderTodayTabs(spaceId, fromTabId, toTabId);
+      }
+    }
   );
-  handleUi(IPC.RENAME_TAB, (controller, _e, tabId: string, name: string) =>
-    controller.renameTab(tabId, name)
-  );
-  handleUi(IPC.RENAME_PINNED, (controller, _e, spaceId: string, pinnedId: string, name: string) =>
-    controller.renamePinned(spaceId, pinnedId, name)
-  );
+  handleUi(IPC.RENAME_TAB, (controller, _e, tabId: string, name: string) => {
+    if (isNonEmptyString(tabId) && typeof name === 'string') {
+      controller.renameTab(tabId, name);
+    }
+  });
+  handleUi(IPC.RENAME_PINNED, (controller, _e, spaceId: string, pinnedId: string, name: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(pinnedId) && typeof name === 'string') {
+      controller.renamePinned(spaceId, pinnedId, name);
+    }
+  });
   handleUi(
     IPC.SHOW_TAB_CONTEXT_MENU,
     (
@@ -123,45 +144,61 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         pinnedId?: string;
         favoriteId?: string;
       }
-    ) => controller.showSidebarItemContextMenu(payload)
+    ) => {
+      if (payload && typeof payload === 'object' && isNonEmptyString(payload.spaceId)) {
+        controller.showSidebarItemContextMenu(payload);
+      }
+    }
   );
   handleUi(IPC.RELOAD_TAB, (controller, _e, tabId?: string, ignoreCache?: boolean) =>
-    controller.reloadTab(tabId, Boolean(ignoreCache))
+    controller.reloadTab(typeof tabId === 'string' ? tabId : undefined, Boolean(ignoreCache))
   );
-  handleUi(IPC.GO_BACK, (controller, _e, tabId?: string) => controller.goBack(tabId));
-  handleUi(IPC.GO_FORWARD, (controller, _e, tabId?: string) => controller.goForward(tabId));
+  handleUi(IPC.GO_BACK, (controller, _e, tabId?: string) =>
+    controller.goBack(typeof tabId === 'string' ? tabId : undefined)
+  );
+  handleUi(IPC.GO_FORWARD, (controller, _e, tabId?: string) =>
+    controller.goForward(typeof tabId === 'string' ? tabId : undefined)
+  );
   handleUi(IPC.TOGGLE_APP_MODE, (controller, _e, tabId?: string) =>
-    controller.toggleAppMode(tabId)
+    controller.toggleAppMode(typeof tabId === 'string' ? tabId : undefined)
   );
-  handleUi(IPC.TOGGLE_KEEP_ALIVE, (controller, _e, tabId: string) =>
-    controller.toggleKeepAlive(tabId)
+  handleUi(IPC.TOGGLE_KEEP_ALIVE, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.toggleKeepAlive(tabId);
+  });
+  handleUi(IPC.SLEEP_TAB, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.sleepTab(tabId);
+  });
+  handleUi(IPC.RESET_PINNED_TAB, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.resetPinnedTab(tabId);
+  });
+  handleUi(IPC.OPEN_DEVTOOLS, (controller, _e, tabId?: string) =>
+    controller.openDevTools(typeof tabId === 'string' ? tabId : undefined)
   );
-  handleUi(IPC.SLEEP_TAB, (controller, _e, tabId: string) => controller.sleepTab(tabId));
-  handleUi(IPC.RESET_PINNED_TAB, (controller, _e, tabId: string) =>
-    controller.resetPinnedTab(tabId)
-  );
-  handleUi(IPC.OPEN_DEVTOOLS, (controller, _e, tabId?: string) => controller.openDevTools(tabId));
   handleUi(IPC.SET_ZOOM, (controller, _e, factor: number, tabId?: string) => {
     if (typeof factor === 'number' && Number.isFinite(factor)) {
-      controller.setZoom(factor, tabId);
+      controller.setZoom(factor, typeof tabId === 'string' ? tabId : undefined);
     }
   });
   handleUi(IPC.COPY_CURRENT_URL, (controller) => controller.copyCurrentUrl());
-  handleUi(IPC.DUPLICATE_TAB, (controller, _e, tabId: string) => controller.duplicateTab(tabId));
-  handleUi(IPC.CLEAR_TODAY_TABS, (controller, _e, spaceId: string) =>
-    controller.clearTodayTabs(spaceId)
+  handleUi(IPC.DUPLICATE_TAB, (controller, _e, tabId: string) =>
+    isNonEmptyString(tabId) ? controller.duplicateTab(tabId) : Promise.resolve()
   );
-  handleUi(IPC.PIN_TAB, (controller, _e, tabId: string) => controller.pinTab(tabId));
-  handleUi(IPC.PROMOTE_TO_FAVORITE, (controller, _e, tabId: string) =>
-    controller.promoteToFavorite(tabId)
-  );
+  handleUi(IPC.CLEAR_TODAY_TABS, (controller, _e, spaceId: string) => {
+    if (isNonEmptyString(spaceId)) controller.clearTodayTabs(spaceId);
+  });
+  handleUi(IPC.PIN_TAB, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.pinTab(tabId);
+  });
+  handleUi(IPC.PROMOTE_TO_FAVORITE, (controller, _e, tabId: string) => {
+    if (isNonEmptyString(tabId)) controller.promoteToFavorite(tabId);
+  });
 
   // Split view
   handleUi(IPC.OPEN_SPLIT_VIEW, (controller, _e, tabIdOrUrl: string) =>
-    controller.openSplitView(tabIdOrUrl)
+    isNonEmptyString(tabIdOrUrl) ? controller.openSplitView(tabIdOrUrl) : Promise.resolve()
   );
   handleUi(IPC.CLOSE_SPLIT_VIEW, (controller, _e, pane?: 'left' | 'right') =>
-    controller.closeSplitView(pane)
+    controller.closeSplitView(pane === 'left' ? 'left' : 'right')
   );
   handleUi(IPC.SWAP_SPLIT_PANES, (controller) => controller.swapSplitPanes());
   handleUi(IPC.SET_SPLIT_RATIO, (controller, _e, ratio: number) => {
@@ -169,12 +206,12 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       controller.setSplitRatio(ratio);
     }
   });
-  handleUi(IPC.FOCUS_PANE, (controller, _e, pane: 'left' | 'right') =>
-    controller.focusPane(pane)
-  );
-  handleUi(IPC.BEGIN_RESIZE_DRAG, (controller, _e, mode: 'sidebar' | 'split') =>
-    controller.setDraggingResize(mode)
-  );
+  handleUi(IPC.FOCUS_PANE, (controller, _e, pane: 'left' | 'right') => {
+    if (pane === 'left' || pane === 'right') controller.focusPane(pane);
+  });
+  handleUi(IPC.BEGIN_RESIZE_DRAG, (controller, _e, mode: 'sidebar' | 'split') => {
+    if (mode === 'sidebar' || mode === 'split') controller.setDraggingResize(mode);
+  });
   handleUi(IPC.END_RESIZE_DRAG, (controller) => controller.setDraggingResize(null));
 
   // Sidebar
@@ -185,93 +222,138 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     }
   });
   handleUi(IPC.SET_SIDEBAR_PEEK, (controller, _e, peeking: boolean) =>
-    controller.setSidebarPeek(peeking)
+    controller.setSidebarPeek(Boolean(peeking))
   );
 
   // Spaces, Favorites, Pinned
-  handleUi(IPC.SWITCH_SPACE, (controller, _e, spaceId: string) => controller.switchSpace(spaceId));
+  handleUi(IPC.SWITCH_SPACE, (controller, _e, spaceId: string) =>
+    isNonEmptyString(spaceId) ? controller.switchSpace(spaceId) : Promise.resolve()
+  );
   handleUi(IPC.CREATE_SPACE, (controller, _e, input: CreateSpaceInput) =>
-    controller.createSpace(input)
+    input && typeof input === 'object' ? controller.createSpace(input) : Promise.resolve()
   );
   handleUi(IPC.UPDATE_SPACE, (controller, _e, input: UpdateSpaceInput) =>
-    controller.updateSpace(input)
+    input && typeof input === 'object' ? controller.updateSpace(input) : Promise.resolve()
   );
-  handleUi(IPC.DELETE_SPACE, (controller, _e, spaceId: string) => controller.deleteSpace(spaceId));
+  handleUi(IPC.DELETE_SPACE, (controller, _e, spaceId: string) =>
+    isNonEmptyString(spaceId) ? controller.deleteSpace(spaceId) : Promise.resolve()
+  );
   handleUi(
     IPC.OPEN_FAVORITE,
     (controller, _e, spaceId: string, favoriteId: string, inSplit?: boolean) =>
-      controller.openFavorite(spaceId, favoriteId, Boolean(inSplit))
+      isNonEmptyString(spaceId) && isNonEmptyString(favoriteId)
+        ? controller.openFavorite(spaceId, favoriteId, Boolean(inSplit))
+        : Promise.resolve()
   );
-  handleUi(IPC.SAVE_FAVORITE, (controller, _e, input: SaveFavoriteInput) =>
-    controller.saveFavorite(input)
-  );
-  handleUi(IPC.DELETE_FAVORITE, (controller, _e, spaceId: string, favoriteId: string) =>
-    controller.deleteFavorite(spaceId, favoriteId)
-  );
+  handleUi(IPC.SAVE_FAVORITE, (controller, _e, input: SaveFavoriteInput) => {
+    if (input && typeof input === 'object') controller.saveFavorite(input);
+  });
+  handleUi(IPC.DELETE_FAVORITE, (controller, _e, spaceId: string, favoriteId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(favoriteId)) {
+      controller.deleteFavorite(spaceId, favoriteId);
+    }
+  });
   handleUi(
     IPC.REORDER_FAVORITES,
-    (controller, _e, spaceId: string, fromId: string, toId: string) =>
-      controller.reorderFavorites(spaceId, fromId, toId)
+    (controller, _e, spaceId: string, fromId: string, toId: string) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(fromId) && isNonEmptyString(toId)) {
+        controller.reorderFavorites(spaceId, fromId, toId);
+      }
+    }
   );
   handleUi(
     IPC.OPEN_PINNED,
     (controller, _e, spaceId: string, pinnedId: string, inSplit?: boolean) =>
-      controller.openPinned(spaceId, pinnedId, Boolean(inSplit))
+      isNonEmptyString(spaceId) && isNonEmptyString(pinnedId)
+        ? controller.openPinned(spaceId, pinnedId, Boolean(inSplit))
+        : Promise.resolve()
   );
-  handleUi(IPC.DELETE_PINNED, (controller, _e, spaceId: string, pinnedId: string) =>
-    controller.deletePinned(spaceId, pinnedId)
-  );
+  handleUi(IPC.DELETE_PINNED, (controller, _e, spaceId: string, pinnedId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(pinnedId)) {
+      controller.deletePinned(spaceId, pinnedId);
+    }
+  });
   handleUi(
     IPC.REORDER_PINNED_ITEMS,
-    (controller, _e, spaceId: string, fromId: string, toId: string) =>
-      controller.reorderPinnedItems(spaceId, fromId, toId)
+    (controller, _e, spaceId: string, fromId: string, toId: string) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(fromId) && isNonEmptyString(toId)) {
+        controller.reorderPinnedItems(spaceId, fromId, toId);
+      }
+    }
   );
-  handleUi(IPC.CREATE_PINNED_FOLDER, (controller, _e, spaceId: string, title: string) =>
-    controller.createPinnedFolder(spaceId, title)
-  );
-  handleUi(IPC.TOGGLE_PINNED_FOLDER, (controller, _e, spaceId: string, folderId: string) =>
-    controller.togglePinnedFolder(spaceId, folderId)
-  );
+  handleUi(IPC.CREATE_PINNED_FOLDER, (controller, _e, spaceId: string, title: string) => {
+    if (isNonEmptyString(spaceId) && typeof title === 'string') {
+      controller.createPinnedFolder(spaceId, title);
+    }
+  });
+  handleUi(IPC.TOGGLE_PINNED_FOLDER, (controller, _e, spaceId: string, folderId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(folderId)) {
+      controller.togglePinnedFolder(spaceId, folderId);
+    }
+  });
 
   // Bookmarks
   handleUi(
     IPC.ADD_BOOKMARK,
-    (controller, _e, spaceId: string, input: { title: string; url: string; iconUrl?: string }) =>
-      controller.addBookmark(spaceId, input)
+    (controller, _e, spaceId: string, input: { title: string; url: string; iconUrl?: string }) => {
+      if (isNonEmptyString(spaceId) && input && typeof input === 'object' && typeof input.url === 'string') {
+        controller.addBookmark(spaceId, input);
+      }
+    }
   );
   handleUi(
     IPC.UPDATE_BOOKMARK,
-    (controller, _e, spaceId: string, bookmarkId: string, patch: { title: string; url: string }) =>
-      controller.updateBookmark(spaceId, bookmarkId, patch)
+    (controller, _e, spaceId: string, bookmarkId: string, patch: { title: string; url: string }) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(bookmarkId) && patch && typeof patch === 'object') {
+        controller.updateBookmark(spaceId, bookmarkId, patch);
+      }
+    }
   );
   handleUi(
     IPC.RENAME_BOOKMARK,
-    (controller, _e, spaceId: string, bookmarkId: string, title: string) =>
-      controller.renameBookmark(spaceId, bookmarkId, title)
+    (controller, _e, spaceId: string, bookmarkId: string, title: string) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(bookmarkId) && typeof title === 'string') {
+        controller.renameBookmark(spaceId, bookmarkId, title);
+      }
+    }
   );
-  handleUi(IPC.DELETE_BOOKMARK, (controller, _e, spaceId: string, bookmarkId: string) =>
-    controller.deleteBookmark(spaceId, bookmarkId)
-  );
+  handleUi(IPC.DELETE_BOOKMARK, (controller, _e, spaceId: string, bookmarkId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(bookmarkId)) {
+      controller.deleteBookmark(spaceId, bookmarkId);
+    }
+  });
   handleUi(
     IPC.REORDER_BOOKMARKS,
-    (controller, _e, spaceId: string, fromId: string, toId: string) =>
-      controller.reorderBookmarks(spaceId, fromId, toId)
+    (controller, _e, spaceId: string, fromId: string, toId: string) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(fromId) && isNonEmptyString(toId)) {
+        controller.reorderBookmarks(spaceId, fromId, toId);
+      }
+    }
   );
-  handleUi(IPC.SHOW_BOOKMARK_CONTEXT_MENU, (controller, _e, spaceId: string, bookmarkId: string) =>
-    controller.showBookmarkContextMenu(spaceId, bookmarkId)
-  );
+  handleUi(IPC.SHOW_BOOKMARK_CONTEXT_MENU, (controller, _e, spaceId: string, bookmarkId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(bookmarkId)) {
+      controller.showBookmarkContextMenu(spaceId, bookmarkId);
+    }
+  });
 
   // Overlay & Glance
   handleUi(IPC.SHOW_OVERLAY, (controller, _e, state: OverlayState) => controller.setOverlay(state));
   handleUi(IPC.HIDE_OVERLAY, (controller) => controller.setOverlay(null));
-  handleUi(IPC.SET_TAB_SWITCHER_INDEX, (controller, _e, index: number) =>
-    controller.setTabSwitcherIndex(index)
-  );
+  handleUi(IPC.SET_TAB_SWITCHER_INDEX, (controller, _e, index: number) => {
+    if (typeof index === 'number' && Number.isFinite(index)) {
+      controller.setTabSwitcherIndex(index);
+    }
+  });
   handleUi(IPC.COMMIT_TAB_SWITCHER, (controller, _e, index?: number, inSplit?: boolean) =>
-    controller.commitTabSwitcher(index, Boolean(inSplit))
+    controller.commitTabSwitcher(
+      typeof index === 'number' && Number.isFinite(index) ? index : undefined,
+      Boolean(inSplit)
+    )
   );
   handleUi(IPC.OPEN_GLANCE, (controller, _e, url: string, spaceId?: string) =>
-    controller.openGlance(url, spaceId)
+    typeof url === 'string'
+      ? controller.openGlance(url, typeof spaceId === 'string' ? spaceId : undefined)
+      : Promise.resolve()
   );
   handleUi(IPC.CLOSE_GLANCE, (controller) => controller.closeGlance());
   handleUi(IPC.EXPAND_GLANCE, (controller, _e, inSplit?: boolean) =>
@@ -288,20 +370,26 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   // Find in page
   handleUi(
     IPC.FIND_IN_PAGE,
-    (controller, _e, query: string, forward?: boolean, findNext?: boolean) =>
-      controller.findInPage(query, forward ?? true, findNext ?? false)
+    (controller, _e, query: string, forward?: boolean, findNext?: boolean) => {
+      if (typeof query === 'string') {
+        controller.findInPage(query, forward ?? true, findNext ?? false);
+      }
+    }
   );
   handleUi(IPC.STOP_FIND, (controller) => controller.stopFind());
 
   // Certs, Basic Auth, Permissions & Privacy
   handleUi(
     IPC.RESPOND_CERT_PROMPT,
-    (controller, _e, requestId: string, decision: 'trust-permanent' | 'trust-once' | 'deny') =>
-      controller.certManager.respondCertPrompt(requestId, decision)
+    (controller, _e, requestId: string, decision: 'trust-permanent' | 'trust-once' | 'deny') => {
+      if (isNonEmptyString(requestId)) {
+        controller.certManager.respondCertPrompt(requestId, decision);
+      }
+    }
   );
-  handleUi(IPC.REVOKE_TRUSTED_CERT, (controller, _e, host: string) =>
-    controller.certManager.revokeTrustedCert(host)
-  );
+  handleUi(IPC.REVOKE_TRUSTED_CERT, (controller, _e, host: string) => {
+    if (isNonEmptyString(host)) controller.certManager.revokeTrustedCert(host);
+  });
   handleUi(
     IPC.RESPOND_AUTH_PROMPT,
     (
@@ -315,7 +403,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         password?: string;
         remember?: boolean;
       }
-    ) => controller.certManager.respondAuthPrompt(requestId, payload)
+    ) => {
+      if (isNonEmptyString(requestId) && payload && typeof payload === 'object') {
+        controller.certManager.respondAuthPrompt(requestId, payload);
+      }
+    }
   );
   handleUi(
     IPC.RESPOND_PERMISSION_PROMPT,
@@ -324,46 +416,66 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       _e,
       requestId: string,
       decision: 'allow-always' | 'allow-once' | 'deny-always' | 'deny-once'
-    ) => controller.certManager.respondPermissionPrompt(requestId, decision)
+    ) => {
+      if (isNonEmptyString(requestId)) {
+        controller.certManager.respondPermissionPrompt(requestId, decision);
+      }
+    }
   );
   handleUi(
     IPC.RESPOND_EXTENSION_PERMISSION_PROMPT,
-    (controller, _e, requestId: string, granted: boolean) =>
-      controller.certManager.respondExtensionPermissionPrompt(requestId, granted)
+    (controller, _e, requestId: string, granted: boolean) => {
+      if (isNonEmptyString(requestId)) {
+        controller.certManager.respondExtensionPermissionPrompt(requestId, Boolean(granted));
+      }
+    }
   );
   handleUi(
     IPC.REVOKE_SITE_PERMISSION,
-    (controller, _e, host: string, permission: SitePermissionType) =>
-      controller.certManager.revokeSitePermission(host, permission)
+    (controller, _e, host: string, permission: SitePermissionType) => {
+      if (isNonEmptyString(host) && isNonEmptyString(permission)) {
+        controller.certManager.revokeSitePermission(host, permission);
+      }
+    }
   );
   handleUi(IPC.CLEAR_SITE_DATA, (controller, _e, urlOrHost: string, spaceId?: string) =>
-    controller.clearSiteData(urlOrHost, spaceId)
+    isNonEmptyString(urlOrHost)
+      ? controller.clearSiteData(urlOrHost, typeof spaceId === 'string' ? spaceId : undefined)
+      : Promise.resolve()
   );
   handleUi(IPC.CLEAR_SPACE_DATA, (controller, _e, spaceId: string, scope: 'cache' | 'all') =>
-    controller.clearSpaceData(spaceId, scope)
+    isNonEmptyString(spaceId) && (scope === 'cache' || scope === 'all')
+      ? controller.clearSpaceData(spaceId, scope)
+      : Promise.resolve()
   );
 
   // Built-in Ad & Tracker Blocker
   handleUi(IPC.ADBLOCKER_UPDATE_CONFIG, (controller, _e, patch: Partial<AdBlockerConfig>) =>
-    controller.setAdBlockerConfig(patch)
+    patch && typeof patch === 'object' ? controller.setAdBlockerConfig(patch) : Promise.resolve()
   );
   handleUi(IPC.ADBLOCKER_TOGGLE_HOST, (controller, _e, urlOrHost: string) =>
-    controller.toggleAdBlockerForHost(urlOrHost)
+    isNonEmptyString(urlOrHost) ? controller.toggleAdBlockerForHost(urlOrHost) : Promise.resolve()
   );
   handleUi(IPC.ADBLOCKER_UPDATE_LISTS, (controller) => controller.adBlocker.updateFilterLists(true));
   handleUi(IPC.SHOW_ADBLOCKER_MENU, (controller) => controller.showAdBlockerMenuForActivePage());
 
   // Local Password Vault
   handleUi(IPC.SAVE_PASSWORD, (controller, _e, input: SavePasswordInput) =>
-    controller.savePassword(input)
+    input && typeof input === 'object'
+      ? controller.savePassword(input)
+      : Promise.resolve({ ok: false, error: 'Invalid input' })
   );
-  handleUi(IPC.DELETE_PASSWORD, (controller, _e, id: string) => controller.deletePassword(id));
-  handleUi(IPC.REVEAL_PASSWORD, (controller, _e, id: string) => controller.revealPassword(id));
+  handleUi(IPC.DELETE_PASSWORD, (controller, _e, id: string) =>
+    isNonEmptyString(id) ? controller.deletePassword(id) : Promise.resolve()
+  );
+  handleUi(IPC.REVEAL_PASSWORD, (controller, _e, id: string) =>
+    isNonEmptyString(id) ? controller.revealPassword(id) : Promise.resolve(null)
+  );
   handleUi(IPC.COPY_PASSWORD, (controller, _e, id: string) =>
-    controller.copyPasswordToClipboard(id)
+    isNonEmptyString(id) ? controller.copyPasswordToClipboard(id) : Promise.resolve(false)
   );
   handleUi(IPC.AUTOFILL_PASSWORD, (controller, _e, id: string) =>
-    controller.autofillPasswordById(id)
+    isNonEmptyString(id) ? controller.autofillPasswordById(id) : Promise.resolve(false)
   );
   handleUi(IPC.CAPTURE_PAGE_LOGIN, (controller) => controller.capturePageLoginAndOpenEditor());
   handleUi(IPC.SHOW_PASSWORD_MENU, (controller) => controller.showPasswordMenuForActivePage());
@@ -371,15 +483,21 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.LOCK_PASSWORD_VAULT, (controller) => controller.lockPasswordVault());
 
   // Downloads
-  handleUi(IPC.OPEN_DOWNLOAD, (controller, _e, id: string) =>
-    controller.downloadManager.open(id, controller.isPrivateWindow ? controller.id : null)
-  );
-  handleUi(IPC.REVEAL_DOWNLOAD, (controller, _e, id: string) =>
-    controller.downloadManager.reveal(id, controller.isPrivateWindow ? controller.id : null)
-  );
-  handleUi(IPC.CANCEL_DOWNLOAD, (controller, _e, id: string) =>
-    controller.downloadManager.cancel(id, controller.isPrivateWindow ? controller.id : null)
-  );
+  handleUi(IPC.OPEN_DOWNLOAD, (controller, _e, id: string) => {
+    if (isNonEmptyString(id)) {
+      controller.downloadManager.open(id, controller.isPrivateWindow ? controller.id : null);
+    }
+  });
+  handleUi(IPC.REVEAL_DOWNLOAD, (controller, _e, id: string) => {
+    if (isNonEmptyString(id)) {
+      controller.downloadManager.reveal(id, controller.isPrivateWindow ? controller.id : null);
+    }
+  });
+  handleUi(IPC.CANCEL_DOWNLOAD, (controller, _e, id: string) => {
+    if (isNonEmptyString(id)) {
+      controller.downloadManager.cancel(id, controller.isPrivateWindow ? controller.id : null);
+    }
+  });
   handleUi(IPC.CLEAR_DOWNLOADS, (controller) =>
     controller.downloadManager.clearCompleted(controller.isPrivateWindow ? controller.id : null)
   );
@@ -387,10 +505,12 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
 
   // Extensions (disabled inside Private browsing windows)
   handleUi(IPC.INSTALL_EXTENSION_ID, (controller, _e, input: string) => {
-    if (controller.isPrivateWindow) {
+    if (controller.isPrivateWindow || !isNonEmptyString(input)) {
       return Promise.resolve({
         ok: false,
-        error: 'Extensions cannot be installed from a Private window.'
+        error: controller.isPrivateWindow
+          ? 'Extensions cannot be installed from a Private window.'
+          : 'Invalid extension ID.'
       });
     }
     const activePartition = controller.getPartitionForSpace(controller.getActiveSpace());
@@ -406,15 +526,15 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     return controller.extensionManager.installUnpackedFromDialog(controller.win);
   });
   handleUi(IPC.TOGGLE_EXTENSION, (controller, _e, id: string) => {
-    if (controller.isPrivateWindow) return Promise.resolve();
+    if (controller.isPrivateWindow || !isNonEmptyString(id)) return Promise.resolve();
     return controller.extensionManager.toggleExtension(id);
   });
   handleUi(IPC.UNINSTALL_EXTENSION, (controller, _e, id: string) => {
-    if (controller.isPrivateWindow) return Promise.resolve();
+    if (controller.isPrivateWindow || !isNonEmptyString(id)) return Promise.resolve();
     return controller.extensionManager.uninstall(id);
   });
   handleUi(IPC.OPEN_EXTENSION_OPTIONS, (controller, _e, id: string) => {
-    if (controller.isPrivateWindow) return undefined;
+    if (controller.isPrivateWindow || !isNonEmptyString(id)) return undefined;
     const activePartition = controller.getPartitionForSpace(controller.getActiveSpace());
     const url = controller.extensionManager.getOptionsUrl(id, activePartition);
     if (url) {
@@ -459,7 +579,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         spaceRoutingRules?: SpaceRoutingRule[];
         shortcuts?: ShortcutOverrides;
       }
-    ) => controller.updateSettings(patch)
+    ) => {
+      if (patch && typeof patch === 'object') {
+        controller.updateSettings(patch);
+      }
+    }
   );
   handleUi(IPC.SET_RECORDING_SHORTCUT, (controller, _e, recording: boolean) =>
     controller.setRecordingShortcut(Boolean(recording))
@@ -470,9 +594,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   // Page element removal rules
   handleUi(IPC.START_ELEMENT_PICKER, (controller) => controller.startElementPicker());
   handleUi(IPC.REMOVE_PAGE_SELECTOR, (controller, _e, host: string, selector: string) =>
-    controller.removePageSelector(host, selector)
+    isNonEmptyString(host) && isNonEmptyString(selector)
+      ? controller.removePageSelector(host, selector)
+      : Promise.resolve()
   );
   handleUi(IPC.CLEAR_PAGE_MODIFICATIONS, (controller, _e, host: string) =>
-    controller.clearPageModifications(host)
+    isNonEmptyString(host) ? controller.clearPageModifications(host) : Promise.resolve()
   );
 }

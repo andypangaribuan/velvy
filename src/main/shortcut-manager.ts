@@ -1,7 +1,8 @@
 import type { Input, WebContents } from 'electron';
 import {
+  buildComboFromEvent,
   getPrimaryModifierForCombo,
-  matchesCombo,
+  normalizeComboString,
   type ShortcutMap
 } from '@shared/shortcuts';
 
@@ -47,10 +48,30 @@ export interface ShortcutActions {
   openShortcutsHelp: () => void;
 }
 
+interface NormalizedShortcutIndex {
+  source: ShortcutMap;
+  norm: Record<keyof ShortcutMap, string>;
+}
+
+const normalizedCache = new WeakMap<ShortcutMap, NormalizedShortcutIndex>();
+
+function getNormalizedShortcuts(shortcuts: ShortcutMap): Record<keyof ShortcutMap, string> {
+  const cached = normalizedCache.get(shortcuts);
+  if (cached && cached.source === shortcuts) return cached.norm;
+  const norm = {} as Record<keyof ShortcutMap, string>;
+  for (const [k, v] of Object.entries(shortcuts) as Array<[keyof ShortcutMap, string]>) {
+    norm[k] = v ? normalizeComboString(v).toLowerCase() : '';
+  }
+  normalizedCache.set(shortcuts, { source: shortcuts, norm });
+  return norm;
+}
+
 /**
  * Intercepts keyboard shortcuts via `before-input-event` using live user-configured
  * shortcuts from `~/.config/velvy/config.json`.
  *
+ * - Computes the canonical combo string ONCE per `keyDown` and bails out immediately on
+ *   plain character typing for minimal CPU overhead inside editors like `code-server`.
  * - Universal / IDE-Safe shortcuts work in both Normal Mode and `code-server` IDE Mode.
  * - Normal Mode shortcuts pass straight through to the web app when `appMode` is enabled.
  * - Bypassed completely while the user is recording a new keybinding in Settings.
@@ -69,7 +90,6 @@ export function attachShortcutHandler(
     const alt = input.alt;
     const shift = input.shift;
     const ctrl = input.control;
-    const shortcuts = actions.getShortcuts();
 
     // Track live Cmd/Shift modifier state so Cmd+Click on JS-handled links opens in background
     if (actions.onModifierState) {
@@ -91,6 +111,7 @@ export function attachShortcutHandler(
     // Release primary modifier of the switcher shortcut commits the Ctrl+Tab switcher HUD
     if (input.type === 'keyUp') {
       if (actions.isTabSwitcherOpen()) {
+        const shortcuts = actions.getShortcuts();
         const commitMod = getPrimaryModifierForCombo(shortcuts.switchPageNext) ?? 'control';
         const releasedCommitMod =
           (commitMod === 'control' &&
@@ -134,37 +155,45 @@ export function attachShortcutHandler(
       return;
     }
 
+    const tabSwitcherOpen = actions.isTabSwitcherOpen();
+
+    // Fast O(1) bailout for regular text typing (no Cmd/Ctrl/Opt modifier, not Fn key, switcher closed)
+    const rawCombo = buildComboFromEvent(input);
+    const eventCombo = rawCombo ? rawCombo.toLowerCase() : null;
+
+    if (!eventCombo) {
+      if (tabSwitcherOpen && !cmd && !alt) {
+        if (key === 'arrowdown' || key === 'arrowright') {
+          event.preventDefault();
+          actions.stepTabSwitcher(1);
+        } else if (key === 'arrowup' || key === 'arrowleft') {
+          event.preventDefault();
+          actions.stepTabSwitcher(-1);
+        } else if (key === 'enter') {
+          event.preventDefault();
+          actions.commitTabSwitcher(shift);
+        }
+      }
+      return;
+    }
+
+    const s = getNormalizedShortcuts(actions.getShortcuts());
+    const hit = (expected: string): boolean => Boolean(expected && eventCombo === expected);
+
     // Space Page Switcher (works in both Normal & IDE Mode; repeatable while holding)
-    if (matchesCombo(input, shortcuts.switchPagePrev)) {
+    if (hit(s.switchPagePrev)) {
       event.preventDefault();
       actions.stepTabSwitcher(-1);
       return;
     }
-    if (matchesCombo(input, shortcuts.switchPageNext)) {
+    if (hit(s.switchPageNext)) {
       event.preventDefault();
       actions.stepTabSwitcher(1);
       return;
     }
 
-    // While Tab Switcher HUD is open, consume only switcher navigation/commit keys
-    if (actions.isTabSwitcherOpen()) {
-      if (!cmd && !alt) {
-        if (key === 'arrowdown' || key === 'arrowright') {
-          event.preventDefault();
-          actions.stepTabSwitcher(1);
-          return;
-        }
-        if (key === 'arrowup' || key === 'arrowleft') {
-          event.preventDefault();
-          actions.stepTabSwitcher(-1);
-          return;
-        }
-        if (key === 'enter') {
-          event.preventDefault();
-          actions.commitTabSwitcher(shift);
-          return;
-        }
-      }
+    // While Tab Switcher HUD is open, ignore other modified shortcuts
+    if (tabSwitcherOpen) {
       return;
     }
 
@@ -174,22 +203,22 @@ export function attachShortcutHandler(
     // - All other tab/navigation shortcuts (Cmd+1..9, Cmd+R, etc.) are blocked behind the bar
     if (actions.isTransientBarOpen?.()) {
       if (input.isAutoRepeat) return;
-      if (matchesCombo(input, shortcuts.closeTab) || matchesCombo(input, shortcuts.ideCloseTab)) {
+      if (hit(s.closeTab) || hit(s.ideCloseTab)) {
         event.preventDefault();
         actions.hideOverlay();
         return;
       }
-      if (matchesCombo(input, shortcuts.commandBar) || matchesCombo(input, shortcuts.ideCommandBar)) {
+      if (hit(s.commandBar) || hit(s.ideCommandBar)) {
         event.preventDefault();
         actions.openCommandBar('new-tab');
         return;
       }
-      if (matchesCombo(input, shortcuts.editUrl) || matchesCombo(input, shortcuts.ideEditUrl)) {
+      if (hit(s.editUrl) || hit(s.ideEditUrl)) {
         event.preventDefault();
         actions.openCommandBar('current-tab');
         return;
       }
-      if (matchesCombo(input, shortcuts.findInPage) || matchesCombo(input, shortcuts.ideFindInPage)) {
+      if (hit(s.findInPage) || hit(s.ideFindInPage)) {
         event.preventDefault();
         actions.openFindBar();
         return;
@@ -202,78 +231,72 @@ export function attachShortcutHandler(
     // -----------------------------------------------------------------------
     if (input.isAutoRepeat) {
       // Only allow zoom shortcuts to auto-repeat on key hold
-      if (
-        !(!isShellOrOverlay && actions.isAppModeActive(wc)) &&
-        matchesCombo(input, shortcuts.zoomIn)
-      ) {
+      if (!(!isShellOrOverlay && actions.isAppModeActive(wc)) && hit(s.zoomIn)) {
         event.preventDefault();
         actions.zoomIn();
-      } else if (
-        !(!isShellOrOverlay && actions.isAppModeActive(wc)) &&
-        matchesCombo(input, shortcuts.zoomOut)
-      ) {
+      } else if (!(!isShellOrOverlay && actions.isAppModeActive(wc)) && hit(s.zoomOut)) {
         event.preventDefault();
         actions.zoomOut();
       }
       return;
     }
 
-    if (matchesCombo(input, shortcuts.ideToggleSidebar)) {
+    if (hit(s.ideToggleSidebar)) {
       event.preventDefault();
       actions.toggleSidebar();
       return;
     }
-    if (matchesCombo(input, shortcuts.toggleDevTools)) {
+    if (hit(s.toggleDevTools)) {
       event.preventDefault();
       actions.toggleDevTools();
       return;
     }
-    if (matchesCombo(input, shortcuts.ideCommandBar)) {
+    if (hit(s.ideCommandBar)) {
       event.preventDefault();
       actions.openCommandBar('new-tab');
       return;
     }
-    if (matchesCombo(input, shortcuts.ideEditUrl)) {
+    if (hit(s.ideEditUrl)) {
       event.preventDefault();
       actions.openCommandBar('current-tab');
       return;
     }
-    if (matchesCombo(input, shortcuts.ideCloseTab)) {
+    if (hit(s.ideCloseTab)) {
       event.preventDefault();
       actions.closeActiveTab();
       return;
     }
-    if (matchesCombo(input, shortcuts.ideReloadTab)) {
+    if (hit(s.ideReloadTab)) {
       event.preventDefault();
       actions.reloadActiveTab(false);
       return;
     }
-    if (matchesCombo(input, shortcuts.ideFindInPage)) {
+    if (hit(s.ideFindInPage)) {
       event.preventDefault();
       actions.openFindBar();
       return;
     }
-    if (matchesCombo(input, shortcuts.ideToggleSplitView)) {
+    if (hit(s.ideToggleSplitView)) {
       event.preventDefault();
       actions.toggleSplitView();
       return;
     }
-    if (matchesCombo(input, shortcuts.toggleAppMode)) {
+    if (hit(s.toggleAppMode)) {
       event.preventDefault();
       actions.toggleAppMode();
       return;
     }
-    if (matchesCombo(input, shortcuts.openExtensions)) {
+    if (hit(s.openExtensions)) {
       event.preventDefault();
       actions.openExtensions();
       return;
     }
-    if (matchesCombo(input, shortcuts.prevSpace)) {
+    if (hit(s.prevSpace)) {
       event.preventDefault();
       actions.cycleSpace(-1);
       return;
     }
-    if (matchesCombo(input, shortcuts.nextSpace)) {
+    if (hit(s.nextSpace)) {
       event.preventDefault();
       actions.cycleSpace(1);
       return;
@@ -297,117 +320,117 @@ export function attachShortcutHandler(
     // -----------------------------------------------------------------------
     // 2. Normal Mode Shortcuts
     // -----------------------------------------------------------------------
-    if (matchesCombo(input, shortcuts.toggleSidebar)) {
+    if (hit(s.toggleSidebar)) {
       event.preventDefault();
       actions.toggleSidebar();
       return;
     }
-    if (matchesCombo(input, shortcuts.newPrivateWindow)) {
+    if (hit(s.newPrivateWindow)) {
       event.preventDefault();
       actions.newPrivateWindow();
       return;
     }
-    if (matchesCombo(input, shortcuts.newWindow)) {
+    if (hit(s.newWindow)) {
       event.preventDefault();
       actions.newWindow();
       return;
     }
-    if (matchesCombo(input, shortcuts.openHistory)) {
+    if (hit(s.openHistory)) {
       event.preventDefault();
       actions.openHistory();
       return;
     }
-    if (matchesCombo(input, shortcuts.commandBar)) {
+    if (hit(s.commandBar)) {
       event.preventDefault();
       actions.openCommandBar('new-tab');
       return;
     }
-    if (matchesCombo(input, shortcuts.editUrl)) {
+    if (hit(s.editUrl)) {
       event.preventDefault();
       actions.openCommandBar('current-tab');
       return;
     }
-    if (matchesCombo(input, shortcuts.closeTab)) {
+    if (hit(s.closeTab)) {
       event.preventDefault();
       actions.closeActiveTab();
       return;
     }
-    if (matchesCombo(input, shortcuts.reopenClosedTab)) {
+    if (hit(s.reopenClosedTab)) {
       event.preventDefault();
       actions.reopenClosedTab();
       return;
     }
-    if (matchesCombo(input, shortcuts.toggleMuteTab)) {
+    if (hit(s.toggleMuteTab)) {
       event.preventDefault();
       actions.toggleMuteTab();
       return;
     }
-    if (matchesCombo(input, shortcuts.printPage)) {
+    if (hit(s.printPage)) {
       event.preventDefault();
       actions.printPage();
       return;
     }
-    if (matchesCombo(input, shortcuts.autofillPassword)) {
+    if (hit(s.autofillPassword)) {
       event.preventDefault();
       actions.autofillPassword();
       return;
     }
-    if (matchesCombo(input, shortcuts.hardReloadTab)) {
+    if (hit(s.hardReloadTab)) {
       event.preventDefault();
       actions.reloadActiveTab(true);
       return;
     }
-    if (matchesCombo(input, shortcuts.reloadTab)) {
+    if (hit(s.reloadTab)) {
       event.preventDefault();
       actions.reloadActiveTab(false);
       return;
     }
-    if (matchesCombo(input, shortcuts.findInPage)) {
+    if (hit(s.findInPage)) {
       event.preventDefault();
       actions.openFindBar();
       return;
     }
-    if (matchesCombo(input, shortcuts.toggleSplitView)) {
+    if (hit(s.toggleSplitView)) {
       event.preventDefault();
       actions.toggleSplitView();
       return;
     }
-    if (matchesCombo(input, shortcuts.copyCurrentUrl)) {
+    if (hit(s.copyCurrentUrl)) {
       event.preventDefault();
       actions.copyCurrentUrl();
       return;
     }
-    if (matchesCombo(input, shortcuts.goBack)) {
+    if (hit(s.goBack)) {
       event.preventDefault();
       actions.goBack();
       return;
     }
-    if (matchesCombo(input, shortcuts.goForward)) {
+    if (hit(s.goForward)) {
       event.preventDefault();
       actions.goForward();
       return;
     }
-    if (matchesCombo(input, shortcuts.zoomIn)) {
+    if (hit(s.zoomIn)) {
       event.preventDefault();
       actions.zoomIn();
       return;
     }
-    if (matchesCombo(input, shortcuts.zoomOut)) {
+    if (hit(s.zoomOut)) {
       event.preventDefault();
       actions.zoomOut();
       return;
     }
-    if (matchesCombo(input, shortcuts.zoomReset)) {
+    if (hit(s.zoomReset)) {
       event.preventDefault();
       actions.zoomReset();
       return;
     }
-    if (matchesCombo(input, shortcuts.openSettings)) {
+    if (hit(s.openSettings)) {
       event.preventDefault();
       actions.openSettings();
       return;
     }
-    if (matchesCombo(input, shortcuts.openShortcutsHelp)) {
+    if (hit(s.openShortcutsHelp)) {
       event.preventDefault();
       actions.openShortcutsHelp();
       return;

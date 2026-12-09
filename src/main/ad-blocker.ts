@@ -83,6 +83,8 @@ export class AdBlockerManager {
   private trackedSessions = new Map<Session, (wcId: number) => void>();
   private cosmeticCssKeys = new Map<number, string>();
   private cosmeticOpSeq = new Map<number, number>();
+  private disabledHostsRef: string[] | null = null;
+  private disabledHostsSet = new Set<string>();
 
   constructor(
     private configStore: ConfigStore,
@@ -91,6 +93,15 @@ export class AdBlockerManager {
 
   getConfig(): AdBlockerConfig {
     return this.configStore.get().adBlocker;
+  }
+
+  private getDisabledHostsSet(): Set<string> {
+    const disabled = this.getConfig().disabledHosts;
+    if (this.disabledHostsRef !== disabled) {
+      this.disabledHostsRef = disabled;
+      this.disabledHostsSet = new Set(disabled);
+    }
+    return this.disabledHostsSet;
   }
 
   getStatus(): AdBlockerStatus {
@@ -108,8 +119,7 @@ export class AdBlockerManager {
     if (!hostname) return true;
     const clean = normalizeBlockerHost(hostname);
     if (!clean) return true;
-    const disabled = this.getConfig().disabledHosts;
-    return disabled.includes(clean);
+    return this.getDisabledHostsSet().has(clean);
   }
 
   isActiveForHost(hostname: string | null): boolean {
@@ -118,7 +128,7 @@ export class AdBlockerManager {
     const clean = normalizeBlockerHost(hostname);
     if (!clean) return false;
     if (isInternalOrLocalHostname(clean)) return false;
-    if (this.isHostDisabled(clean)) return false;
+    if (this.getDisabledHostsSet().has(clean)) return false;
     return true;
   }
 
@@ -358,6 +368,19 @@ export class AdBlockerManager {
     }
   }
 
+  /**
+   * Detaches `onBeforeRequest` and releases the strong `Session` reference when
+   * an ephemeral Private window closes so closed Private sessions never leak in RAM.
+   */
+  detachSession(ses: Session): void {
+    if (!this.trackedSessions.delete(ses)) return;
+    try {
+      ses.webRequest.onBeforeRequest(null);
+    } catch {
+      // session may already be destroyed
+    }
+  }
+
   private syncSessionHandlers(): void {
     const enabled = this.getConfig().enabled;
     for (const [ses, onBlocked] of this.trackedSessions) {
@@ -432,7 +455,10 @@ export class AdBlockerManager {
       }
 
       const sourceHost = normalizeBlockerHost(sourceUrl);
-      if (sourceHost && (isInternalOrLocalHostname(sourceHost) || this.isHostDisabled(sourceHost))) {
+      if (
+        sourceHost &&
+        (isInternalOrLocalHostname(sourceHost) || this.getDisabledHostsSet().has(sourceHost))
+      ) {
         callback({});
         return;
       }

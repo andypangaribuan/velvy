@@ -71,6 +71,34 @@ export function looksLikeUrl(raw: string): boolean {
   return false;
 }
 
+/**
+ * Returns true if the input should NEVER be sent to a third-party search-suggestion endpoint:
+ * - any URL, port, IPv4/IPv6 address, or explicit scheme (including `sftp://`, `ssh://`, `postgres://`, `javascript:`, `data:`)
+ * - strings containing `://`, `//`, `@`, `\`, or leading `:` (credentials, paths, ports)
+ * - single-token internal hostnames matching configured internal apps/rules/certs
+ */
+export function shouldSuppressSearchSuggestions(
+  raw: string,
+  internalHints?: ReadonlySet<string>
+): boolean {
+  const input = raw.trim();
+  if (input.length < 2 || input.length > 160) return true;
+  if (looksLikeUrl(input)) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) return true;
+  if (input.startsWith(':') || input.includes('://') || input.includes('//') || input.includes('@') || input.includes('\\')) {
+    return true;
+  }
+  // Unbracketed IPv6 or host:port-like tokens
+  if (!/\s/.test(input) && /[0-9a-fA-F]*:[0-9a-fA-F]*:/.test(input)) {
+    return true;
+  }
+  if (internalHints && internalHints.size > 0 && !/\s/.test(input)) {
+    const lower = input.toLowerCase();
+    if (internalHints.has(lower)) return true;
+  }
+  return false;
+}
+
 export function normalizeUrlInput(
   raw: string,
   searchEngine: SearchEngineId = 'google',

@@ -117,11 +117,29 @@ export const OverlayApp: React.FC = () => {
         />
       );
     case 'cert-prompt':
-      return <CertPromptModal key={ov.requestId} prompt={ov} />;
+      return (
+        <CertPromptModal
+          key={ov.requestId}
+          prompt={ov}
+          isPrivateWindow={snapshot.isPrivateWindow}
+        />
+      );
     case 'auth-prompt':
-      return <AuthPromptModal key={ov.requestId} prompt={ov} />;
+      return (
+        <AuthPromptModal
+          key={ov.requestId}
+          prompt={ov}
+          isPrivateWindow={snapshot.isPrivateWindow}
+        />
+      );
     case 'permission-prompt':
-      return <PermissionPromptModal key={ov.requestId} prompt={ov} />;
+      return (
+        <PermissionPromptModal
+          key={ov.requestId}
+          prompt={ov}
+          isPrivateWindow={snapshot.isPrivateWindow}
+        />
+      );
     case 'extension-permission-prompt':
       return <ExtensionPermissionPromptModal key={ov.requestId} prompt={ov} />;
     case 'password-editor':
@@ -135,7 +153,7 @@ export const OverlayApp: React.FC = () => {
     case 'extensions':
       return <ExtensionsModal snapshot={snapshot} />;
     case 'history':
-      return <HistoryModal snapshot={snapshot} />;
+      return <HistoryModal spaces={snapshot.config.spaces} />;
     case 'settings':
       return <SettingsModal snapshot={snapshot} initialTab={ov.initialTab} />;
     case 'shortcuts':

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  app,
   BaseWindow,
   desktopCapturer,
   nativeTheme,
@@ -40,18 +41,32 @@ export class WindowManager {
   private configuredSessions = new WeakSet<Session>();
   private adBlockerInitialized = false;
   private isQuitting = false;
+  private autoSleepTimer: NodeJS.Timeout | null = null;
+  private readonly defaultDownloadsDir: string;
+  private cachedIsDefaultBrowser: boolean;
+  private lastPersistedSessionJson: string | null = null;
 
   constructor(configStore?: ConfigStore) {
     this.configStore = configStore ?? new ConfigStore();
     this.historyStore = new HistoryStore();
     this.passwordStore = new PasswordStore();
+    this.defaultDownloadsDir = app.getPath('downloads');
+    this.cachedIsDefaultBrowser = app.isDefaultProtocolClient('http');
 
     const cfg = this.configStore.get();
     nativeTheme.themeSource = cfg.theme;
     applyMacDockIcon(cfg.appIcon);
 
+    if (cfg.sessionRestore) {
+      try {
+        this.lastPersistedSessionJson = JSON.stringify(cfg.sessionRestore);
+      } catch {
+        this.lastPersistedSessionJson = null;
+      }
+    }
+
     this.downloadManager = new DownloadManager(
-      () => this.scheduleBroadcastAll(),
+      (privateWindowId) => this.broadcastForDownloadScope(privateWindowId ?? null),
       () => {
         const latest = this.configStore.get();
         return {
@@ -73,23 +88,24 @@ export class WindowManager {
       },
       selectTab: (wc) => {
         const owner = this.getControllerForWebContents(wc);
-        if (!owner || owner.isClosing || owner.win.isDestroyed()) return;
+        if (!owner || owner.isPrivateWindow || owner.isClosing || owner.win.isDestroyed()) return;
         owner.selectTabFromExtension(wc);
       },
       removeTab: (wc) => {
         const owner = this.getControllerForWebContents(wc);
-        if (!owner || owner.isClosing || owner.win.isDestroyed()) return;
+        if (!owner || owner.isPrivateWindow || owner.isClosing || owner.win.isDestroyed()) return;
         owner.removeTabFromExtension(wc);
       },
       getWindow: () => {
-        const target = this.getActiveController({ normalOnly: true }) ?? this.getActiveController();
+        // Strictly restrict Chrome Extensions to Normal windows (never attach to Private windows)
+        const target = this.getActiveController({ normalOnly: true });
         if (!target) {
-          throw new Error('No browser window available');
+          throw new Error('No normal browser window available for extension');
         }
         return target.win;
       },
       requestPermissions: (extensionId, extensionName, permissions, origins) => {
-        const target = this.getActiveController({ normalOnly: true }) ?? this.getActiveController();
+        const target = this.getActiveController({ normalOnly: true });
         if (!target) return Promise.resolve(false);
         return target.certManager.requestExtensionPermissions(
           extensionId,
@@ -98,13 +114,60 @@ export class WindowManager {
           origins
         );
       },
-      onChanged: () => this.scheduleBroadcastAll()
+      onChanged: () => this.scheduleBroadcastNormalWindows()
     });
 
-    // Propagate any shared ConfigStore update (Favorites, Spaces, Bookmarks, Settings, etc.) to all windows
+    // Reconcile sibling windows & broadcast whenever shared ConfigStore updates
     this.configStore.onDidChange(() => {
+      for (const ctrl of this.windows.values()) {
+        if (!ctrl.isPrivateWindow && !ctrl.isClosing && !ctrl.win.isDestroyed()) {
+          ctrl.syncTabsWithConfig();
+        }
+      }
+      this.syncAutoSleepTimer();
       this.scheduleBroadcastAll();
     });
+
+    this.syncAutoSleepTimer();
+  }
+
+  private broadcastForDownloadScope(privateWindowId: string | null): void {
+    if (privateWindowId) {
+      const priv = this.windows.get(privateWindowId);
+      if (priv && !priv.isClosing && !priv.win.isDestroyed()) {
+        priv.scheduleExternalBroadcast();
+      }
+      return;
+    }
+    this.scheduleBroadcastNormalWindows();
+  }
+
+  private scheduleBroadcastNormalWindows(): void {
+    for (const ctrl of this.windows.values()) {
+      if (!ctrl.isPrivateWindow && !ctrl.isClosing && !ctrl.win.isDestroyed()) {
+        ctrl.scheduleExternalBroadcast();
+      }
+    }
+  }
+
+  private syncAutoSleepTimer(): void {
+    const minutes = this.configStore.get().autoSleepMinutes;
+    if (!minutes || minutes <= 0) {
+      if (this.autoSleepTimer) {
+        clearInterval(this.autoSleepTimer);
+        this.autoSleepTimer = null;
+      }
+      return;
+    }
+    if (!this.autoSleepTimer) {
+      this.autoSleepTimer = setInterval(() => {
+        for (const ctrl of this.windows.values()) {
+          if (!ctrl.isClosing && !ctrl.win.isDestroyed()) {
+            ctrl.runAutoSleepCheck();
+          }
+        }
+      }, 30_000);
+    }
   }
 
   private getChromeCleanUserAgent(ses: Session): string {
@@ -126,9 +189,10 @@ export class WindowManager {
     const resolveOwner = (wc: WebContents | null | undefined): BrowserController | null => {
       if (opts?.privateWindowId) {
         const priv = this.windows.get(opts.privateWindowId);
-        if (priv && !priv.win.isDestroyed()) return priv;
+        // Never fall back to a Normal window when a Private window is closing/destroyed
+        return priv && !priv.isClosing && !priv.win.isDestroyed() ? priv : null;
       }
-      return this.getControllerForWebContents(wc) ?? this.getActiveController();
+      return this.getControllerForWebContents(wc) ?? this.getActiveController({ normalOnly: true });
     };
 
     ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
@@ -198,24 +262,46 @@ export class WindowManager {
     );
   }
 
+  /**
+   * Releases all Main Process listeners/handlers and scrubs ephemeral storage when a Private window closes.
+   * Called strictly AFTER all child tabs and popups in that Private window have been closed.
+   */
+  teardownPrivateSession(ses: Session): void {
+    this.adBlocker.detachSession(ses);
+    this.downloadManager.detachSession(ses);
+    try {
+      ses.setPermissionCheckHandler(null);
+      ses.setPermissionRequestHandler(null);
+      ses.setDisplayMediaRequestHandler(null);
+    } catch {
+      // ignore if session is already torn down
+    }
+    void ses.clearStorageData().catch(() => {});
+    void ses.clearCache().catch(() => {});
+    void ses.clearAuthCache().catch(() => {});
+  }
+
   private resolveWebContentsAndOwnerForFrame(
     frame?: Electron.WebFrameMain | null,
     privateWindowId?: string
   ): { owner: BrowserController; wc: WebContents } | null {
     if (privateWindowId) {
       const priv = this.windows.get(privateWindowId);
-      if (priv && !priv.win.isDestroyed()) {
+      if (priv && !priv.isClosing && !priv.win.isDestroyed()) {
         const wc = priv.resolveWebContentsForFrame(frame);
         if (wc) return { owner: priv, wc };
       }
+      // Strictly refuse cross-window fallback for Private sessions
+      return null;
     }
     if (frame) {
       for (const ctrl of this.windows.values()) {
+        if (ctrl.isClosing || ctrl.win.isDestroyed()) continue;
         const wc = ctrl.findExactWebContentsForFrame(frame);
         if (wc) return { owner: ctrl, wc };
       }
     }
-    const active = this.getActiveController();
+    const active = this.getActiveController({ normalOnly: true });
     const fallbackWc = active?.resolveWebContentsForFrame(frame) ?? null;
     return active && fallbackWc ? { owner: active, wc: fallbackWc } : null;
   }
@@ -260,6 +346,11 @@ export class WindowManager {
     return { x, y, width, height };
   }
 
+  refreshDefaultBrowserStatus(): boolean {
+    this.cachedIsDefaultBrowser = app.isDefaultProtocolClient('http');
+    return this.cachedIsDefaultBrowser;
+  }
+
   private createServices(): WindowServices {
     return {
       configStore: this.configStore,
@@ -268,7 +359,11 @@ export class WindowManager {
       adBlocker: this.adBlocker,
       downloadManager: this.downloadManager,
       extensionManager: this.extensionManager,
+      defaultDownloadsDir: this.defaultDownloadsDir,
+      getCachedIsDefaultBrowser: () => this.cachedIsDefaultBrowser,
+      refreshDefaultBrowserStatus: () => this.refreshDefaultBrowserStatus(),
       configureSession: (ses, opts) => this.configureSession(ses, opts),
+      teardownPrivateSession: (ses) => this.teardownPrivateSession(ses),
       createWindow: (opts) => this.createWindow(opts),
       getWindowCount: () => this.windows.size,
       scheduleBroadcastAll: () => this.scheduleBroadcastAll(),
@@ -281,7 +376,8 @@ export class WindowManager {
       handleAdBlockerHostToggledAll: (host, enabledForHost) =>
         this.handleAdBlockerHostToggledAll(host, enabledForHost),
       onSpaceDeleted: (spaceId, initiatorId) => this.onSpaceDeleted(spaceId, initiatorId),
-      persistNormalSessions: (closingWindowId) => this.persistNormalSessions(closingWindowId),
+      persistNormalSessions: (closingWindowId, windowBounds) =>
+        this.persistNormalSessions(closingWindowId, windowBounds),
       canSaveWindowBounds: (ctrl) => !ctrl.isPrivateWindow
     };
   }
@@ -294,9 +390,10 @@ export class WindowManager {
 
     const id = `win-${crypto.randomUUID().slice(0, 8)}`;
     const isPrivate = Boolean(opts?.isPrivate);
-    const hasNormalWindow = Array.from(this.windows.values()).some((w) => !w.isPrivateWindow);
-    const restoreSession =
-      !isPrivate && (opts?.restoreSession ?? !hasNormalWindow);
+    const hasNormalWindow = Array.from(this.windows.values()).some(
+      (w) => !w.isPrivateWindow && !w.isClosing && !w.win.isDestroyed()
+    );
+    const restoreSession = !isPrivate && (opts?.restoreSession ?? !hasNormalWindow);
     const initialBounds = this.computeInitialBounds(
       opts?.offsetFrom ?? (this.windows.size > 0 ? this.getActiveController()?.win : undefined)
     );
@@ -327,9 +424,21 @@ export class WindowManager {
       this.scheduleBroadcastAll();
     });
 
-    await ctrl.init();
+    try {
+      await ctrl.init();
+    } catch (err) {
+      this.windows.delete(id);
+      if (this.lastFocusedWindowId === id) {
+        this.lastFocusedWindowId = Array.from(this.windows.keys()).pop() ?? null;
+      }
+      ctrl.dispose();
+      if (!ctrl.win.isDestroyed()) {
+        ctrl.win.destroy();
+      }
+      throw err;
+    }
 
-    if (opts?.initialUrl && !ctrl.win.isDestroyed()) {
+    if (opts?.initialUrl && !ctrl.win.isDestroyed() && !ctrl.isClosing) {
       await ctrl.openUrl(opts.initialUrl, 'new-tab');
     }
 
@@ -338,7 +447,7 @@ export class WindowManager {
   }
 
   getAllWindows(): BrowserController[] {
-    return Array.from(this.windows.values()).filter((w) => !w.win.isDestroyed());
+    return Array.from(this.windows.values()).filter((w) => !w.isClosing && !w.win.isDestroyed());
   }
 
   getWindowCount(): number {
@@ -361,12 +470,26 @@ export class WindowManager {
         return ctrl;
       }
     }
+    // Fallback by exact Private session match (e.g. nested popup or early request)
+    if (!wc.isDestroyed()) {
+      const ses = wc.session;
+      for (const ctrl of this.windows.values()) {
+        if (ctrl.isPrivateWindow && ctrl.ownsSession(ses)) {
+          return ctrl;
+        }
+      }
+    }
     return null;
   }
 
   getActiveController(opts?: { normalOnly?: boolean }): BrowserController | null {
     const matches = (ctrl: BrowserController | undefined): ctrl is BrowserController =>
-      Boolean(ctrl && !ctrl.win.isDestroyed() && (!opts?.normalOnly || !ctrl.isPrivateWindow));
+      Boolean(
+        ctrl &&
+          !ctrl.isClosing &&
+          !ctrl.win.isDestroyed() &&
+          (!opts?.normalOnly || !ctrl.isPrivateWindow)
+      );
 
     const focusedWin = BaseWindow.getFocusedWindow();
     if (focusedWin) {
@@ -396,8 +519,13 @@ export class WindowManager {
     certificate: Certificate,
     callback: (isTrusted: boolean) => void
   ): void {
-    const owner = this.getControllerForWebContents(webContents) ?? this.getActiveController();
-    if (!owner) {
+    const exactOwner = this.getControllerForWebContents(webContents);
+    // Never route an orphaned ephemeral Private session cert error to a Normal window
+    const isEphemeralWc = Boolean(
+      webContents && !webContents.isDestroyed() && !webContents.session.isPersistent()
+    );
+    const owner = exactOwner ?? (isEphemeralWc ? null : this.getActiveController({ normalOnly: true }));
+    if (!owner || owner.isClosing || owner.win.isDestroyed()) {
       callback(false);
       return;
     }
@@ -411,8 +539,12 @@ export class WindowManager {
     authInfo: AuthInfo,
     callback: (username?: string, password?: string) => void
   ): void {
-    const owner = this.getControllerForWebContents(webContents) ?? this.getActiveController();
-    if (!owner) {
+    const exactOwner = this.getControllerForWebContents(webContents);
+    const isEphemeralWc = Boolean(
+      webContents && !webContents.isDestroyed() && !webContents.session.isPersistent()
+    );
+    const owner = exactOwner ?? (isEphemeralWc ? null : this.getActiveController({ normalOnly: true }));
+    if (!owner || owner.isClosing || owner.win.isDestroyed()) {
       callback();
       return;
     }
@@ -477,7 +609,7 @@ export class WindowManager {
 
   async handleAdBlockerHostToggledAll(host: string, enabledForHost: boolean): Promise<boolean> {
     let anyReloaded = false;
-    for (const ctrl of this.windows.values()) {
+    for (const ctrl of Array.from(this.windows.values())) {
       if (ctrl.isClosing || ctrl.win.isDestroyed()) continue;
       const reloaded = await ctrl.handleAdBlockerHostToggled(host, enabledForHost);
       if (reloaded) anyReloaded = true;
@@ -486,7 +618,7 @@ export class WindowManager {
   }
 
   async onSpaceDeleted(spaceId: string, initiatorId: string): Promise<void> {
-    for (const ctrl of this.windows.values()) {
+    for (const ctrl of Array.from(this.windows.values())) {
       if (ctrl.id === initiatorId || ctrl.isPrivateWindow || ctrl.isClosing || ctrl.win.isDestroyed()) {
         continue;
       }
@@ -497,15 +629,32 @@ export class WindowManager {
   /**
    * Builds and persists a unified `PersistedSessionState` across active normal windows.
    * - Private windows are always excluded.
-   * - When a secondary normal window closes while other normal windows remain open,
-   *   its tabs are omitted so closing an extra window never overwrites the main window's session.
-   * - When the last normal window closes or the app is quitting, all normal windows' tabs are persisted.
+   * - During app quit (`Cmd+Q`), per-window `'close'` calls are skipped so sequential teardown
+   *   never overwrites the complete multi-window session captured by `flushBeforeQuit()`.
+   * - Skips writing `config.json` when the serialized session (and optional bounds) is unchanged.
    */
-  persistNormalSessions(closingWindowId?: string): void {
+  persistNormalSessions(
+    closingWindowId?: string,
+    windowBounds?: { x?: number; y?: number; width: number; height: number }
+  ): void {
+    if (this.isQuitting && closingWindowId) {
+      return;
+    }
+
     const allNormal = Array.from(this.windows.values()).filter(
       (ctrl) => !ctrl.isPrivateWindow && ctrl.hasRestoredSession()
     );
-    if (allNormal.length === 0) return;
+    if (allNormal.length === 0) {
+      if (windowBounds) {
+        this.configStore.update(
+          (draft) => {
+            draft.windowBounds = windowBounds;
+          },
+          { silent: true }
+        );
+      }
+      return;
+    }
 
     const remainingNormal =
       closingWindowId && !this.isQuitting
@@ -540,12 +689,15 @@ export class WindowManager {
         if (!current) {
           mergedSpaces[spaceId] = { ...spSession };
         } else {
-          if (!current.activeTabId && spSession.activeTabId) {
+          const hadActive = Boolean(current.activeTabId);
+          if (!hadActive && spSession.activeTabId) {
             current.activeTabId = spSession.activeTabId;
             current.splitRightTabId = spSession.splitRightTabId;
             current.focusedPane = spSession.focusedPane;
+            current.splitRatio = spSession.splitRatio;
+          } else if (!hadActive && spSession.splitRatio !== 0.5) {
+            current.splitRatio = spSession.splitRatio;
           }
-          current.splitRatio = spSession.splitRatio;
         }
       }
     }
@@ -554,9 +706,17 @@ export class WindowManager {
       tabs: mergedTabs,
       spaces: mergedSpaces
     };
+    const nextJson = JSON.stringify(next);
+    const sessionChanged = nextJson !== this.lastPersistedSessionJson;
+    if (!sessionChanged && !windowBounds) {
+      return;
+    }
+
+    this.lastPersistedSessionJson = nextJson;
     this.configStore.update(
       (draft) => {
-        draft.sessionRestore = next;
+        if (sessionChanged) draft.sessionRestore = next;
+        if (windowBounds) draft.windowBounds = windowBounds;
       },
       { silent: true }
     );
@@ -564,7 +724,24 @@ export class WindowManager {
 
   flushBeforeQuit(): void {
     this.isQuitting = true;
-    this.persistNormalSessions();
+    if (this.autoSleepTimer) {
+      clearInterval(this.autoSleepTimer);
+      this.autoSleepTimer = null;
+    }
+    const activeNormal = this.getActiveController({ normalOnly: true });
+    const finalBounds =
+      activeNormal && !activeNormal.win.isDestroyed() ? activeNormal.win.getBounds() : undefined;
+    this.persistNormalSessions(
+      undefined,
+      finalBounds
+        ? {
+            x: finalBounds.x,
+            y: finalBounds.y,
+            width: finalBounds.width,
+            height: finalBounds.height
+          }
+        : undefined
+    );
     this.historyStore.flushNow();
   }
 }

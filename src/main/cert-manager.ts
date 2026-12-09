@@ -122,7 +122,8 @@ function detachDestroyedListener(wc: WebContents | null, listener?: () => void):
 
 export class CertAndAuthManager {
   private pendingCerts = new Map<string, PendingCertRequest>();
-  private sessionTrustedHosts = new Map<string, string>(); // host -> fingerprint (trust once)
+  private sessionTrustedHosts = new Map<string, string>(); // host -> fingerprint (trust once / private)
+  private sessionPermissions = new Map<string, 'allow' | 'deny'>(); // `${host}::${permission}` (private window session-only)
   private pendingAuths = new Map<string, PendingAuthRequest>();
   private pendingPermissions = new Map<string, PendingPermissionRequest>();
   private pendingExtensionPermissions = new Map<string, PendingExtensionPermissionRequest>();
@@ -131,7 +132,8 @@ export class CertAndAuthManager {
   constructor(
     private configStore: ConfigStore,
     private showOverlay: (state: OverlayState) => void,
-    private onConfigChanged: () => void
+    private onConfigChanged: () => void,
+    private isPrivateWindow = false
   ) {}
 
   private settleAuthRequest(req: PendingAuthRequest, username?: string, password?: string): void {
@@ -429,16 +431,22 @@ export class CertAndAuthManager {
     if (this.activePromptId === requestId) this.activePromptId = null;
 
     if (decision === 'trust-permanent') {
-      this.configStore.upsertTrustedCert({
-        host: req.host,
-        fingerprint: req.fingerprint,
-        issuerName: req.issuerName,
-        subjectName: req.subjectName,
-        validExpiry: req.validExpiry,
-        trustedAt: new Date().toISOString()
-      });
-      this.onConfigChanged();
-      this.resolveCertEntries(req, true);
+      if (this.isPrivateWindow) {
+        // Never persist visited hostnames or TLS fingerprints from a Private window to config.json
+        this.sessionTrustedHosts.set(req.host, req.fingerprint);
+        this.resolveCertEntries(req, true);
+      } else {
+        this.configStore.upsertTrustedCert({
+          host: req.host,
+          fingerprint: req.fingerprint,
+          issuerName: req.issuerName,
+          subjectName: req.subjectName,
+          validExpiry: req.validExpiry,
+          trustedAt: new Date().toISOString()
+        });
+        this.onConfigChanged();
+        this.resolveCertEntries(req, true);
+      }
     } else if (decision === 'trust-once') {
       this.sessionTrustedHosts.set(req.host, req.fingerprint);
       this.resolveCertEntries(req, true);
@@ -562,7 +570,8 @@ export class CertAndAuthManager {
 
     const username = payload.username ?? '';
     const password = payload.password ?? '';
-    if (payload.remember && username) {
+    // Never write Basic Auth host keys/credentials to disk from a Private browsing window
+    if (!this.isPrivateWindow && payload.remember && username) {
       void this.configStore.saveBasicAuth(req.storageKey, username, password);
     }
     this.settleAuthRequest(req, username, password);
@@ -596,6 +605,11 @@ export class CertAndAuthManager {
       host = '';
     }
     if (!host) return false;
+
+    const sessionKey = `${host}::${permission}`;
+    if (this.isPrivateWindow && this.sessionPermissions.has(sessionKey)) {
+      return this.sessionPermissions.get(sessionKey) === 'allow';
+    }
 
     const saved = this.configStore.getSitePermission(host, permission);
     if (saved) {
@@ -648,6 +662,15 @@ export class CertAndAuthManager {
     if (!host) {
       callback(false);
       return;
+    }
+
+    const sessionKey = `${host}::${permission}`;
+    if (this.isPrivateWindow && this.sessionPermissions.has(sessionKey)) {
+      const sessionDecision = this.sessionPermissions.get(sessionKey);
+      if (!(permission === 'openExternal' && sessionDecision === 'allow')) {
+        callback(sessionDecision === 'allow');
+        return;
+      }
     }
 
     const saved = this.configStore.getSitePermission(host, permission);
@@ -749,16 +772,24 @@ export class CertAndAuthManager {
     if (decision === 'allow-always') {
       // Never persist blanket `allow-always` for external protocol handlers (`ssh:`, `vscode:`, etc.)
       if (req.permission !== 'openExternal') {
-        this.configStore.upsertSitePermission(req.host, req.permission, 'allow');
-        this.onConfigChanged();
+        if (this.isPrivateWindow) {
+          this.sessionPermissions.set(`${req.host}::${req.permission}`, 'allow');
+        } else {
+          this.configStore.upsertSitePermission(req.host, req.permission, 'allow');
+          this.onConfigChanged();
+        }
       }
       this.resolvePermissionEntries(req, true);
     } else if (decision === 'allow-once') {
       // Strictly one-time grant for this prompt only (no session-wide elevation)
       this.resolvePermissionEntries(req, true);
     } else if (decision === 'deny-always') {
-      this.configStore.upsertSitePermission(req.host, req.permission, 'deny');
-      this.onConfigChanged();
+      if (this.isPrivateWindow) {
+        this.sessionPermissions.set(`${req.host}::${req.permission}`, 'deny');
+      } else {
+        this.configStore.upsertSitePermission(req.host, req.permission, 'deny');
+        this.onConfigChanged();
+      }
       this.resolvePermissionEntries(req, false);
     } else {
       this.resolvePermissionEntries(req, false);

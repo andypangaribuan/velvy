@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -56,7 +56,16 @@ const FaviconImg: React.FC<{ src?: string; fallback: React.ReactNode; className?
   }, [src]);
 
   if (!src || failed) return <>{fallback}</>;
-  return <img src={src} alt="" className={className} onError={() => setFailed(true)} />;
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      decoding="async"
+      className={className}
+      onError={() => setFailed(true)}
+    />
+  );
 };
 
 export const ShellApp: React.FC = () => {
@@ -80,11 +89,19 @@ export const ShellApp: React.FC = () => {
   const renameDoneRef = useRef(false);
   const renameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
 
+  const shortcuts = useMemo(
+    () => resolveShortcuts(snapshot?.config.shortcuts),
+    [snapshot?.config.shortcuts]
+  );
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (renameTimerRef.current) clearTimeout(renameTimerRef.current);
       if (copyUrlTimerRef.current) clearTimeout(copyUrlTimerRef.current);
     };
@@ -167,6 +184,7 @@ export const ShellApp: React.FC = () => {
   }, [snapshot?.draggingResize]);
 
   useEffect(() => {
+    setBookmarkTransferMsg(null);
     if (renaming) {
       renameDoneRef.current = true;
       setRenaming(null);
@@ -211,7 +229,6 @@ export const ShellApp: React.FC = () => {
 
   const todayTabs = spaceTabs.filter((t) => t.kind === 'today');
   const accent = activeSpace.accentColor || '#6366f1';
-  const shortcuts = resolveShortcuts(snapshot.config.shortcuts);
 
   const findRuntimeTabForFavorite = (favId: string): TabInfo | undefined =>
     spaceTabs.find((t) => t.favoriteId === favId);
@@ -1060,13 +1077,21 @@ export const ShellApp: React.FC = () => {
                       <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           onClick={async () => {
-                            const res = await window.velvy.importBookmarksHtml(activeSpace.id);
-                            if (res.cancelled) return;
-                            setBookmarkTransferMsg(
-                              res.ok
-                                ? `Imported ${res.count ?? 0}${res.skipped ? ` (${res.skipped} skipped)` : ''}`
-                                : res.error || 'Import failed'
-                            );
+                            try {
+                              const res = await window.velvy.importBookmarksHtml(activeSpace.id);
+                              if (!mountedRef.current || res.cancelled) return;
+                              setBookmarkTransferMsg(
+                                res.ok
+                                  ? `Imported ${res.count ?? 0}${res.skipped ? ` (${res.skipped} skipped)` : ''}`
+                                  : res.error || 'Import failed'
+                              );
+                            } catch (err) {
+                              if (mountedRef.current) {
+                                setBookmarkTransferMsg(
+                                  err instanceof Error ? err.message : 'Import failed'
+                                );
+                              }
+                            }
                           }}
                           title="Import Bookmarks HTML…"
                           className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white transition-colors"
@@ -1075,13 +1100,21 @@ export const ShellApp: React.FC = () => {
                         </button>
                         <button
                           onClick={async () => {
-                            const res = await window.velvy.exportBookmarksHtml(activeSpace.id);
-                            if (res.cancelled) return;
-                            setBookmarkTransferMsg(
-                              res.ok
-                                ? `Exported ${res.count ?? 0} bookmarks`
-                                : res.error || 'Export failed'
-                            );
+                            try {
+                              const res = await window.velvy.exportBookmarksHtml(activeSpace.id);
+                              if (!mountedRef.current || res.cancelled) return;
+                              setBookmarkTransferMsg(
+                                res.ok
+                                  ? `Exported ${res.count ?? 0} bookmarks`
+                                  : res.error || 'Export failed'
+                              );
+                            } catch (err) {
+                              if (mountedRef.current) {
+                                setBookmarkTransferMsg(
+                                  err instanceof Error ? err.message : 'Export failed'
+                                );
+                              }
+                            }
                           }}
                           title="Export Bookmarks HTML…"
                           className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white transition-colors"
@@ -1179,6 +1212,7 @@ export const ShellApp: React.FC = () => {
                           return (
                             <div
                               key={bm.id}
+                              style={{ contentVisibility: 'auto', containIntrinsicSize: '0 44px' }}
                               draggable={canDragBm}
                               onDragStart={(e) => {
                                 if (!canDragBm) return;

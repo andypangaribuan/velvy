@@ -264,6 +264,11 @@ export const SettingsModal: React.FC<{
       ? snapshot.activeSpaceId
       : snapshot.config.spaces[0]?.id || ''
   );
+  const [bezelWidthDraft, setBezelWidthDraft] = useState(() =>
+    clampWindowBezelWidth(snapshot.config.windowBezelWidth ?? DEFAULT_WINDOW_BEZEL_WIDTH)
+  );
+  const bezelWidthTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBezelWidthRef = useRef<number | null>(null);
   const [bookmarksTransferNotice, setBookmarksTransferNotice] = useState<{
     ok: boolean;
     text: string;
@@ -316,8 +321,47 @@ export const SettingsModal: React.FC<{
       clearAllRevealTimers();
       if (clearedTimerRef.current) clearTimeout(clearedTimerRef.current);
       if (settingsIconClickTimerRef.current) clearTimeout(settingsIconClickTimerRef.current);
+      if (bezelWidthTimerRef.current) {
+        clearTimeout(bezelWidthTimerRef.current);
+        if (pendingBezelWidthRef.current !== null) {
+          void window.velvy.updateSettings({ windowBezelWidth: pendingBezelWidthRef.current });
+          pendingBezelWidthRef.current = null;
+        }
+      }
     };
   }, []);
+
+  // Keep local bezel width draft synchronized with external config updates
+  const persistedBezelWidth = clampWindowBezelWidth(
+    snapshot.config.windowBezelWidth ?? DEFAULT_WINDOW_BEZEL_WIDTH
+  );
+  useEffect(() => {
+    if (pendingBezelWidthRef.current === null) {
+      setBezelWidthDraft(persistedBezelWidth);
+    }
+  }, [persistedBezelWidth]);
+
+  const flushBezelWidth = (value?: number): void => {
+    if (bezelWidthTimerRef.current) {
+      clearTimeout(bezelWidthTimerRef.current);
+      bezelWidthTimerRef.current = null;
+    }
+    const target = value ?? pendingBezelWidthRef.current;
+    pendingBezelWidthRef.current = null;
+    if (target !== null && target !== undefined) {
+      void window.velvy.updateSettings({ windowBezelWidth: clampWindowBezelWidth(target) });
+    }
+  };
+
+  const scheduleBezelWidthCommit = (next: number): void => {
+    const clamped = clampWindowBezelWidth(next);
+    setBezelWidthDraft(clamped);
+    pendingBezelWidthRef.current = clamped;
+    if (bezelWidthTimerRef.current) clearTimeout(bezelWidthTimerRef.current);
+    bezelWidthTimerRef.current = setTimeout(() => {
+      flushBezelWidth();
+    }, 90);
+  };
 
   const handleSettingsIconClick = (): void => {
     settingsIconClicksRef.current += 1;
@@ -624,10 +668,16 @@ export const SettingsModal: React.FC<{
   };
 
   useEffect(() => {
+    const fallbackSpaceId = snapshot.config.spaces.some((s) => s.id === snapshot.activeSpaceId)
+      ? snapshot.activeSpaceId
+      : snapshot.config.spaces[0]?.id || '';
     if (!snapshot.config.spaces.some((s) => s.id === newRuleSpaceId)) {
-      setNewRuleSpaceId(snapshot.activeSpaceId || snapshot.config.spaces[0]?.id || '');
+      setNewRuleSpaceId(fallbackSpaceId);
     }
-  }, [snapshot.config.spaces, snapshot.activeSpaceId, newRuleSpaceId]);
+    if (!snapshot.config.spaces.some((s) => s.id === transferSpaceId)) {
+      setTransferSpaceId(fallbackSpaceId);
+    }
+  }, [snapshot.config.spaces, snapshot.activeSpaceId, newRuleSpaceId, transferSpaceId]);
 
   const handleAddRoutingRule = (): void => {
     const cleanPattern = newRulePattern.trim();
@@ -1100,9 +1150,7 @@ export const SettingsModal: React.FC<{
                 {/* Window Bezel */}
                 {(() => {
                   const activeBezel = snapshot.config.windowBezel ?? true;
-                  const activeBezelWidth = clampWindowBezelWidth(
-                    snapshot.config.windowBezelWidth ?? DEFAULT_WINDOW_BEZEL_WIDTH
-                  );
+                  const activeBezelWidth = bezelWidthDraft;
                   const sliderPct =
                     ((activeBezelWidth - MIN_WINDOW_BEZEL_WIDTH) /
                       (MAX_WINDOW_BEZEL_WIDTH - MIN_WINDOW_BEZEL_WIDTH)) *
@@ -1269,11 +1317,10 @@ export const SettingsModal: React.FC<{
                               <button
                                 type="button"
                                 disabled={!activeBezel}
-                                onClick={() =>
-                                  void window.velvy.updateSettings({
-                                    windowBezelWidth: DEFAULT_WINDOW_BEZEL_WIDTH
-                                  })
-                                }
+                                onClick={() => {
+                                  setBezelWidthDraft(DEFAULT_WINDOW_BEZEL_WIDTH);
+                                  flushBezelWidth(DEFAULT_WINDOW_BEZEL_WIDTH);
+                                }}
                                 className="text-[10px] text-indigo-300 hover:text-indigo-200 disabled:pointer-events-none transition-colors"
                               >
                                 Reset
@@ -1304,9 +1351,11 @@ export const SettingsModal: React.FC<{
                               onChange={(e) => {
                                 const next = Number.parseInt(e.target.value, 10);
                                 if (Number.isFinite(next)) {
-                                  void window.velvy.updateSettings({ windowBezelWidth: next });
+                                  scheduleBezelWidthCommit(next);
                                 }
                               }}
+                              onPointerUp={() => flushBezelWidth()}
+                              onBlur={() => flushBezelWidth()}
                               style={{
                                 background: `linear-gradient(to right, #6366f1 ${sliderPct}%, var(--velvy-switch-off) ${sliderPct}%)`
                               }}
@@ -1626,14 +1675,24 @@ export const SettingsModal: React.FC<{
                       type="button"
                       onClick={async () => {
                         setBookmarksTransferNotice(null);
-                        const res = await window.velvy.importBookmarksHtml(transferSpaceId);
-                        if (!isMountedRef.current || res.cancelled) return;
-                        setBookmarksTransferNotice({
-                          ok: res.ok,
-                          text: res.ok
-                            ? `Imported ${res.count ?? 0} bookmarks${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
-                            : res.error || 'Failed to import bookmarks.'
-                        });
+                        try {
+                          const res = await window.velvy.importBookmarksHtml(transferSpaceId);
+                          if (!isMountedRef.current || res.cancelled) return;
+                          setBookmarksTransferNotice({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `Imported ${res.count ?? 0} bookmarks${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
+                              : res.error || 'Failed to import bookmarks.'
+                          });
+                        } catch (err) {
+                          if (isMountedRef.current) {
+                            setBookmarksTransferNotice({
+                              ok: false,
+                              text:
+                                err instanceof Error ? err.message : 'Failed to import bookmarks.'
+                            });
+                          }
+                        }
                       }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-white text-[11px] font-medium transition-colors"
                     >
@@ -1644,14 +1703,24 @@ export const SettingsModal: React.FC<{
                       type="button"
                       onClick={async () => {
                         setBookmarksTransferNotice(null);
-                        const res = await window.velvy.exportBookmarksHtml(transferSpaceId);
-                        if (!isMountedRef.current || res.cancelled) return;
-                        setBookmarksTransferNotice({
-                          ok: res.ok,
-                          text: res.ok
-                            ? `Exported ${res.count ?? 0} bookmarks to HTML.`
-                            : res.error || 'Failed to export bookmarks.'
-                        });
+                        try {
+                          const res = await window.velvy.exportBookmarksHtml(transferSpaceId);
+                          if (!isMountedRef.current || res.cancelled) return;
+                          setBookmarksTransferNotice({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `Exported ${res.count ?? 0} bookmarks to HTML.`
+                              : res.error || 'Failed to export bookmarks.'
+                          });
+                        } catch (err) {
+                          if (isMountedRef.current) {
+                            setBookmarksTransferNotice({
+                              ok: false,
+                              text:
+                                err instanceof Error ? err.message : 'Failed to export bookmarks.'
+                            });
+                          }
+                        }
                       }}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-white/80 hover:text-white text-[11px] font-medium transition-colors"
                     >
@@ -2101,14 +2170,26 @@ export const SettingsModal: React.FC<{
                       disabled={!snapshot.passwordVaultAvailable}
                       onClick={async () => {
                         setPasswordsTransferNotice(null);
-                        const res = await window.velvy.importPasswordsCsv();
-                        if (!isMountedRef.current || res.cancelled) return;
-                        setPasswordsTransferNotice({
-                          ok: res.ok,
-                          text: res.ok
-                            ? `Imported ${res.count ?? 0} passwords${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
-                            : res.error || 'Failed to import passwords CSV.'
-                        });
+                        try {
+                          const res = await window.velvy.importPasswordsCsv();
+                          if (!isMountedRef.current || res.cancelled) return;
+                          setPasswordsTransferNotice({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `Imported ${res.count ?? 0} passwords${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
+                              : res.error || 'Failed to import passwords CSV.'
+                          });
+                        } catch (err) {
+                          if (isMountedRef.current) {
+                            setPasswordsTransferNotice({
+                              ok: false,
+                              text:
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Failed to import passwords CSV.'
+                            });
+                          }
+                        }
                       }}
                       title="Import passwords from Chrome, Safari, Firefox, or Bitwarden CSV"
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 border border-white/[0.08] text-white/80 hover:text-white text-[11px] transition-colors"
@@ -2121,14 +2202,26 @@ export const SettingsModal: React.FC<{
                       disabled={!snapshot.passwordVaultAvailable}
                       onClick={async () => {
                         setPasswordsTransferNotice(null);
-                        const res = await window.velvy.exportPasswordsCsv();
-                        if (!isMountedRef.current || res.cancelled) return;
-                        setPasswordsTransferNotice({
-                          ok: res.ok,
-                          text: res.ok
-                            ? `Exported ${res.count ?? 0} passwords to CSV.`
-                            : res.error || 'Failed to export passwords CSV.'
-                        });
+                        try {
+                          const res = await window.velvy.exportPasswordsCsv();
+                          if (!isMountedRef.current || res.cancelled) return;
+                          setPasswordsTransferNotice({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `Exported ${res.count ?? 0} passwords to CSV.`
+                              : res.error || 'Failed to export passwords CSV.'
+                          });
+                        } catch (err) {
+                          if (isMountedRef.current) {
+                            setPasswordsTransferNotice({
+                              ok: false,
+                              text:
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Failed to export passwords CSV.'
+                            });
+                          }
+                        }
                       }}
                       title="Export saved passwords as Chrome-compatible CSV"
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 border border-white/[0.08] text-white/80 hover:text-white text-[11px] transition-colors"
@@ -2261,6 +2354,7 @@ export const SettingsModal: React.FC<{
                       return (
                         <div
                           key={item.id}
+                          style={{ contentVisibility: 'auto', containIntrinsicSize: '0 56px' }}
                           className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px] hover:bg-white/[0.02]"
                         >
                           <div className="min-w-0 space-y-0.5">

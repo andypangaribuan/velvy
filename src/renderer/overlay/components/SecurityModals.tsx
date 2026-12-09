@@ -90,7 +90,10 @@ export function describePermission(
   }
 }
 
-export const CertPromptModal: React.FC<{ prompt: CertPromptState }> = ({ prompt }) => {
+export const CertPromptModal: React.FC<{
+  prompt: CertPromptState;
+  isPrivateWindow?: boolean;
+}> = ({ prompt, isPrivateWindow = false }) => {
   const fingerprintChanged =
     Boolean(prompt.previouslyTrustedFingerprint) &&
     prompt.previouslyTrustedFingerprint !== prompt.fingerprint;
@@ -148,6 +151,13 @@ export const CertPromptModal: React.FC<{ prompt: CertPromptState }> = ({ prompt 
             </div>
           </div>
 
+          {isPrivateWindow && (
+            <div className="px-3 py-2 rounded-lg bg-purple-500/12 border border-purple-400/30 text-[11px] text-purple-200">
+              Private window: certificate trust applies only until this window closes and is never
+              saved to disk.
+            </div>
+          )}
+
           <div className="flex items-center justify-end gap-2 pt-2">
             <button
               onClick={() => void window.velvy.respondCertPrompt(prompt.requestId, 'deny')}
@@ -157,19 +167,26 @@ export const CertPromptModal: React.FC<{ prompt: CertPromptState }> = ({ prompt 
             </button>
             <button
               onClick={() => void window.velvy.respondCertPrompt(prompt.requestId, 'trust-once')}
-              className="px-3.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white"
+              className={
+                isPrivateWindow
+                  ? 'flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium'
+                  : 'px-3.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white'
+              }
             >
+              {isPrivateWindow && <ShieldCheck className="w-3.5 h-3.5" />}
               Trust This Session
             </button>
-            <button
-              onClick={() =>
-                void window.velvy.respondCertPrompt(prompt.requestId, 'trust-permanent')
-              }
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Trust Permanently
-            </button>
+            {!isPrivateWindow && (
+              <button
+                onClick={() =>
+                  void window.velvy.respondCertPrompt(prompt.requestId, 'trust-permanent')
+                }
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Trust Permanently
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -177,17 +194,20 @@ export const CertPromptModal: React.FC<{ prompt: CertPromptState }> = ({ prompt 
   );
 };
 
-export const AuthPromptModal: React.FC<{ prompt: AuthPromptState }> = ({ prompt }) => {
+export const AuthPromptModal: React.FC<{
+  prompt: AuthPromptState;
+  isPrivateWindow?: boolean;
+}> = ({ prompt, isPrivateWindow = false }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [remember, setRemember] = useState(true);
+  const [remember, setRemember] = useState(!isPrivateWindow);
 
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
     void window.velvy.respondAuthPrompt(prompt.requestId, {
       username,
       password,
-      remember
+      remember: isPrivateWindow ? false : remember
     });
   };
 
@@ -242,15 +262,21 @@ export const AuthPromptModal: React.FC<{ prompt: AuthPromptState }> = ({ prompt 
             />
           </div>
 
-          <label className="flex items-center gap-2 text-[11px] text-white/70 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={remember}
-              onChange={(e) => setRemember(e.target.checked)}
-              className="accent-indigo-500"
-            />
-            Remember in macOS Keychain (encrypted via Electron safeStorage)
-          </label>
+          {isPrivateWindow ? (
+            <div className="text-[11px] text-purple-200/85">
+              Private window: credentials are not saved to macOS Keychain.
+            </div>
+          ) : (
+            <label className="flex items-center gap-2 text-[11px] text-white/70 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+                className="accent-indigo-500"
+              />
+              Remember in macOS Keychain (encrypted via Electron safeStorage)
+            </label>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button
@@ -275,7 +301,10 @@ export const AuthPromptModal: React.FC<{ prompt: AuthPromptState }> = ({ prompt 
   );
 };
 
-export const PermissionPromptModal: React.FC<{ prompt: PermissionPromptState }> = ({ prompt }) => {
+export const PermissionPromptModal: React.FC<{
+  prompt: PermissionPromptState;
+  isPrivateWindow?: boolean;
+}> = ({ prompt, isPrivateWindow = false }) => {
   const info = describePermission(prompt.permission, prompt.mediaTypes);
   const isExternalApp = prompt.permission === 'openExternal';
 
@@ -312,7 +341,12 @@ export const PermissionPromptModal: React.FC<{ prompt: PermissionPromptState }> 
           )}
 
           <div className="rounded-xl bg-[var(--velvy-input)] border border-white/[0.08] px-3 py-2.5 text-[11px] text-white/55">
-            {isExternalApp ? (
+            {isPrivateWindow ? (
+              <>
+                Private window: permissions apply only to this window and are cleared automatically
+                when it closes.
+              </>
+            ) : isExternalApp ? (
               <>
                 External protocol launches always ask before opening macOS apps. You can block this
                 site permanently anytime in{' '}
@@ -335,7 +369,7 @@ export const PermissionPromptModal: React.FC<{ prompt: PermissionPromptState }> 
                 }
                 className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition-colors"
               >
-                Always Deny
+                {isPrivateWindow ? 'Deny for Window' : 'Always Deny'}
               </button>
               <button
                 type="button"
@@ -369,7 +403,7 @@ export const PermissionPromptModal: React.FC<{ prompt: PermissionPromptState }> 
                   }
                   className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium transition-colors"
                 >
-                  Always Allow
+                  {isPrivateWindow ? 'Allow for Window' : 'Always Allow'}
                 </button>
               )}
             </div>

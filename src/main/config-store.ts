@@ -349,15 +349,24 @@ export class ConfigStore {
   }
 
   private writeAtomic(data: VelvyConfig): void {
-    this.ensureDirectories();
     const tmpPath = `${VELVY_CONFIG_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    const serialized = `${JSON.stringify(data, null, 2)}\n`;
     try {
-      fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+      fs.writeFileSync(tmpPath, serialized, {
         encoding: 'utf8',
         mode: 0o600
       });
       fs.renameSync(tmpPath, VELVY_CONFIG_PATH);
     } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        this.ensureDirectories();
+        fs.writeFileSync(tmpPath, serialized, {
+          encoding: 'utf8',
+          mode: 0o600
+        });
+        fs.renameSync(tmpPath, VELVY_CONFIG_PATH);
+        return;
+      }
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
@@ -535,12 +544,18 @@ export class ConfigStore {
 
   recordRecentUrl(url: string, title: string): void {
     if (!url || url.startsWith('about:') || url.startsWith('chrome-extension://')) return;
-    this.update((draft) => {
-      draft.recentUrls = [
-        { url, title: title || url, visitedAt: new Date().toISOString() },
-        ...draft.recentUrls.filter((r) => r.url !== url)
-      ].slice(0, 80);
-    });
+    const cleanTitle = (title || url).slice(0, 512);
+    const top = this.config.recentUrls[0];
+    if (top && top.url === url && top.title === cleanTitle) return;
+    this.update(
+      (draft) => {
+        draft.recentUrls = [
+          { url, title: cleanTitle, visitedAt: new Date().toISOString() },
+          ...draft.recentUrls.filter((r) => r.url !== url)
+        ].slice(0, 80);
+      },
+      { silent: true }
+    );
   }
 
   clearRecentUrlsSince(cutoffMs: number | null): void {

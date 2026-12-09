@@ -21,10 +21,12 @@ import {
 } from 'lucide-react';
 import type { BrowserSnapshot, SpaceConfig } from '@shared/types';
 import {
+  buildSearchUrl,
   getDisplayHost,
   getSearchEngineLabel,
   looksLikeUrl,
-  normalizeUrlInput
+  normalizeUrlInput,
+  shouldSuppressSearchSuggestions
 } from '@shared/url';
 
 interface CommandItem {
@@ -68,14 +70,14 @@ export const CommandBarModal: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [safeInitialQuery, target, openNonce]);
 
-  // Live optional search suggestions fetched strictly in Main Process (never for URLs or Private windows)
+  // Live optional search suggestions fetched strictly in Main Process (never for URLs, credentials, or Private windows)
   useEffect(() => {
     const trimmed = query.trim();
     if (
       snapshot.isPrivateWindow ||
       !snapshot.config.searchSuggestionsEnabled ||
       trimmed.length < 2 ||
-      looksLikeUrl(trimmed)
+      shouldSuppressSearchSuggestions(trimmed)
     ) {
       suggestSeqRef.current += 1;
       setSuggestions([]);
@@ -96,11 +98,15 @@ export const CommandBarModal: React.FC<Props> = ({
         });
     }, 140);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      suggestSeqRef.current += 1;
+    };
   }, [query, snapshot.config.searchEngine, snapshot.config.searchSuggestionsEnabled, snapshot.isPrivateWindow]);
 
-  const activeSpace: SpaceConfig | undefined = snapshot.isPrivateWindow
-    ? {
+  const activeSpace = useMemo<SpaceConfig | undefined>(() => {
+    if (snapshot.isPrivateWindow) {
+      return {
         id: 'private',
         name: 'Private',
         icon: '🕶️',
@@ -110,9 +116,13 @@ export const CommandBarModal: React.FC<Props> = ({
         favorites: [],
         pinned: [],
         bookmarks: []
-      }
-    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-      snapshot.config.spaces[0];
+      };
+    }
+    return (
+      snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+      snapshot.config.spaces[0]
+    );
+  }, [snapshot.isPrivateWindow, snapshot.activePartition, snapshot.config.spaces, snapshot.activeSpaceId]);
 
   const items = useMemo<CommandItem[]>(() => {
     if (!activeSpace) return [];
@@ -151,6 +161,11 @@ export const CommandBarModal: React.FC<Props> = ({
       // 1b. Optional live search suggestions (non-URL queries only, disabled in Private windows)
       if (!isUrl && suggestions.length > 0) {
         for (const sug of suggestions) {
+          const searchUrl = buildSearchUrl(
+            sug,
+            snapshot.config.searchEngine,
+            snapshot.config.customSearchUrl
+          );
           list.push({
             id: `suggest-${sug}`,
             label: sug,
@@ -158,7 +173,7 @@ export const CommandBarModal: React.FC<Props> = ({
             badge: 'Suggestion',
             icon: <Search className="w-4 h-4 text-white/45" />,
             run: (inSplit) =>
-              void window.velvy.openUrl(sug, inSplit ? 'split-right' : target)
+              void window.velvy.openUrl(searchUrl, inSplit ? 'split-right' : target)
           });
         }
       }
@@ -449,7 +464,10 @@ export const CommandBarModal: React.FC<Props> = ({
         if (picked) {
           picked.run(e.shiftKey || e.altKey);
         } else if (query.trim()) {
-          void window.velvy.openUrl(query.trim(), e.shiftKey ? 'split-right' : target);
+          void window.velvy.openUrl(
+            query.trim(),
+            e.shiftKey || e.altKey ? 'split-right' : target
+          );
         }
       }
     };

@@ -23,7 +23,7 @@ Velvy solves this in [`src/main/shortcut-manager.ts`](../src/main/shortcut-manag
 ## 2. `sftpgo` & Safe File Downloads
 
 - Native macOS file pickers for multi-file uploads work natively in Chromium.
-- [`src/main/download-manager.ts`](../src/main/download-manager.ts) hooks `will-download` on every Space session, auto-saves deduplicated files into `~/Downloads` without blocking Save-As modals, and drives the sidebar **Downloads Drawer** (determinate/indeterminate progress, Cancel, Open, Reveal in Finder).
+- [`src/main/download-manager.ts`](../src/main/download-manager.ts) hooks `will-download` on every Space & Private session, saves deduplicated files into the configured `downloadDir` (default `~/Downloads`), or shows the native macOS Save As dialog (`item.setSaveDialogOptions`) when `askWhereToSave: true`, and drives the sidebar **Downloads Drawer** (determinate/indeterminate progress, Cancel, Open, Reveal in Finder; Private window downloads stay isolated and clear on window close).
 - `sanitizeDownloadFilename()` strips path traversal (`../`), leading dots (`.zshrc`, `.`, `..`), ASCII control chars, Unicode BiDi spoofing overrides (`\u202A–\u202E`, `\u2066–\u2069`), and over-long stems (`<= 180` chars), releases finished `DownloadItem` handles on `'done'`, and bounds retained completed entries to 50.
 
 ---
@@ -72,6 +72,8 @@ Managed by [`src/main/password-store.ts`](../src/main/password-store.ts) and [`s
 - **Lazy On-Demand Unlock**: Never accesses macOS Keychain during startup; unlocks only when the user unlocks the vault, autofills, reveals, copies, or saves a login (and can be re-locked anytime).
 - **Strict Matching & Anti-Downgrade**: Enforces exact `host[:port]` equality and blocks HTTPS → HTTP credential downgrade. Isolated-world (`991`) autofill re-verifies `window.location.host` and `window.location.protocol === 'https:'` right before filling, supports open Shadow DOM forms, and skips navbar search inputs.
 - **Concealed Clipboard Copy**: Copies passwords atomically using Electron 45's `clipboard.write([new ClipboardItem(...)])` with macOS `org.nspasteboard.ConcealedType` + `org.nspasteboard.TransientType` markers and auto-clears the clipboard after 30 seconds (or window close) if unchanged.
+- **CSV Import & Export** ([`src/main/data-transfer.ts`](../src/main/data-transfer.ts)): RFC 4180 CSV parser supporting Chrome, Safari, Firefox, Edge, Brave, Arc, Bitwarden, and 1Password exports (imported in a single atomic encrypted `upsertMany` write) and Chrome-compatible CSV export (`0o600`) gated behind an explicit unencrypted-export warning dialog.
+- **Bookmarks HTML Import & Export**: Standard Netscape `NETSCAPE-Bookmark-file-1` HTML import (strictly allowing only `http:`/`https:` URLs with duplicate filtering) and export per Space via **Settings → General** or the Bookmarks sidebar header.
 
 ---
 
@@ -79,7 +81,7 @@ Managed by [`src/main/password-store.ts`](../src/main/password-store.ts) and [`s
 
 - **Sleep-on-Relaunch Session Restore**: Open **Today** and **Pinned** tabs across all Spaces save to `sessionRestore` and restore on launch in sleeping state (`isSleeping: true`, zero views mounted) until clicked or selected via `⌃Tab`.
 - **Favorites Stay Closed**: **Favorite** apps are excluded from `sessionRestore` and stay closed on launch until explicitly opened (`⌘1`–`⌘9` or click).
-- **Configurable Idle Auto-Sleep (`autoSleepMinutes`)**: Defaults to `10` minutes (`0` disables). Sleeps idle background Today tabs only; Pinned, Favorites, `keepAlive`, audible, and visible panes never auto-sleep.
+- **Configurable Idle Auto-Sleep (`autoSleepMinutes`, `autoSleepFavorites`, `autoSleepPinned`)**: Defaults to `10` minutes (`0` disables) with `autoSleepFavorites: false` and `autoSleepPinned: false` (both toggleable between **Prevent** and **Allow** in **Settings → General**). Active, split-view, and audible tabs never auto-sleep. When **Allow** is enabled for Favorite and/or Pinned pages, right-clicking any Favorite or Pinned item adds a persistent **Prevent Auto-Sleep** checkbox (`preventAutoSleep`) to exempt specific apps (like `code-server`). Right-clicking an awake Favorite also offers **Sleep Tab** for manual sleeping.
 - **Space Auto-Routing (`spaceRoutingRules`)**: Matches host-only wildcards (`*.internal` — checked strictly against host/hostname, never query strings), URL/path wildcards (`https://github.com/myorg/*`), or substrings to route links into their target Space.
 - **Persistent Page Element Removal (`pageModifications`)**: Right-click any page → **Remove an Element…** launches an isolated Shadow DOM (`992`) picker (`↑`/`↓` parent/child, `Esc` cancel). Sanitized selectors save per host and re-apply via `insertCSS(..., { cssOrigin: 'user' })`.
 - **Customizable Keyboard Shortcuts (`shortcuts`)**: Override any Universal or Normal shortcut in **Settings (`⌘,`)** or `config.json` (`""` unbinds).
@@ -92,12 +94,20 @@ All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../sr
   "activeSpaceId": "space-work",
   "appIcon": "warm-sunset",
   "theme": "dark",
+  "windowBezel": true,
+  "windowBezelWidth": 6,
+  "showScrollbars": true,
   "sidebarWidth": 248,
   "sidebarCollapsed": false,
   "hoverPeekEnabled": true,
   "autoSleepMinutes": 10,
+  "autoSleepFavorites": false,
+  "autoSleepPinned": false,
   "searchEngine": "google",
   "customSearchUrl": "",
+  "searchSuggestionsEnabled": true,
+  "downloadDir": "",
+  "askWhereToSave": false,
   "defaultAppModePatterns": ["code-server", "vscode", ":8080", ":8443/code"],
   "shortcuts": {},
   "spaces": [

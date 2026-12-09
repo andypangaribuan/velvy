@@ -17,7 +17,13 @@ Velvy adapts the signature **Arc Browser** and **Zen Browser** macOS aesthetic a
   - Configurable under **Settings (`⌘,`) → General → App Icon** with instant live macOS Dock updates via [`src/main/app-icon.ts`](../src/main/app-icon.ts).
   - Three curated squircle icons: **Warm Sunset** (`warm-sunset`, default — compiled into `resources/icon.icns`), **Velvet Ribbon** (`velvet-ribbon`), and **Luminous Glass** (`luminous-glass`).
   - Runtime 512px Dock PNGs live in `resources/icons/*.png` (packaged in `electron-builder.yml` `files`); 160px renderer previews live in `src/renderer/shared/icons/*.png`.
-- **Bezel-less Edge-to-Edge Viewport**: Active `WebContentsView`s span edge-to-edge (`FRAME_PADDING = 0`, `setBorderRadius(0)`) with zero outer border or frame padding.
+- **Page Scrollbars (`showScrollbars`)**:
+  - Configurable live under **Settings (`⌘,`) → General → Page Scrollbars** (`true` **Show** default, or `false` **Hide**).
+  - When set to **Hide**, injects user-origin CSS (`scrollbar-width: none !important`, `scrollbar-gutter: auto !important`, and `::-webkit-scrollbar { display: none !important }`) into all active tabs and Glance views via `insertCSS(..., { cssOrigin: 'user' })` with zero preload scripts, keeping trackpad/mouse-wheel scrolling intact and reverting immediately on toggle.
+- **Configurable Window Bezel (`windowBezel` & `windowBezelWidth`)**:
+  - Configurable live under **Settings (`⌘,`) → General → Window Bezel** (`true` **With Bezel** default, or `false` **Bezel-less**), with a live **Bezel Thickness** horizontal slider (`2px`–`10px`, default `6px` centered midpoint).
+  - **With Bezel (Default)**: Wraps the web viewport in a uniform Space-tinted vibrancy bezel on all four sides (default `6px`, adjustable `2px`–`10px`, with the top bezel acting as a clean `.app-drag` bar) and Apple HIG concentric inner corners (`outerRadius - bezelWidth` = `10px` at default `6px` on macOS 26+ `16px` windows, `6px` on macOS ≤15) with a `0.5px` Retina hairline rim so every corner stays mathematically concentric whether the sidebar is expanded or collapsed.
+  - **Bezel-less**: Edge-to-edge full-bleed web viewport (`0px` insets, `0px` corner radius) for power users who prefer zero window frame (e.g. moving windows via macOS `Cmd+Ctrl+Drag`).
 
 ---
 
@@ -25,9 +31,9 @@ Velvy adapts the signature **Arc Browser** and **Zen Browser** macOS aesthetic a
 
 - **Clean First Install**: Default Spaces (`Work` and `Personal`) start completely clean with `favorites: []`, `pinned: []`, and `bookmarks: []` (zero pre-pinned sites).
 - **Minimal Home Canvas** ([`src/renderer/shell/components/WelcomeCanvas.tsx`](../src/renderer/shell/components/WelcomeCanvas.tsx)): Displays only:
-  1. `Velvy / <Space Name>` heading over a subtle Space-accent radial wash.
+  1. `Velvy / <Space Name>` heading over a subtle Space-accent radial wash (or `Velvy / Private` with a purple `Private` badge in Private windows).
   2. Quick **Command Bar (`⌘T`)** trigger button.
-  3. **Space Favorites** grid (or empty state with `+ Add Favorite`).
+  3. **Space Favorites** grid (or empty state with `+ Add Favorite`) in normal windows, or a 1-line ephemeral session note in Private windows.
   *(Intentionally omits top Space icon badges, session partition pills, bottom action pills, and engine version footers to keep new tabs distraction-free.)*
 
 ---
@@ -39,15 +45,15 @@ Top-to-bottom anatomy:
 1. **Window Drag & Navigation Strip**: Clears traffic lights (`76px`), hosts Sidebar Collapse (`⌘.`), Back, Forward, and Reload (Shift+Click for Hard Reload).
 2. **Arc Address Pill**: Displays host + HTTPS lock icon + **Ad & Tracker Blocker shield** (on public hosts, showing live blocked count) + **Password Vault key** (when matching logins exist or a login form is detected) + one-click Copy URL (`⌘⇧C`). Clicking opens the Command Bar pre-filled with the current URL (`⌘L`).
 3. **Action & Extension Strip**: Compact row with **IDE/Std Shortcut Mode badge**, **Split View toggle**, **Chrome DevTools toggle**, live `<browser-action-list>` Chrome Extension icons, **Bookmarks sidebar view toggle**, and the Extensions Manager button.
-4. **Favorite App Grid (3-column tiles)**: Always-visible app slots (`⌘1`–`⌘9`) with live green/accent status dots when mounted, clickable audio mute toggle when audible, IDE badge when passthrough is active, drag-and-drop reordering, Option+Click for Split View, and right-click context menu.
+4. **Favorite App Grid (3-column tiles)**: Always-visible app slots (`⌘1`–`⌘9`) with live green/accent status dots when mounted, moon indicator when sleeping, clickable audio mute toggle when audible, IDE badge when passthrough is active, drag-and-drop reordering, Option+Click for Split View, and right-click context menu (including **Sleep Tab** when awake, and **Prevent Auto-Sleep** when global Favorite auto-sleep is enabled).
 5. **Active Split View Banner** (conditional): Shows Left & Right pane titles, active focus highlight, Swap Panes, and Close Split buttons.
 6. **Pinned Tabs & Folders**: Persistent bookmarks organized into collapsible folders, with drag-and-drop reordering, inline rename, and right-click context menu.
 7. **Today Tabs**: Ephemeral session tabs with `+ New Tab (⌘T)`, `Reopen` (`⌘⇧T`), `Clear` inactive tabs, drag-and-drop reordering, middle-click close, hover **Sleep** / **Close** actions, and right-click context menu (including Move to Space, Pin, Promote to Favorite, Save to Bookmarks, Ad Blocker toggle, Rename). Renamed tabs keep their persistent `customTitle` across navigations.
 8. **Downloads Drawer** (conditional): Bottom tray displaying active/completed downloads (ideal for `sftpgo`), determinate & indeterminate progress bars, Cancel, Open, and Reveal in Finder.
-9. **Space Switcher Footer**: Horizontal icon strip for instant Space switching (right-click to edit) + Add Space, Keyboard Shortcuts `?`, and Settings gear.
+9. **Space Switcher Footer**: Horizontal icon strip for instant Space switching (right-click to edit) + Add Space (or an **Ephemeral session** indicator in Private windows), plus Browsing History (`⌘Y`), Keyboard Shortcuts `?`, and Settings gear.
 
 ### Collapsed Sidebar & Hover-to-Peek
-- Collapsing/expanding (`⌘.` in Normal Mode & Shell/Overlay; `⌘⌥.` in IDE Mode so `code-server` retains `⌘.` Quick Fix) hides the sidebar **without any top bar** and hides macOS traffic lights via `BaseWindow.setWindowButtonVisibility(false)`.
+- Collapsing/expanding (`⌘.` in Normal Mode & Shell/Overlay; `⌘⌥.` in IDE Mode so `code-server` retains `⌘.` Quick Fix) hides the sidebar and macOS traffic lights via `BaseWindow.setWindowButtonVisibility(false)` while keeping the draggable `6px` top bezel across the full window width when **With Bezel** is enabled (or expanding fully edge-to-edge in **Bezel-less** mode).
 - Moving the cursor to the left `6px` edge triggers **Hover-to-Peek** (configurable in Settings), smoothly sliding the sidebar and traffic lights back into view until the pointer leaves.
 
 ---
@@ -67,6 +73,9 @@ Top-to-bottom anatomy:
 
 ## 5. Floating Command Bar, Space Page Switcher & Settings
 
+- **Link Hover URL Preview** ([`src/main/link-preview.ts`](../src/main/link-preview.ts)): Hovering any link in a tab or Glance view displays a subtle theme-aware translucent URL pill in the bottom-left corner via isolated world `993` closed Shadow DOM (`pointer-events: none`), clearing immediately on mouse leave, blur, or navigation.
+- **Browsing History (`⌘Y`)** ([`src/renderer/overlay/components/HistoryModal.tsx`](../src/renderer/overlay/components/HistoryModal.tsx)): Searchable local history viewer grouped by **Today**, **Yesterday**, **Earlier This Week**, and **Older**, with one-click reopen (`⌥`/`⇧`+Click for Split View), single-entry deletion, and time-range clearing (**Last Hour**, **Today**, **Last 7 Days**, **All Time**).
+- **Multiple Windows (`⌘N`) & Private Windows (`⌘⇧N`)**: Open additional normal windows or purple-badged ephemeral Private windows via keyboard shortcut, Command Bar, macOS File menu, or right-click link context menu (**Open Link in New Window / Private Window**).
 - **Space Page Switcher (`⌃Tab` / `⌃⇧Tab`)**: Floating HUD following exact sidebar order for the active Space — open Favorites at top, followed by Pinned tabs/folders and Today tabs. Release `Ctrl` or press `Enter` to switch; `Shift+Enter` or `Option+Click` opens in Split View. Works in both Normal and IDE Mode.
-- **Command Bar (`⌘T` / `⌘L`)**: Unifies direct internal URL/port navigation (`:8080`, `localhost:8080`, `192.168.1.5:8443`, `sftp.internal`), configurable web search, Space Favorites, built-in browser commands, and recent URLs. *(Open pages are omitted from `⌘T` / `⌘L` in favor of `⌃Tab`, and shown when picking a Split View pane.)*
-- **Settings (`⌘,`)**: 7-tab workspace modal — **General** (Default Browser, Appearance, App Icon, Search Engine, Hover-to-Peek, Auto-Sleep, IDE URL Patterns), **Shortcuts** (interactive chord recorder with conflict warnings), **Passwords** (local Keychain vault), **Space Routing**, **Modified Pages**, **Privacy & Security** (Ad Blocker, Site Permissions, Space Cookies/Cache, Trusted TLS Certs), and **About & Engine** (triple-click the Settings gear badge in the modal header to toggle the full Tech Stack & live npm update checker).
+- **Command Bar (`⌘T` / `⌘L`)**: Unifies direct internal URL/port navigation (`:8080`, `localhost:8080`, `192.168.1.5:8443`, `sftp.internal`), configurable web search with optional live autocomplete suggestions (skipped for URLs, local hosts, and Private windows), Space Favorites, built-in browser commands (including Browsing History, New Window, and New Private Window), and recent URLs. *(Open pages are omitted from `⌘T` / `⌘L` in favor of `⌃Tab`, and shown when picking a Split View pane.)*
+- **Settings (`⌘,`)**: 7-tab workspace modal — **General** (Default Browser, Appearance, Window Bezel, Page Scrollbars, App Icon, Search Engine & Suggestions, Downloads Folder & Ask Where to Save, Bookmarks HTML Import/Export, Hover-to-Peek, Auto-Sleep, IDE URL Patterns), **Shortcuts** (interactive chord recorder with conflict warnings), **Passwords** (local Keychain vault with CSV Import/Export), **Space Routing**, **Modified Pages**, **Privacy & Security** (Ad Blocker, Site Permissions, Space Cookies/Cache, Trusted TLS Certs), and **About & Engine** (triple-click the Settings gear badge in the modal header to toggle the full Tech Stack & live npm update checker).

@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppWindow,
+  Clock,
   Columns2,
   Command,
   CornerDownLeft,
+  EyeOff,
   FileJson,
   Globe,
   Keyboard,
@@ -16,7 +19,7 @@ import {
   Terminal,
   Wrench
 } from 'lucide-react';
-import type { BrowserSnapshot } from '@shared/types';
+import type { BrowserSnapshot, SpaceConfig } from '@shared/types';
 import {
   getDisplayHost,
   getSearchEngineLabel,
@@ -49,12 +52,15 @@ export const CommandBarModal: React.FC<Props> = ({
   const safeInitialQuery = typeof initialQuery === 'string' ? initialQuery : '';
   const [query, setQuery] = useState(safeInitialQuery);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const suggestSeqRef = useRef(0);
 
   useEffect(() => {
     setQuery(safeInitialQuery);
     setSelectedIndex(0);
+    setSuggestions([]);
     const timer = setTimeout(() => {
       inputRef.current?.focus();
       if (safeInitialQuery) inputRef.current?.select();
@@ -62,9 +68,51 @@ export const CommandBarModal: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [safeInitialQuery, target, openNonce]);
 
-  const activeSpace =
-    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-    snapshot.config.spaces[0];
+  // Live optional search suggestions fetched strictly in Main Process (never for URLs or Private windows)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (
+      snapshot.isPrivateWindow ||
+      !snapshot.config.searchSuggestionsEnabled ||
+      trimmed.length < 2 ||
+      looksLikeUrl(trimmed)
+    ) {
+      suggestSeqRef.current += 1;
+      setSuggestions([]);
+      return;
+    }
+
+    const seq = ++suggestSeqRef.current;
+    const timer = setTimeout(() => {
+      void window.velvy
+        .fetchSearchSuggestions(trimmed)
+        .then((res) => {
+          if (seq === suggestSeqRef.current) {
+            setSuggestions(Array.isArray(res) ? res.slice(0, 5) : []);
+          }
+        })
+        .catch(() => {
+          if (seq === suggestSeqRef.current) setSuggestions([]);
+        });
+    }, 140);
+
+    return () => clearTimeout(timer);
+  }, [query, snapshot.config.searchEngine, snapshot.config.searchSuggestionsEnabled, snapshot.isPrivateWindow]);
+
+  const activeSpace: SpaceConfig | undefined = snapshot.isPrivateWindow
+    ? {
+        id: 'private',
+        name: 'Private',
+        icon: '🕶️',
+        accentColor: '#9333ea',
+        partition: snapshot.activePartition,
+        isolatedSession: true,
+        favorites: [],
+        pinned: [],
+        bookmarks: []
+      }
+    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+      snapshot.config.spaces[0];
 
   const items = useMemo<CommandItem[]>(() => {
     if (!activeSpace) return [];
@@ -99,6 +147,21 @@ export const CommandBarModal: React.FC<Props> = ({
         run: (inSplit) =>
           void window.velvy.openUrl(trimmed, inSplit ? 'split-right' : target)
       });
+
+      // 1b. Optional live search suggestions (non-URL queries only, disabled in Private windows)
+      if (!isUrl && suggestions.length > 0) {
+        for (const sug of suggestions) {
+          list.push({
+            id: `suggest-${sug}`,
+            label: sug,
+            subtitle: `Search ${engineLabel} for "${sug}"`,
+            badge: 'Suggestion',
+            icon: <Search className="w-4 h-4 text-white/45" />,
+            run: (inSplit) =>
+              void window.velvy.openUrl(sug, inSplit ? 'split-right' : target)
+          });
+        }
+      }
     }
 
     // 2. Open tabs in current Space (only when picking a tab for Split View — Cmd+T / Cmd+L omit open tabs)
@@ -155,21 +218,55 @@ export const CommandBarModal: React.FC<Props> = ({
       action: () => void;
     }> = [
       {
-        id: 'cmd-webstore',
-        label: 'Open Chrome Web Store',
-        subtitle: 'Browse and install Chrome extensions directly',
-        keywords: 'chrome web store extensions install add',
-        icon: <Puzzle className="w-4 h-4 text-indigo-300" />,
-        action: () => void window.velvy.openWebStore()
+        id: 'cmd-history',
+        label: 'Browsing History',
+        subtitle: 'Search, reopen, or clear visited pages (⌘Y)',
+        keywords: 'history visited pages recent clear log',
+        icon: <Clock className="w-4 h-4 text-indigo-300" />,
+        action: () => void window.velvy.showOverlay({ type: 'history' })
       },
       {
-        id: 'cmd-extensions',
-        label: 'Manage Chrome Extensions',
-        subtitle: 'Install by ID/URL, load unpacked folder, enable/disable',
-        keywords: 'extensions plugins unpacked crx',
-        icon: <Puzzle className="w-4 h-4 text-purple-300" />,
-        action: () => void window.velvy.showOverlay({ type: 'extensions' })
+        id: 'cmd-new-window',
+        label: 'New Browser Window',
+        subtitle: 'Open an additional Velvy window (⌘N)',
+        keywords: 'new window multi display monitor',
+        icon: <AppWindow className="w-4 h-4 text-sky-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.newWindow();
+        }
       },
+      {
+        id: 'cmd-new-private-window',
+        label: 'New Private Window',
+        subtitle: 'Browse in an ephemeral session cleared on close (⌘⇧N)',
+        keywords: 'private incognito ephemeral secret window',
+        icon: <EyeOff className="w-4 h-4 text-purple-300" />,
+        action: () => {
+          void window.velvy.hideOverlay();
+          void window.velvy.newPrivateWindow();
+        }
+      },
+      ...(!snapshot.isPrivateWindow
+        ? [
+            {
+              id: 'cmd-webstore',
+              label: 'Open Chrome Web Store',
+              subtitle: 'Browse and install Chrome extensions directly',
+              keywords: 'chrome web store extensions install add',
+              icon: <Puzzle className="w-4 h-4 text-indigo-300" />,
+              action: () => void window.velvy.openWebStore()
+            },
+            {
+              id: 'cmd-extensions',
+              label: 'Manage Chrome Extensions',
+              subtitle: 'Install by ID/URL, load unpacked folder, enable/disable',
+              keywords: 'extensions plugins unpacked crx',
+              icon: <Puzzle className="w-4 h-4 text-purple-300" />,
+              action: () => void window.velvy.showOverlay({ type: 'extensions' })
+            }
+          ]
+        : []),
       {
         id: 'cmd-ide-mode',
         label: 'Toggle IDE Shortcut Passthrough Mode',
@@ -297,8 +394,8 @@ export const CommandBarModal: React.FC<Props> = ({
       }
     }
 
-    // 5. Recent URLs
-    if (q) {
+    // 5. Recent URLs (omitted in Private windows)
+    if (q && !snapshot.isPrivateWindow) {
       for (const rec of snapshot.config.recentUrls.slice(0, 15)) {
         const hay = `${rec.title} ${rec.url}`.toLowerCase();
         if (hay.includes(q)) {
@@ -316,7 +413,7 @@ export const CommandBarModal: React.FC<Props> = ({
     }
 
     return list.slice(0, 14);
-  }, [activeSpace, query, snapshot, target]);
+  }, [activeSpace, query, snapshot, suggestions, target]);
 
   const clampedIdx = Math.min(selectedIndex, Math.max(0, items.length - 1));
 

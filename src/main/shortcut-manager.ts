@@ -20,6 +20,9 @@ export interface ShortcutActions {
   commitTabSwitcher: (inSplit?: boolean) => void;
   hideOverlay: () => void;
   toggleSidebar: () => void;
+  newWindow: () => void;
+  newPrivateWindow: () => void;
+  openHistory: () => void;
   openCommandBar: (target: 'new-tab' | 'current-tab' | 'split-right') => void;
   closeActiveTab: () => void;
   reopenClosedTab: () => void;
@@ -297,6 +300,21 @@ export function attachShortcutHandler(
     if (matchesCombo(input, shortcuts.toggleSidebar)) {
       event.preventDefault();
       actions.toggleSidebar();
+      return;
+    }
+    if (matchesCombo(input, shortcuts.newPrivateWindow)) {
+      event.preventDefault();
+      actions.newPrivateWindow();
+      return;
+    }
+    if (matchesCombo(input, shortcuts.newWindow)) {
+      event.preventDefault();
+      actions.newWindow();
+      return;
+    }
+    if (matchesCombo(input, shortcuts.openHistory)) {
+      event.preventDefault();
+      actions.openHistory();
       return;
     }
     if (matchesCombo(input, shortcuts.commandBar)) {

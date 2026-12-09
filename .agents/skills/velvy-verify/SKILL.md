@@ -56,5 +56,5 @@ Verify the packaged bundle:
    - `release/mac-arm64/Velvy.app/Contents/Resources/app.asar.unpacked/node_modules/electron-chrome-web-store/dist`
 3. Boot `release/mac-arm64/Velvy.app/Contents/MacOS/Velvy` against a fresh temp `HOME` and `--user-data-dir` for ~4s, send `SIGTERM`, and assert:
    - `$TMP_HOME/.config/velvy/config.json` exists with file mode `0600`.
-   - Defaults: `theme === "dark"`, `appIcon === "warm-sunset"`, `spaces[0].pinned` is `[]`.
+   - Defaults: `theme === "dark"`, `appIcon === "warm-sunset"`, `windowBezel === true`, `windowBezelWidth === 6`, `showScrollbars === true`, `spaces[0].pinned` is `[]`.
    - Zero `Uncaught`, `ReferenceError`, `TypeError`, `SyntaxError`, or `Cannot find module` lines in stdout/stderr.

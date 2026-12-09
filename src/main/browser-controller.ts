@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -7,7 +8,6 @@ import {
   BaseWindow,
   clipboard,
   ClipboardItem,
-  desktopCapturer,
   dialog,
   Menu,
   MenuItem,
@@ -26,11 +26,15 @@ import {
   type AdBlockerConfig,
   type AppIconId,
   type BookmarkEntry,
+  type BookmarksTransferResult,
   type BrowserSnapshot,
   type CreateSpaceInput,
   type FavoriteApp,
   type GlanceInfo,
+  type HistoryClearRange,
+  type HistoryQueryResult,
   type OverlayState,
+  type PasswordsTransferResult,
   type PersistedSessionState,
   type PersistedSpaceSession,
   type PersistedTabEntry,
@@ -50,6 +54,11 @@ import {
   type UpdateSpaceInput
 } from '@shared/types';
 import { IPC } from '@shared/ipc';
+import {
+  clampWindowBezelWidth,
+  MACOS_LEGACY_WINDOW_OUTER_RADIUS,
+  MACOS_WINDOW_OUTER_RADIUS
+} from '@shared/layout';
 import {
   DEFAULT_SHORTCUTS,
   normalizeComboString,
@@ -76,6 +85,12 @@ import {
   VELVY_CONFIG_PATH,
   VELVY_EXTENSIONS_DIR
 } from './config-store';
+import {
+  parseNetscapeBookmarksHtml,
+  parsePasswordsCsv,
+  serializeNetscapeBookmarksHtml,
+  serializePasswordsCsv
+} from './data-transfer';
 import { DownloadManager } from './download-manager';
 import {
   buildHideElementsCss,
@@ -84,7 +99,9 @@ import {
   sanitizeCssSelector
 } from './element-picker';
 import { ExtensionManager } from './extension-manager';
+import { HistoryStore } from './history-store';
 import { LayoutManager, type LayoutState } from './layout-manager';
+import { updateLinkPreviewInWebContents } from './link-preview';
 import {
   buildAutofillLoginScript,
   HAS_PASSWORD_FIELD_SCRIPT,
@@ -92,8 +109,51 @@ import {
   READ_LOGIN_FORM_SCRIPT
 } from './password-autofill';
 import { isCredentialCompatibleWithPage, PasswordStore } from './password-store';
+import { fetchSearchSuggestions } from './search-suggestions';
 import { attachShortcutHandler, type ShortcutActions } from './shortcut-manager';
 import { checkTechStackUpdates, getInstalledTechStack } from './tech-stack-checker';
+
+export interface WindowServices {
+  configStore: ConfigStore;
+  historyStore: HistoryStore;
+  passwordStore: PasswordStore;
+  adBlocker: AdBlockerManager;
+  downloadManager: DownloadManager;
+  extensionManager: ExtensionManager;
+  configureSession: (ses: Session, opts?: { privateWindowId?: string }) => void;
+  createWindow: (opts?: {
+    isPrivate?: boolean;
+    spaceId?: string;
+    initialUrl?: string;
+    restoreSession?: boolean;
+    offsetFrom?: BaseWindow;
+  }) => Promise<BrowserController>;
+  getWindowCount: () => number;
+  scheduleBroadcastAll: () => void;
+  syncLayoutAll: () => void;
+  refreshScrollbarsAll: () => Promise<void>;
+  syncHoverPeekAll: () => void;
+  refreshAutoSleepTimersAll: (favorites: boolean, pinned: boolean) => void;
+  refreshPageModificationsAll: (host: string) => Promise<void>;
+  refreshAdBlockerAll: (enabled: boolean) => Promise<void>;
+  handleAdBlockerHostToggledAll: (host: string, enabledForHost: boolean) => Promise<boolean>;
+  onSpaceDeleted: (spaceId: string, initiatorId: string) => Promise<void>;
+  persistNormalSessions: (closingWindowId?: string) => void;
+  canSaveWindowBounds: (ctrl: BrowserController) => boolean;
+}
+
+export interface WindowInitOptions {
+  id: string;
+  isPrivate: boolean;
+  initialSpaceId?: string;
+  restoreSession: boolean;
+  initialBounds: {
+    x?: number;
+    y?: number;
+    width: number;
+    height: number;
+  };
+}
 
 interface RuntimeTab {
   info: TabInfo;
@@ -135,14 +195,34 @@ interface SpaceRuntime {
   focusedPane: 'left' | 'right';
 }
 
+const HIDE_SCROLLBARS_CSS = [
+  'html, body, * {',
+  '  scrollbar-width: none !important;',
+  '  scrollbar-gutter: auto !important;',
+  '}',
+  'html::-webkit-scrollbar, body::-webkit-scrollbar, *::-webkit-scrollbar {',
+  '  display: none !important;',
+  '  width: 0 !important;',
+  '  height: 0 !important;',
+  '}'
+].join('\n');
+
 export class BrowserController {
+  readonly id: string;
+  readonly isPrivateWindow: boolean;
   readonly win: BaseWindow;
   readonly configStore: ConfigStore;
+  readonly historyStore: HistoryStore;
   readonly certManager: CertAndAuthManager;
   readonly downloadManager: DownloadManager;
   readonly extensionManager: ExtensionManager;
   readonly passwordStore: PasswordStore;
   readonly adBlocker: AdBlockerManager;
+
+  private readonly services: WindowServices;
+  private readonly privatePartition: string | null;
+  private readonly privateSpace: SpaceConfig | null;
+  private readonly shouldRestoreSession: boolean;
 
   private shellView: WebContentsView;
   private overlayView: WebContentsView;
@@ -154,11 +234,14 @@ export class BrowserController {
   private wcToTabIdWeak = new WeakMap<WebContents, string>();
   private insertedCssKeys = new Map<number, string>();
   private pageModOpSeq = new Map<number, number>();
+  private scrollbarCssKeys = new Map<number, string>();
+  private scrollbarOpSeq = new Map<number, number>();
+  private lastLinkPreviewUrl = new Map<number, string>();
   private openingShortcutTabs = new Map<string, Promise<void>>();
   private spaceRuntime = new Map<string, SpaceRuntime>();
-  private configuredSessions = new WeakSet<Session>();
 
   private activeSpaceId: string;
+  private readonly windowOuterCornerRadius: number;
   private sidebarCollapsed: boolean;
   private sidebarPeeking = false;
   private sidebarWidth: number;
@@ -182,30 +265,69 @@ export class BrowserController {
   private metaKeyDown = false;
   private shiftKeyDown = false;
   private sessionRestored = false;
-  private isClosing = false;
+  isClosing = false;
   private onNativeThemeUpdated: (() => void) | null = null;
   private techStack: TechStackItem[] = getInstalledTechStack();
   private techStackCheckedAt: string | null = null;
   private techStackCheckInFlight: Promise<TechStackCheckResult> | null = null;
 
-  constructor(configStore: ConfigStore) {
-    this.configStore = configStore;
-    const cfg = configStore.get();
+  constructor(services: WindowServices, opts: WindowInitOptions) {
+    this.services = services;
+    this.id = opts.id;
+    this.isPrivateWindow = opts.isPrivate;
+    this.shouldRestoreSession = !opts.isPrivate && opts.restoreSession;
+    this.configStore = services.configStore;
+    this.historyStore = services.historyStore;
+    this.downloadManager = services.downloadManager;
+    this.passwordStore = services.passwordStore;
+    this.adBlocker = services.adBlocker;
+    this.extensionManager = services.extensionManager;
+
+    // Non-persistent Chromium partition (no "persist:" prefix) ensures zero disk storage for Private mode
+    this.privatePartition = this.isPrivateWindow ? `velvy-private-${this.id}` : null;
+    this.privateSpace = this.isPrivateWindow
+      ? {
+          id: 'private',
+          name: 'Private',
+          icon: '🕶️',
+          accentColor: '#9333ea',
+          partition: this.privatePartition!,
+          isolatedSession: true,
+          favorites: [],
+          pinned: [],
+          bookmarks: []
+        }
+      : null;
+
+    const cfg = this.configStore.get();
     nativeTheme.themeSource = cfg.theme;
-    this.activeSpaceId = cfg.activeSpaceId;
+    const macMajor = Number.parseInt(process.getSystemVersion().split('.')[0] ?? '', 10);
+    this.windowOuterCornerRadius =
+      process.platform === 'darwin' && Number.isFinite(macMajor) && macMajor < 26
+        ? MACOS_LEGACY_WINDOW_OUTER_RADIUS
+        : MACOS_WINDOW_OUTER_RADIUS;
+
+    if (this.isPrivateWindow) {
+      this.activeSpaceId = 'private';
+    } else if (opts.initialSpaceId && cfg.spaces.some((s) => s.id === opts.initialSpaceId)) {
+      this.activeSpaceId = opts.initialSpaceId;
+    } else {
+      this.activeSpaceId = cfg.activeSpaceId;
+    }
+
     this.sidebarCollapsed = cfg.sidebarCollapsed;
     this.sidebarWidth = cfg.sidebarWidth;
     this.sidebarOffset = this.sidebarCollapsed ? 0 : this.sidebarWidth;
 
-    const bounds = cfg.windowBounds;
+    const bounds = opts.initialBounds;
     this.win = new BaseWindow({
-      width: bounds?.width ?? 1440,
-      height: bounds?.height ?? 920,
-      x: bounds?.x,
-      y: bounds?.y,
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
       minWidth: 780,
       minHeight: 520,
-      title: 'Velvy',
+      title: this.isPrivateWindow ? 'Velvy — Private' : 'Velvy',
       titleBarStyle: 'hiddenInset',
       trafficLightPosition: { x: 14, y: 14 },
       vibrancy: 'under-window',
@@ -241,52 +363,8 @@ export class BrowserController {
     this.certManager = new CertAndAuthManager(
       this.configStore,
       (state) => this.setOverlay(state),
-      () => this.scheduleBroadcast()
+      () => this.services.scheduleBroadcastAll()
     );
-
-    this.downloadManager = new DownloadManager(() => this.scheduleBroadcast());
-    this.passwordStore = new PasswordStore();
-    this.adBlocker = new AdBlockerManager(this.configStore, () => this.scheduleBroadcast());
-
-    this.extensionManager = new ExtensionManager(this.configStore, {
-      createTab: async (details, partition) => {
-        const activeSpace = this.getActiveSpace();
-        const space =
-          this.getPartitionForSpace(activeSpace) === partition
-            ? activeSpace
-            : this.findSpaceByPartition(partition) || activeSpace;
-        const shouldActivate = details.active !== false;
-        if (shouldActivate && space.id !== this.activeSpaceId) {
-          await this.switchSpace(space.id);
-        }
-        const url = details.url || 'about:blank';
-        const tab = await this.createTab(space.id, url, 'today', {
-          activate: shouldActivate
-        });
-        const wc = tab.view!.webContents;
-        return [wc, this.win];
-      },
-      selectTab: (wc) => {
-        if (this.isClosing || this.suppressExtensionSelectTab) return;
-        const tabId = this.getTabIdForWebContents(wc);
-        if (tabId) void this.activateTab(tabId);
-      },
-      removeTab: (wc) => {
-        // Ignore teardown callbacks emitted as Chromium destroys child views during window close
-        if (this.isClosing || this.win.isDestroyed()) return;
-        const tabId = this.getTabIdForWebContents(wc);
-        if (tabId) this.closeTab(tabId);
-      },
-      getWindow: () => this.win,
-      requestPermissions: (extensionId, extensionName, permissions, origins) =>
-        this.certManager.requestExtensionPermissions(
-          extensionId,
-          extensionName,
-          permissions,
-          origins
-        ),
-      onChanged: () => this.scheduleBroadcast()
-    });
 
     this.wireWindowLifecycle();
     this.wireShellAndOverlayShortcuts();
@@ -295,6 +373,48 @@ export class BrowserController {
 
   isTrustedUiWebContents(wc: WebContents): boolean {
     return wc === this.shellView.webContents || wc === this.overlayView.webContents;
+  }
+
+  ownsWebContents(wc: WebContents): boolean {
+    if (this.glance && this.glance.view.webContents === wc) return true;
+    return Boolean(this.getTabIdForWebContents(wc));
+  }
+
+  hasRestoredSession(): boolean {
+    return this.sessionRestored;
+  }
+
+  async createTabForExtension(
+    details: chrome.tabs.CreateProperties,
+    partition: string
+  ): Promise<[WebContents, BaseWindow]> {
+    const activeSpace = this.getActiveSpace();
+    const space =
+      this.getPartitionForSpace(activeSpace) === partition
+        ? activeSpace
+        : this.findSpaceByPartition(partition) || activeSpace;
+    const shouldActivate = details.active !== false;
+    if (shouldActivate && space.id !== this.activeSpaceId) {
+      await this.switchSpace(space.id);
+    }
+    const url = details.url || 'about:blank';
+    const tab = await this.createTab(space.id, url, 'today', {
+      activate: shouldActivate
+    });
+    const wc = tab.view!.webContents;
+    return [wc, this.win];
+  }
+
+  selectTabFromExtension(wc: WebContents): void {
+    if (this.isClosing || this.suppressExtensionSelectTab) return;
+    const tabId = this.getTabIdForWebContents(wc);
+    if (tabId) void this.activateTab(tabId);
+  }
+
+  removeTabFromExtension(wc: WebContents): void {
+    if (this.isClosing || this.win.isDestroyed()) return;
+    const tabId = this.getTabIdForWebContents(wc);
+    if (tabId) this.closeTab(tabId);
   }
 
   private getTabIdForWebContents(wc: WebContents): string | undefined {
@@ -438,18 +558,17 @@ export class BrowserController {
       ]);
     }
 
-    // Initialize built-in Ad & Tracker Blocker (fast cached load; no-op when disabled)
-    this.adBlocker.init();
-
-    // Initialize active space session & Chrome extensions
+    // Initialize active space session & Chrome extensions (skipped in Private windows)
     if (this.win.isDestroyed()) return;
     const activeSpace = this.getActiveSpace();
     await this.prepareSpaceSession(activeSpace);
 
-    // Restore previously open non-favorite pages as SLEEPING (zero RAM until clicked)
+    // Restore previously open non-favorite pages as SLEEPING (only on primary normal window)
     if (this.win.isDestroyed()) return;
-    await this.restoreSession();
-    this.sessionRestored = true;
+    if (this.shouldRestoreSession) {
+      await this.restoreSession();
+    }
+    this.sessionRestored = !this.isPrivateWindow;
 
     if (this.win.isDestroyed()) return;
 
@@ -474,11 +593,14 @@ export class BrowserController {
     });
 
     const saveWindowBounds = (): void => {
-      if (this.win.isDestroyed()) return;
+      if (this.win.isDestroyed() || !this.services.canSaveWindowBounds(this)) return;
       const b = this.win.getBounds();
-      this.configStore.update((draft) => {
-        draft.windowBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
-      });
+      this.configStore.update(
+        (draft) => {
+          draft.windowBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+        },
+        { silent: true }
+      );
     };
 
     let boundsDebounce: NodeJS.Timeout | null = null;
@@ -561,12 +683,21 @@ export class BrowserController {
       }
       // Persist bounds & full tab session BEFORE setting isClosing / tearing down views
       saveWindowBounds();
-      this.persistSessionNow();
+      if (!this.isPrivateWindow) {
+        this.services.persistNormalSessions(this.id);
+      }
       this.isClosing = true;
       // Resolve all pending prompts cleanly so destroyed WebContents never trigger setOverlay()
       this.certManager.cancelAllPending();
       if (this.glance) {
         this.closeGlance();
+      }
+      // Explicitly scrub ephemeral storage/cache when closing a Private browsing window
+      if (this.isPrivateWindow && this.privatePartition) {
+        const privSes = session.fromPartition(this.privatePartition);
+        void privSes.clearStorageData().catch(() => {});
+        void privSes.clearCache().catch(() => {});
+        void privSes.clearAuthCache().catch(() => {});
       }
     });
   }
@@ -696,7 +827,8 @@ export class BrowserController {
   }
 
   private runAutoSleepCheck(): void {
-    const minutes = this.configStore.get().autoSleepMinutes;
+    const cfg = this.configStore.get();
+    const minutes = cfg.autoSleepMinutes;
     const now = Date.now();
     const activeRt = this.getSpaceRuntime(this.activeSpaceId);
 
@@ -719,9 +851,6 @@ export class BrowserController {
 
     for (const tab of this.tabs.values()) {
       if (tab.info.isSleeping || !tab.view) continue;
-      // Never auto-sleep Pinned pages, Favorite apps, or Keep-Alive tabs
-      if (tab.info.kind === 'pinned' || tab.info.pinnedId) continue;
-      if (tab.info.kind === 'favorite' || tab.info.favoriteId || tab.info.keepAlive) continue;
       // Never auto-sleep currently visible or audio-playing tabs
       if (
         tab.info.spaceId === this.activeSpaceId &&
@@ -730,6 +859,25 @@ export class BrowserController {
         continue;
       }
       if (tab.info.isAudible) continue;
+
+      if (tab.info.kind === 'favorite' || tab.info.favoriteId) {
+        if (!cfg.autoSleepFavorites) continue;
+        const space = this.findSpaceById(tab.info.spaceId);
+        const fav = tab.info.favoriteId
+          ? space?.favorites.find((f) => f.id === tab.info.favoriteId)
+          : undefined;
+        if (fav?.preventAutoSleep || tab.info.preventAutoSleep) continue;
+      } else if (tab.info.kind === 'pinned' || tab.info.pinnedId) {
+        if (!cfg.autoSleepPinned) continue;
+        const space = this.findSpaceById(tab.info.spaceId);
+        const pinned =
+          space && tab.info.pinnedId
+            ? this.findPinnedTabEntry(space, tab.info.pinnedId)
+            : undefined;
+        if (pinned?.preventAutoSleep || tab.info.preventAutoSleep) continue;
+      } else if (tab.info.keepAlive) {
+        continue;
+      }
 
       if (now - tab.lastActivatedAt >= idleThresholdMs) {
         this.sleepTab(tab.info.id);
@@ -815,7 +963,7 @@ export class BrowserController {
     }
   }
 
-  private buildPersistedSession(): PersistedSessionState {
+  buildPersistedSession(): PersistedSessionState {
     const persistedTabs: PersistedTabEntry[] = [];
     const savedTabIdsBySpace = new Map<string, Set<string>>();
     const savedTabListBySpace = new Map<string, string[]>();
@@ -892,19 +1040,16 @@ export class BrowserController {
   }
 
   persistSessionNow(): void {
-    if (!this.sessionRestored || this.isClosing) return;
+    if (this.isPrivateWindow || !this.sessionRestored || this.isClosing) return;
     if (this.persistSessionTimer) {
       clearTimeout(this.persistSessionTimer);
       this.persistSessionTimer = null;
     }
-    const next = this.buildPersistedSession();
-    this.configStore.update((draft) => {
-      draft.sessionRestore = next;
-    });
+    this.services.persistNormalSessions();
   }
 
   private schedulePersistSession(): void {
-    if (!this.sessionRestored || this.isClosing) return;
+    if (this.isPrivateWindow || !this.sessionRestored || this.isClosing) return;
     if (this.persistSessionTimer) clearTimeout(this.persistSessionTimer);
     this.persistSessionTimer = setTimeout(() => {
       this.persistSessionTimer = null;
@@ -946,6 +1091,9 @@ export class BrowserController {
         }
       },
       toggleSidebar: () => this.toggleSidebar(),
+      newWindow: () => void this.openNewWindow(),
+      newPrivateWindow: () => void this.openNewPrivateWindow(),
+      openHistory: () => this.setOverlay({ type: 'history' }),
       openCommandBar: (target) => {
         const focusedTab = this.getFocusedTab();
         const initialQuery =
@@ -1070,11 +1218,13 @@ export class BrowserController {
         this.setZoom(1);
       },
       openFavoriteIndex: (index) => {
+        if (this.isPrivateWindow) return;
         const space = this.getActiveSpace();
         const fav = space.favorites[index];
         if (fav) void this.openFavorite(space.id, fav.id);
       },
       cycleSpace: (delta) => {
+        if (this.isPrivateWindow) return;
         const spaces = this.configStore.get().spaces;
         if (spaces.length <= 1) return;
         const idx = spaces.findIndex((s) => s.id === this.activeSpaceId);
@@ -1082,7 +1232,10 @@ export class BrowserController {
         void this.switchSpace(spaces[nextIdx].id);
       },
       openSettings: () => this.setOverlay({ type: 'settings' }),
-      openExtensions: () => this.setOverlay({ type: 'extensions' }),
+      openExtensions: () => {
+        if (this.isPrivateWindow) return;
+        this.setOverlay({ type: 'extensions' });
+      },
       openShortcutsHelp: () => this.setOverlay({ type: 'shortcuts' })
     };
   }
@@ -1093,104 +1246,44 @@ export class BrowserController {
     attachShortcutHandler(this.overlayView.webContents, actions, true);
   }
 
-  private getChromeCleanUserAgent(ses: Session): string {
-    const raw = ses.getUserAgent();
-    return raw
-      .replace(/\s+Electron\/[^\s]+/g, '')
-      .replace(/\s+velvy\/[^\s]+/gi, '')
-      .replace(/\s+Velvy\/[^\s]+/g, '');
-  }
-
   private async prepareSpaceSession(space: SpaceConfig): Promise<Session> {
     const partition = this.getPartitionForSpace(space);
     const ses = session.fromPartition(partition);
 
-    if (!this.configuredSessions.has(ses)) {
-      this.configuredSessions.add(ses);
-      ses.setUserAgent(this.getChromeCleanUserAgent(ses));
-      this.downloadManager.attachSession(ses);
-      this.adBlocker.attachSession(ses, (wcId) => this.recordBlockedRequest(wcId));
+    this.services.configureSession(ses, this.isPrivateWindow ? { privateWindowId: this.id } : undefined);
 
-      // Enforce per-host permission checks & prompts for camera, mic, screen share, notifications & clipboard-read
-      ses.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
-        return this.certManager.checkPermission(
-          wc,
-          permission,
-          requestingOrigin,
-          details as { securityOrigin?: string }
-        );
-      });
-
-      ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-        this.certManager.handlePermissionRequest(
-          wc,
-          permission,
-          callback,
-          details as {
-            requestingUrl?: string;
-            securityOrigin?: string;
-            mediaTypes?: Array<'video' | 'audio'>;
-          }
-        );
-      });
-
-      // Enable macOS native ScreenCaptureKit picker for getDisplayMedia, with permission-gated fallback
-      ses.setDisplayMediaRequestHandler(
-        (request, callback) => {
-          const requestingWc = this.resolveWebContentsForFrame(request.frame);
-          const origin = request.securityOrigin || '';
-          const grantScreen = async (): Promise<void> => {
-            try {
-              const sources = await desktopCapturer.getSources({ types: ['screen'] });
-              if (sources.length > 0) {
-                callback({ video: sources[0] });
-              } else {
-                callback({});
-              }
-            } catch {
-              callback({});
-            }
-          };
-
-          if (requestingWc && !requestingWc.isDestroyed()) {
-            this.certManager.handlePermissionRequest(
-              requestingWc,
-              'display-capture',
-              (granted) => {
-                if (granted) {
-                  void grantScreen();
-                } else {
-                  callback({});
-                }
-              },
-              { requestingUrl: origin, securityOrigin: origin }
-            );
-          } else {
-            callback({});
-          }
-        },
-        { useSystemPicker: true }
-      );
+    if (!this.isPrivateWindow) {
+      await this.extensionManager.ensureSessionInitialized(partition);
     }
-
-    await this.extensionManager.ensureSessionInitialized(partition);
     return ses;
   }
 
   getPartitionForSpace(space: SpaceConfig): string {
+    if (this.isPrivateWindow && this.privatePartition) {
+      return this.privatePartition;
+    }
     return space.isolatedSession ? space.partition : 'persist:velvy-shared';
   }
 
   getActiveSpace(): SpaceConfig {
+    if (this.isPrivateWindow && this.privateSpace) {
+      return this.privateSpace;
+    }
     const cfg = this.configStore.get();
     return cfg.spaces.find((s) => s.id === this.activeSpaceId) || cfg.spaces[0];
   }
 
   private findSpaceById(spaceId: string): SpaceConfig | undefined {
+    if (this.isPrivateWindow && this.privateSpace) {
+      return this.privateSpace;
+    }
     return this.configStore.get().spaces.find((s) => s.id === spaceId);
   }
 
   private findSpaceByPartition(partition: string): SpaceConfig | undefined {
+    if (this.isPrivateWindow && this.privateSpace) {
+      return this.privateSpace;
+    }
     return this.configStore.get().spaces.find((s) => this.getPartitionForSpace(s) === partition);
   }
 
@@ -1205,7 +1298,11 @@ export class BrowserController {
 
   private getLayoutState(): LayoutState {
     const rt = this.getSpaceRuntime(this.activeSpaceId);
+    const cfg = this.configStore.get();
     return {
+      windowBezel: cfg.windowBezel,
+      windowBezelWidth: cfg.windowBezelWidth,
+      windowOuterCornerRadius: this.windowOuterCornerRadius,
       sidebarCollapsed: this.sidebarCollapsed,
       sidebarPeeking: this.sidebarPeeking,
       sidebarWidth: this.sidebarWidth,
@@ -1241,6 +1338,7 @@ export class BrowserController {
   }
 
   private syncExtensionActiveTab(partition: string, wc: WebContents): void {
+    if (this.isPrivateWindow) return;
     this.suppressExtensionSelectTab = true;
     try {
       this.extensionManager.selectTab(partition, wc);
@@ -1274,6 +1372,7 @@ export class BrowserController {
       customTitle?: string;
       appMode?: boolean;
       keepAlive?: boolean;
+      preventAutoSleep?: boolean;
       isMuted?: boolean;
     }
   ): Promise<RuntimeTab> {
@@ -1309,6 +1408,7 @@ export class BrowserController {
       isSleeping: false,
       appMode: autoAppMode,
       keepAlive: opts?.keepAlive ?? kind === 'favorite',
+      preventAutoSleep: opts?.preventAutoSleep,
       zoomFactor: 1
     };
 
@@ -1395,11 +1495,13 @@ export class BrowserController {
 
     this.layoutManager.ensureMounted(view);
     // Prevent electron-chrome-extensions from auto-activating newly mounted background tabs
-    this.suppressExtensionSelectTab = true;
-    try {
-      this.extensionManager.addTab(tab.partition, wc, this.win);
-    } finally {
-      this.suppressExtensionSelectTab = false;
+    if (!this.isPrivateWindow) {
+      this.suppressExtensionSelectTab = true;
+      try {
+        this.extensionManager.addTab(tab.partition, wc, this.win);
+      } finally {
+        this.suppressExtensionSelectTab = false;
+      }
     }
 
     if (tab.info.isMuted) {
@@ -1408,11 +1510,28 @@ export class BrowserController {
     attachShortcutHandler(wc, this.createShortcutActions(), false);
     this.attachChildPopupHardening(wc, ses);
 
+    wc.on('update-target-url', (_event, targetUrl) => {
+      this.handleTargetUrlUpdate(wc, targetUrl);
+    });
+    wc.on('blur', () => {
+      this.handleTargetUrlUpdate(wc, '');
+    });
+
+    wc.on('update-target-url', (_event, url) => {
+      this.handleTargetUrlUpdate(wc, url);
+    });
+    wc.on('blur', () => {
+      this.handleTargetUrlUpdate(wc, '');
+    });
+
     wc.once('destroyed', () => {
       this.webContentsToTabId.delete(wcId);
       this.wcToTabIdWeak.delete(wc);
       this.insertedCssKeys.delete(wcId);
       this.pageModOpSeq.delete(wcId);
+      this.scrollbarCssKeys.delete(wcId);
+      this.scrollbarOpSeq.delete(wcId);
+      this.lastLinkPreviewUrl.delete(wcId);
       this.adBlocker.forgetWebContents(wcId);
       if (this.htmlFullScreenView === view) {
         this.htmlFullScreenView = null;
@@ -1501,6 +1620,7 @@ export class BrowserController {
     wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
         tab.info.blockedCount = 0;
+        this.handleTargetUrlUpdate(wc, '');
       }
     });
 
@@ -1513,8 +1633,14 @@ export class BrowserController {
     wc.on('did-stop-loading', () => {
       tab.info.isLoading = false;
       syncNavState();
-      if (!tab.info.loadError && !tab.info.url.startsWith('chrome-error://')) {
+      if (!this.isPrivateWindow && !tab.info.loadError && !tab.info.url.startsWith('chrome-error://')) {
         this.configStore.recordRecentUrl(tab.info.url, tab.info.title);
+        this.historyStore.record({
+          url: tab.info.url,
+          title: tab.info.title,
+          favicon: tab.info.favicon,
+          spaceId: tab.info.spaceId
+        });
       }
     });
 
@@ -1550,6 +1676,9 @@ export class BrowserController {
     wc.on('page-title-updated', (_e, title) => {
       if (title) {
         tab.info.title = title;
+        if (!this.isPrivateWindow) {
+          this.historyStore.updateMetadata(tab.info.url, { title });
+        }
         this.scheduleBroadcast();
       }
     });
@@ -1557,6 +1686,9 @@ export class BrowserController {
     wc.on('page-favicon-updated', (_e, favicons) => {
       if (favicons.length > 0) {
         tab.info.favicon = favicons[0];
+        if (!this.isPrivateWindow) {
+          this.historyStore.updateMetadata(tab.info.url, { favicon: favicons[0] });
+        }
         this.scheduleBroadcast();
       }
     });
@@ -1565,17 +1697,36 @@ export class BrowserController {
       tab.info.hasPasswordForm = false;
       syncNavState();
       const targetUrl = wc.getURL() || tab.info.url;
+      if (!this.isPrivateWindow && targetUrl && !targetUrl.startsWith('chrome-error://')) {
+        this.historyStore.record({
+          url: targetUrl,
+          title: tab.info.title,
+          favicon: tab.info.favicon,
+          spaceId: tab.info.spaceId
+        });
+      }
       void this.applyPageModificationsToWebContents(wc, targetUrl);
+      void this.applyScrollbarPreferenceToWebContents(wc);
       void this.adBlocker.applyCosmetics(wc, targetUrl);
     });
     wc.on('did-navigate-in-page', () => {
       syncNavState();
-      void this.applyPageModificationsToWebContents(wc, wc.getURL() || tab.info.url);
+      const targetUrl = wc.getURL() || tab.info.url;
+      if (!this.isPrivateWindow && targetUrl && !targetUrl.startsWith('chrome-error://')) {
+        this.historyStore.record({
+          url: targetUrl,
+          title: tab.info.title,
+          favicon: tab.info.favicon,
+          spaceId: tab.info.spaceId
+        });
+      }
+      void this.applyPageModificationsToWebContents(wc, targetUrl);
       void this.detectPasswordForm(wc, tab);
     });
     wc.on('dom-ready', () => {
       const targetUrl = wc.getURL() || tab.info.url;
       void this.applyPageModificationsToWebContents(wc, targetUrl);
+      void this.applyScrollbarPreferenceToWebContents(wc);
       void this.adBlocker.applyCosmetics(wc, targetUrl);
       void this.detectPasswordForm(wc, tab);
     });
@@ -1696,6 +1847,14 @@ export class BrowserController {
           {
             label: 'Open Link in Split View',
             click: () => void this.openSplitView(params.linkURL)
+          },
+          {
+            label: 'Open Link in New Window',
+            click: () => void this.openNewWindow(params.linkURL)
+          },
+          {
+            label: 'Open Link in Private Window',
+            click: () => void this.openNewPrivateWindow(params.linkURL)
           }
         );
       }
@@ -1821,15 +1980,19 @@ export class BrowserController {
         label: tab.info.appMode ? 'Disable IDE Shortcut Passthrough' : 'Enable IDE Shortcut Passthrough',
         click: () => this.toggleAppMode(tab.info.id)
       },
-      {
-        label: 'Save Page to Bookmarks',
-        click: () =>
-          this.addBookmark(tab.info.spaceId, {
-            title: tab.info.customTitle || tab.info.title || tab.info.url,
-            url: tab.info.url,
-            iconUrl: tab.info.favicon
-          })
-      },
+      ...(!this.isPrivateWindow
+        ? [
+            {
+              label: 'Save Page to Bookmarks',
+              click: () =>
+                this.addBookmark(tab.info.spaceId, {
+                  title: tab.info.customTitle || tab.info.title || tab.info.url,
+                  url: tab.info.url,
+                  iconUrl: tab.info.favicon
+                })
+            }
+          ]
+        : []),
       {
         label: 'Copy Page URL',
         click: () => clipboard.writeText(tab.info.url)
@@ -1883,12 +2046,14 @@ export class BrowserController {
 
     const menu = Menu.buildFromTemplate(template);
 
-    // Append any Chrome Extension contextMenu items
-    const extItems = this.extensionManager.getContextMenuItems(tab.partition, wc, params);
-    if (extItems.length > 0) {
-      menu.append(new MenuItem({ type: 'separator' }));
-      for (const item of extItems) {
-        menu.append(item);
+    // Append any Chrome Extension contextMenu items (normal windows only)
+    if (!this.isPrivateWindow) {
+      const extItems = this.extensionManager.getContextMenuItems(tab.partition, wc, params);
+      if (extItems.length > 0) {
+        menu.append(new MenuItem({ type: 'separator' }));
+        for (const item of extItems) {
+          menu.append(item);
+        }
       }
     }
 
@@ -1900,6 +2065,7 @@ export class BrowserController {
   // ---------------------------------------------------------------------------
 
   private resolveTargetSpaceForUrl(url: string, fallbackSpaceId = this.activeSpaceId): string {
+    if (this.isPrivateWindow) return 'private';
     const cfg = this.configStore.get();
     const validIds = new Set(cfg.spaces.map((s) => s.id));
     return findMatchingSpaceRoute(url, cfg.spaceRoutingRules, validIds) ?? fallbackSpaceId;
@@ -1965,6 +2131,8 @@ export class BrowserController {
               this.webContentsToTabId.delete(staleWcId);
               this.insertedCssKeys.delete(staleWcId);
               this.pageModOpSeq.delete(staleWcId);
+              this.scrollbarCssKeys.delete(staleWcId);
+              this.scrollbarOpSeq.delete(staleWcId);
               this.adBlocker.forgetWebContents(staleWcId);
             }
             this.layoutManager.unmount(focused.view);
@@ -2089,9 +2257,14 @@ export class BrowserController {
         this.webContentsToTabId.delete(wcId);
         this.insertedCssKeys.delete(wcId);
         this.pageModOpSeq.delete(wcId);
+        this.scrollbarCssKeys.delete(wcId);
+        this.scrollbarOpSeq.delete(wcId);
+        this.lastLinkPreviewUrl.delete(wcId);
         this.adBlocker.forgetWebContents(wcId);
       }
-      this.extensionManager.removeTab(tab.partition, wc);
+      if (!this.isPrivateWindow) {
+        this.extensionManager.removeTab(tab.partition, wc);
+      }
       this.layoutManager.unmount(tab.view);
       if (!wc.isDestroyed()) {
         wc.close({ waitForBeforeUnload: false });
@@ -2188,7 +2361,7 @@ export class BrowserController {
       .replace(/[/\\?%*:|"<>]/g, '-')
       .trim()
       .slice(0, 80);
-    const defaultPath = path.join(app.getPath('downloads'), `${rawName || 'page'}.pdf`);
+    const defaultPath = path.join(this.downloadManager.resolveBaseDownloadDir(), `${rawName || 'page'}.pdf`);
 
     const result = await dialog.showSaveDialog(this.win, {
       title: 'Save Page as PDF',
@@ -2239,7 +2412,7 @@ export class BrowserController {
 
     const saveRes = await dialog.showSaveDialog(this.win, {
       title: 'Save Image As',
-      defaultPath: path.join(app.getPath('downloads'), defaultFilename)
+      defaultPath: path.join(this.downloadManager.resolveBaseDownloadDir(), defaultFilename)
     });
     if (saveRes.canceled || !saveRes.filePath) return;
 
@@ -2459,9 +2632,14 @@ export class BrowserController {
       this.webContentsToTabId.delete(wcId);
       this.insertedCssKeys.delete(wcId);
       this.pageModOpSeq.delete(wcId);
+      this.scrollbarCssKeys.delete(wcId);
+      this.scrollbarOpSeq.delete(wcId);
+      this.lastLinkPreviewUrl.delete(wcId);
       this.adBlocker.forgetWebContents(wcId);
     }
-    this.extensionManager.removeTab(tab.partition, wc);
+    if (!this.isPrivateWindow) {
+      this.extensionManager.removeTab(tab.partition, wc);
+    }
     this.layoutManager.unmount(tab.view);
     if (!wc.isDestroyed()) {
       wc.close({ waitForBeforeUnload: false });
@@ -2558,6 +2736,69 @@ export class BrowserController {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     tab.info.keepAlive = !tab.info.keepAlive;
+    this.scheduleBroadcast();
+  }
+
+  toggleFavoritePreventAutoSleep(spaceId: string, favoriteId: string): void {
+    let nextValue = false;
+    let found = false;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      const fav = space?.favorites.find((f) => f.id === favoriteId);
+      if (!fav) return;
+      nextValue = !Boolean(fav.preventAutoSleep);
+      fav.preventAutoSleep = nextValue;
+      found = true;
+    });
+    if (!found) return;
+
+    const now = Date.now();
+    for (const tab of this.tabs.values()) {
+      if (tab.info.spaceId === spaceId && tab.info.favoriteId === favoriteId) {
+        tab.info.preventAutoSleep = nextValue;
+        if (!nextValue && !tab.info.isSleeping) {
+          tab.lastActivatedAt = now;
+        }
+      }
+    }
+    this.scheduleBroadcast();
+  }
+
+  togglePinnedPreventAutoSleep(spaceId: string, pinnedId: string): void {
+    let nextValue = false;
+    let found = false;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      for (const item of space.pinned) {
+        if (item.type === 'tab' && item.id === pinnedId) {
+          nextValue = !Boolean(item.preventAutoSleep);
+          item.preventAutoSleep = nextValue;
+          found = true;
+          return;
+        }
+        if (item.type === 'folder') {
+          const child = item.children.find((c) => c.id === pinnedId);
+          if (child) {
+            nextValue = !Boolean(child.preventAutoSleep);
+            child.preventAutoSleep = nextValue;
+            found = true;
+            return;
+          }
+        }
+      }
+    });
+    if (!found) return;
+
+    const now = Date.now();
+    for (const tab of this.tabs.values()) {
+      if (tab.info.spaceId === spaceId && tab.info.pinnedId === pinnedId) {
+        tab.info.preventAutoSleep = nextValue;
+        if (!nextValue && !tab.info.isSleeping) {
+          tab.lastActivatedAt = now;
+        }
+      }
+    }
     this.scheduleBroadcast();
   }
 
@@ -2863,50 +3104,58 @@ export class BrowserController {
             ]
           : []),
         { type: 'separator' },
-        {
-          label: 'Pin Tab',
-          click: () => this.pinTab(tab.info.id)
-        },
+        ...(!this.isPrivateWindow
+          ? [
+              {
+                label: 'Pin Tab',
+                click: () => this.pinTab(tab.info.id)
+              }
+            ]
+          : []),
         {
           label: 'Open in Split View',
           click: () => void this.openSplitView(tab.info.id)
         },
-        (() => {
-          const existingBm = this.findBookmarkByUrl(tab.info.spaceId, tab.info.url);
-          return existingBm
-            ? {
-                label: 'Remove from Bookmarks',
-                click: () => this.deleteBookmark(tab.info.spaceId, existingBm.id)
-              }
-            : {
-                label: 'Save to Bookmarks',
-                click: () =>
-                  this.addBookmark(tab.info.spaceId, {
-                    title: tab.info.customTitle || tab.info.title || tab.info.url,
-                    url: tab.info.url,
-                    iconUrl: tab.info.favicon
-                  })
-              };
-        })(),
-        {
-          label: 'Promote to Favorite',
-          click: () => this.promoteToFavorite(tab.info.id)
-        },
-        ...(() => {
-          const otherSpaces = this.configStore
-            .get()
-            .spaces.filter((s) => s.id !== tab.info.spaceId);
-          if (otherSpaces.length === 0) return [];
-          return [
-            {
-              label: 'Move to Space',
-              submenu: otherSpaces.map((sp) => ({
-                label: `${sp.icon} ${sp.name}`,
-                click: () => void this.moveTabToSpace(tab.info.id, sp.id)
-              }))
-            }
-          ];
-        })(),
+        ...(!this.isPrivateWindow
+          ? [
+              (() => {
+                const existingBm = this.findBookmarkByUrl(tab.info.spaceId, tab.info.url);
+                return existingBm
+                  ? {
+                      label: 'Remove from Bookmarks',
+                      click: () => this.deleteBookmark(tab.info.spaceId, existingBm.id)
+                    }
+                  : {
+                      label: 'Save to Bookmarks',
+                      click: () =>
+                        this.addBookmark(tab.info.spaceId, {
+                          title: tab.info.customTitle || tab.info.title || tab.info.url,
+                          url: tab.info.url,
+                          iconUrl: tab.info.favicon
+                        })
+                    };
+              })(),
+              {
+                label: 'Promote to Favorite',
+                click: () => this.promoteToFavorite(tab.info.id)
+              },
+              ...(() => {
+                const otherSpaces = this.configStore
+                  .get()
+                  .spaces.filter((s) => s.id !== tab.info.spaceId);
+                if (otherSpaces.length === 0) return [];
+                return [
+                  {
+                    label: 'Move to Space',
+                    submenu: otherSpaces.map((sp) => ({
+                      label: `${sp.icon} ${sp.name}`,
+                      click: () => void this.moveTabToSpace(tab.info.id, sp.id)
+                    }))
+                  }
+                ];
+              })()
+            ]
+          : []),
         { type: 'separator' },
         ...(tab.info.isAudible || tab.info.isMuted
           ? [
@@ -3044,6 +3293,16 @@ export class BrowserController {
                 : [])
             ]
           : []),
+        ...(this.configStore.get().autoSleepPinned
+          ? [
+              {
+                label: 'Prevent Auto-Sleep',
+                type: 'checkbox' as const,
+                checked: Boolean(entry.preventAutoSleep),
+                click: () => this.togglePinnedPreventAutoSleep(space.id, entry.id)
+              }
+            ]
+          : []),
         {
           label: 'Copy URL',
           click: () => clipboard.writeText(rt?.info.url || entry.url)
@@ -3094,6 +3353,25 @@ export class BrowserController {
               {
                 label: 'Reload',
                 click: () => this.reloadTab(rt.info.id)
+              },
+              ...(!rt.info.isSleeping
+                ? [
+                    {
+                      label: 'Sleep Tab',
+                      click: () => this.sleepTab(rt.info.id)
+                    }
+                  ]
+                : [])
+            ]
+          : []),
+        ...(this.configStore.get().autoSleepFavorites
+          ? [
+              ...(!rt ? [{ type: 'separator' as const }] : []),
+              {
+                label: 'Prevent Auto-Sleep',
+                type: 'checkbox' as const,
+                checked: Boolean(fav.preventAutoSleep),
+                click: () => this.toggleFavoritePreventAutoSleep(space.id, fav.id)
               }
             ]
           : []),
@@ -3327,6 +3605,7 @@ export class BrowserController {
   // ---------------------------------------------------------------------------
 
   async switchSpace(spaceId: string): Promise<void> {
+    if (this.isPrivateWindow) return;
     const space = this.findSpaceById(spaceId);
     if (!space || this.win.isDestroyed() || this.isClosing) return;
     if (this.overlay?.type === 'tab-switcher') {
@@ -3454,6 +3733,27 @@ export class BrowserController {
     } else {
       this.scheduleBroadcast();
     }
+    await this.services.onSpaceDeleted(spaceId, this.id);
+  }
+
+  async handleExternalSpaceDeleted(spaceId: string): Promise<void> {
+    if (this.isPrivateWindow || this.isClosing || this.win.isDestroyed()) return;
+    if (this.glance && this.glance.spaceId === spaceId) {
+      this.closeGlance();
+    }
+    for (const tab of this.getTabsForSpace(spaceId)) {
+      this.closeTab(tab.info.id, { recordHistory: false });
+    }
+    this.closedTabsBySpace.delete(spaceId);
+    this.spaceRuntime.delete(spaceId);
+    if (this.activeSpaceId === spaceId) {
+      const firstSpace = this.configStore.get().spaces[0];
+      if (firstSpace) {
+        await this.switchSpace(firstSpace.id);
+      }
+    } else {
+      this.scheduleExternalBroadcast();
+    }
   }
 
   async openFavorite(spaceId: string, favoriteId: string, inSplit = false): Promise<void> {
@@ -3491,7 +3791,8 @@ export class BrowserController {
         pinnedUrl: fav.url,
         title: fav.title,
         appMode: fav.appMode,
-        keepAlive: fav.keepAlive
+        keepAlive: fav.keepAlive,
+        preventAutoSleep: Boolean(fav.preventAutoSleep)
       });
     })().finally(() => {
       if (this.openingShortcutTabs.get(key) === job) {
@@ -3516,6 +3817,9 @@ export class BrowserController {
           existing.customIcon = input.customIcon?.trim() || undefined;
           existing.appMode = input.appMode;
           existing.keepAlive = input.keepAlive;
+          if (typeof input.preventAutoSleep === 'boolean') {
+            existing.preventAutoSleep = input.preventAutoSleep;
+          }
         }
       } else {
         space.favorites.push({
@@ -3524,17 +3828,26 @@ export class BrowserController {
           url: normalizedUrl,
           customIcon: input.customIcon?.trim() || undefined,
           appMode: input.appMode,
-          keepAlive: input.keepAlive
+          keepAlive: input.keepAlive,
+          preventAutoSleep: Boolean(input.preventAutoSleep)
         });
       }
     });
 
     // Sync runtime tab if currently open
     if (input.id) {
+      const now = Date.now();
       for (const tab of this.tabs.values()) {
         if (tab.info.favoriteId === input.id) {
           tab.info.appMode = input.appMode;
           tab.info.keepAlive = input.keepAlive;
+          if (typeof input.preventAutoSleep === 'boolean') {
+            const wasProtected = Boolean(tab.info.preventAutoSleep);
+            tab.info.preventAutoSleep = input.preventAutoSleep;
+            if (wasProtected && !input.preventAutoSleep && !tab.info.isSleeping) {
+              tab.lastActivatedAt = now;
+            }
+          }
           tab.info.pinnedUrl = normalizedUrl;
         }
       }
@@ -3554,6 +3867,8 @@ export class BrowserController {
       if (tab.info.favoriteId === favoriteId) {
         tab.info.kind = 'today';
         tab.info.favoriteId = undefined;
+        tab.info.keepAlive = false;
+        tab.info.preventAutoSleep = undefined;
       }
     }
     this.scheduleBroadcast();
@@ -3593,7 +3908,8 @@ export class BrowserController {
         pinnedUrl: entry.url,
         title: entry.title,
         customTitle: entry.customTitle,
-        appMode: entry.appMode
+        appMode: entry.appMode,
+        preventAutoSleep: Boolean(entry.preventAutoSleep)
       });
     })().finally(() => {
       if (this.openingShortcutTabs.get(key) === job) {
@@ -3621,6 +3937,7 @@ export class BrowserController {
       if (tab.info.pinnedId === pinnedId) {
         tab.info.kind = 'today';
         tab.info.pinnedId = undefined;
+        tab.info.preventAutoSleep = undefined;
       }
     }
     this.scheduleBroadcast();
@@ -3810,6 +4127,13 @@ export class BrowserController {
     attachShortcutHandler(wc, this.createShortcutActions(), false);
     this.attachChildPopupHardening(wc, ses);
 
+    wc.on('update-target-url', (_event, targetUrl) => {
+      this.handleTargetUrlUpdate(wc, targetUrl);
+    });
+    wc.on('blur', () => {
+      this.handleTargetUrlUpdate(wc, '');
+    });
+
     const syncGlanceNav = (): void => {
       if (this.glance !== glance || wc.isDestroyed()) return;
       const cur = wc.getURL();
@@ -3838,6 +4162,7 @@ export class BrowserController {
     wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
       if (this.glance === glance && isMainFrame && !isInPlace) {
         glance.blockedCount = 0;
+        this.handleTargetUrlUpdate(wc, '');
       }
     });
 
@@ -3851,17 +4176,31 @@ export class BrowserController {
       if (this.glance !== glance) return;
       glance.isLoading = false;
       syncGlanceNav();
+      if (!this.isPrivateWindow && glance.url && !glance.url.startsWith('chrome-error://')) {
+        this.historyStore.record({
+          url: glance.url,
+          title: glance.title,
+          favicon: glance.favicon,
+          spaceId: glance.spaceId
+        });
+      }
     });
 
     wc.on('page-title-updated', (_e, title) => {
       if (this.glance !== glance || !title) return;
       glance.title = title;
+      if (!this.isPrivateWindow) {
+        this.historyStore.updateMetadata(glance.url, { title });
+      }
       this.scheduleBroadcast();
     });
 
     wc.on('page-favicon-updated', (_e, favicons) => {
       if (this.glance !== glance || favicons.length === 0) return;
       glance.favicon = favicons[0];
+      if (!this.isPrivateWindow) {
+        this.historyStore.updateMetadata(glance.url, { favicon: favicons[0] });
+      }
       this.scheduleBroadcast();
     });
 
@@ -3869,6 +4208,7 @@ export class BrowserController {
       syncGlanceNav();
       const targetUrl = wc.getURL() || glance.url;
       void this.applyPageModificationsToWebContents(wc, targetUrl);
+      void this.applyScrollbarPreferenceToWebContents(wc);
       void this.adBlocker.applyCosmetics(wc, targetUrl);
     });
 
@@ -3880,6 +4220,7 @@ export class BrowserController {
     wc.on('dom-ready', () => {
       const targetUrl = wc.getURL() || glance.url;
       void this.applyPageModificationsToWebContents(wc, targetUrl);
+      void this.applyScrollbarPreferenceToWebContents(wc);
       void this.adBlocker.applyCosmetics(wc, targetUrl);
     });
 
@@ -3924,6 +4265,9 @@ export class BrowserController {
       }
       this.insertedCssKeys.delete(glanceWcId);
       this.pageModOpSeq.delete(glanceWcId);
+      this.scrollbarCssKeys.delete(glanceWcId);
+      this.scrollbarOpSeq.delete(glanceWcId);
+      this.lastLinkPreviewUrl.delete(glanceWcId);
       this.adBlocker.forgetWebContents(glanceWcId);
       if (this.glance === glance) {
         this.glance = null;
@@ -4049,6 +4393,22 @@ export class BrowserController {
               this.closeGlance();
               void this.openSplitView(linkUrl);
             }
+          },
+          {
+            label: 'Open Link in New Window',
+            click: () => {
+              const linkUrl = params.linkURL;
+              this.closeGlance();
+              void this.openNewWindow(linkUrl);
+            }
+          },
+          {
+            label: 'Open Link in Private Window',
+            click: () => {
+              const linkUrl = params.linkURL;
+              this.closeGlance();
+              void this.openNewPrivateWindow(linkUrl);
+            }
           }
         );
       }
@@ -4163,15 +4523,19 @@ export class BrowserController {
         label: 'Open Glance in Split View',
         click: () => void this.expandGlance(true)
       },
-      {
-        label: 'Save Page to Bookmarks',
-        click: () =>
-          this.addBookmark(glance.spaceId, {
-            title: glance.title || glance.url,
-            url: glance.url,
-            iconUrl: glance.favicon
-          })
-      },
+      ...(!this.isPrivateWindow
+        ? [
+            {
+              label: 'Save Page to Bookmarks',
+              click: () =>
+                this.addBookmark(glance.spaceId, {
+                  title: glance.title || glance.url,
+                  url: glance.url,
+                  iconUrl: glance.favicon
+                })
+            }
+          ]
+        : []),
       {
         label: 'Copy Page URL',
         click: () => this.glanceCopyUrl()
@@ -4230,11 +4594,13 @@ export class BrowserController {
     );
 
     const menu = Menu.buildFromTemplate(template);
-    const extItems = this.extensionManager.getContextMenuItems(glance.partition, wc, params);
-    if (extItems.length > 0) {
-      menu.append(new MenuItem({ type: 'separator' }));
-      for (const item of extItems) {
-        menu.append(item);
+    if (!this.isPrivateWindow) {
+      const extItems = this.extensionManager.getContextMenuItems(glance.partition, wc, params);
+      if (extItems.length > 0) {
+        menu.append(new MenuItem({ type: 'separator' }));
+        for (const item of extItems) {
+          menu.append(item);
+        }
       }
     }
     this.popupMenu(menu);
@@ -4252,6 +4618,9 @@ export class BrowserController {
     const wc = glance.view.webContents;
     this.insertedCssKeys.delete(glance.webContentsId);
     this.pageModOpSeq.delete(glance.webContentsId);
+    this.scrollbarCssKeys.delete(glance.webContentsId);
+    this.scrollbarOpSeq.delete(glance.webContentsId);
+    this.lastLinkPreviewUrl.delete(glance.webContentsId);
     this.adBlocker.forgetWebContents(glance.webContentsId);
     this.layoutManager.unmountGlance(glance.view);
     if (!wc.isDestroyed()) {
@@ -4564,16 +4933,28 @@ export class BrowserController {
   updateSettings(patch: {
     appIcon?: AppIconId;
     theme?: ThemeMode;
+    windowBezel?: boolean;
+    windowBezelWidth?: number;
+    showScrollbars?: boolean;
     hoverPeekEnabled?: boolean;
     autoSleepMinutes?: number;
+    autoSleepFavorites?: boolean;
+    autoSleepPinned?: boolean;
     searchEngine?: SearchEngineId;
     customSearchUrl?: string;
+    searchSuggestionsEnabled?: boolean;
+    downloadDir?: string;
+    askWhereToSave?: boolean;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
     shortcuts?: ShortcutOverrides;
   }): void {
     let iconChanged: AppIconId | null = null;
     let themeChanged: ThemeMode | null = null;
+    let windowBezelChanged = false;
+    let scrollbarsChanged = false;
+    let enabledAutoSleepFavorites = false;
+    let enabledAutoSleepPinned = false;
     this.configStore.update((draft) => {
       if (isValidAppIconId(patch.appIcon) && draft.appIcon !== patch.appIcon) {
         draft.appIcon = patch.appIcon;
@@ -4587,11 +4968,44 @@ export class BrowserController {
         draft.theme = patch.theme;
         themeChanged = patch.theme;
       }
+      if (typeof patch.windowBezel === 'boolean' && draft.windowBezel !== patch.windowBezel) {
+        draft.windowBezel = patch.windowBezel;
+        windowBezelChanged = true;
+      }
+      if (
+        typeof patch.windowBezelWidth === 'number' &&
+        Number.isFinite(patch.windowBezelWidth)
+      ) {
+        const clamped = clampWindowBezelWidth(patch.windowBezelWidth);
+        if (draft.windowBezelWidth !== clamped) {
+          draft.windowBezelWidth = clamped;
+          windowBezelChanged = true;
+        }
+      }
+      if (
+        typeof patch.showScrollbars === 'boolean' &&
+        draft.showScrollbars !== patch.showScrollbars
+      ) {
+        draft.showScrollbars = patch.showScrollbars;
+        scrollbarsChanged = true;
+      }
       if (typeof patch.hoverPeekEnabled === 'boolean') {
         draft.hoverPeekEnabled = patch.hoverPeekEnabled;
       }
       if (typeof patch.autoSleepMinutes === 'number' && Number.isFinite(patch.autoSleepMinutes)) {
         draft.autoSleepMinutes = Math.max(0, Math.round(patch.autoSleepMinutes));
+      }
+      if (typeof patch.autoSleepFavorites === 'boolean') {
+        if (!draft.autoSleepFavorites && patch.autoSleepFavorites) {
+          enabledAutoSleepFavorites = true;
+        }
+        draft.autoSleepFavorites = patch.autoSleepFavorites;
+      }
+      if (typeof patch.autoSleepPinned === 'boolean') {
+        if (!draft.autoSleepPinned && patch.autoSleepPinned) {
+          enabledAutoSleepPinned = true;
+        }
+        draft.autoSleepPinned = patch.autoSleepPinned;
       }
       if (
         typeof patch.searchEngine === 'string' &&
@@ -4604,6 +5018,27 @@ export class BrowserController {
       if (typeof patch.customSearchUrl === 'string') {
         const trimmed = patch.customSearchUrl.trim();
         draft.customSearchUrl = /^https?:\/\//i.test(trimmed) ? trimmed : '';
+      }
+      if (typeof patch.searchSuggestionsEnabled === 'boolean') {
+        draft.searchSuggestionsEnabled = patch.searchSuggestionsEnabled;
+      }
+      if (typeof patch.downloadDir === 'string') {
+        const trimmed = patch.downloadDir.trim();
+        if (!trimmed) {
+          draft.downloadDir = '';
+        } else {
+          try {
+            const resolved = path.resolve(trimmed);
+            if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+              draft.downloadDir = resolved;
+            }
+          } catch {
+            // ignore invalid path
+          }
+        }
+      }
+      if (typeof patch.askWhereToSave === 'boolean') {
+        draft.askWhereToSave = patch.askWhereToSave;
       }
       if (Array.isArray(patch.defaultAppModePatterns)) {
         draft.defaultAppModePatterns = patch.defaultAppModePatterns
@@ -4645,12 +5080,333 @@ export class BrowserController {
     if (themeChanged) {
       nativeTheme.themeSource = themeChanged;
     }
+    if (windowBezelChanged) {
+      this.services.syncLayoutAll();
+    }
+    if (scrollbarsChanged) {
+      void this.services.refreshScrollbarsAll();
+    }
+    if (enabledAutoSleepFavorites || enabledAutoSleepPinned) {
+      this.services.refreshAutoSleepTimersAll(enabledAutoSleepFavorites, enabledAutoSleepPinned);
+    }
+    this.services.syncHoverPeekAll();
+    this.services.scheduleBroadcastAll();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-Window, Private Mode, History, Data Transfer, Downloads & Suggestions
+  // ---------------------------------------------------------------------------
+
+  async openNewWindow(initialUrl?: string): Promise<void> {
+    await this.services.createWindow({
+      isPrivate: false,
+      spaceId: this.isPrivateWindow ? undefined : this.activeSpaceId,
+      initialUrl,
+      restoreSession: false,
+      offsetFrom: this.win
+    });
+  }
+
+  async openNewPrivateWindow(initialUrl?: string): Promise<void> {
+    await this.services.createWindow({
+      isPrivate: true,
+      initialUrl,
+      restoreSession: false,
+      offsetFrom: this.win
+    });
+  }
+
+  getHistory(search = '', limit = 300): HistoryQueryResult {
+    return this.historyStore.query(search, limit);
+  }
+
+  deleteHistoryEntry(id: string): boolean {
+    return this.historyStore.deleteEntry(id);
+  }
+
+  clearHistory(range: HistoryClearRange): { removed: number } {
+    const { removed, cutoffMs } = this.historyStore.clearRange(range);
+    this.configStore.clearRecentUrlsSince(cutoffMs);
+    this.services.scheduleBroadcastAll();
+    return { removed };
+  }
+
+  async chooseDownloadDir(): Promise<{ ok: boolean; cancelled?: boolean; downloadDir?: string }> {
+    const res = await dialog.showOpenDialog(this.win, {
+      title: 'Choose Default Download Folder',
+      defaultPath: this.downloadManager.resolveBaseDownloadDir(),
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, cancelled: true };
+    }
+    const chosen = path.resolve(res.filePaths[0]);
+    this.updateSettings({ downloadDir: chosen });
+    return { ok: true, downloadDir: chosen };
+  }
+
+  async fetchSearchSuggestions(query: string): Promise<string[]> {
+    if (this.isPrivateWindow) return [];
+    const cfg = this.configStore.get();
+    if (!cfg.searchSuggestionsEnabled) return [];
+    return fetchSearchSuggestions(query, cfg.searchEngine);
+  }
+
+  async importBookmarksHtml(spaceId?: string): Promise<BookmarksTransferResult> {
+    const cfg = this.configStore.get();
+    const targetSpaceId =
+      spaceId && cfg.spaces.some((s) => s.id === spaceId)
+        ? spaceId
+        : this.isPrivateWindow
+          ? cfg.spaces[0]?.id
+          : this.activeSpaceId;
+    if (!targetSpaceId) {
+      return { ok: false, error: 'No target Space available.' };
+    }
+
+    const res = await dialog.showOpenDialog(this.win, {
+      title: 'Import Bookmarks (HTML)',
+      filters: [{ name: 'HTML Bookmarks', extensions: ['html', 'htm'] }],
+      properties: ['openFile']
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, cancelled: true };
+    }
+
+    const filePath = res.filePaths[0];
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size > 20 * 1024 * 1024) {
+        return { ok: false, error: 'Bookmark file exceeds 20 MB limit.' };
+      }
+      const html = fs.readFileSync(filePath, 'utf8');
+      const { items, skipped: parseSkipped } = parseNetscapeBookmarksHtml(html);
+
+      let imported = 0;
+      let dupSkipped = 0;
+      const nowIso = new Date().toISOString();
+
+      this.configStore.update((draft) => {
+        const space = draft.spaces.find((s) => s.id === targetSpaceId);
+        if (!space) return;
+        const existingUrls = new Set(space.bookmarks.map((b) => b.url.trim().toLowerCase()));
+        for (const item of items) {
+          const key = item.url.trim().toLowerCase();
+          if (existingUrls.has(key)) {
+            dupSkipped += 1;
+            continue;
+          }
+          existingUrls.add(key);
+          space.bookmarks.push({
+            id: `bm-${crypto.randomUUID().slice(0, 8)}`,
+            title: item.title,
+            url: item.url,
+            createdAt: item.createdAt || nowIso
+          });
+          imported += 1;
+        }
+      });
+
+      this.services.scheduleBroadcastAll();
+      return {
+        ok: true,
+        count: imported,
+        skipped: parseSkipped + dupSkipped,
+        filePath
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to import bookmarks HTML.'
+      };
+    }
+  }
+
+  async exportBookmarksHtml(spaceId?: string): Promise<BookmarksTransferResult> {
+    const cfg = this.configStore.get();
+    const targetSpace =
+      (spaceId ? cfg.spaces.find((s) => s.id === spaceId) : undefined) ??
+      (this.isPrivateWindow ? cfg.spaces[0] : this.getActiveSpace());
+    if (!targetSpace) {
+      return { ok: false, error: 'No Space found to export.' };
+    }
+
+    const slug =
+      targetSpace.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'space';
+
+    const saveRes = await dialog.showSaveDialog(this.win, {
+      title: `Export Bookmarks (${targetSpace.name})`,
+      defaultPath: path.join(os.homedir(), 'Desktop', `velvy-bookmarks-${slug}.html`),
+      filters: [{ name: 'HTML Bookmarks', extensions: ['html'] }]
+    });
+    if (saveRes.canceled || !saveRes.filePath) {
+      return { ok: false, cancelled: true };
+    }
+
+    try {
+      const html = serializeNetscapeBookmarksHtml(targetSpace.name, targetSpace.bookmarks);
+      const tmpPath = `${saveRes.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, html, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, saveRes.filePath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      return {
+        ok: true,
+        count: targetSpace.bookmarks.length,
+        filePath: saveRes.filePath
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to export bookmarks HTML.'
+      };
+    }
+  }
+
+  async importPasswordsCsv(): Promise<PasswordsTransferResult> {
+    const res = await dialog.showOpenDialog(this.win, {
+      title: 'Import Passwords (CSV)',
+      filters: [{ name: 'CSV Files', extensions: ['csv'] }],
+      properties: ['openFile']
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, cancelled: true };
+    }
+
+    const filePath = res.filePaths[0];
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size > 20 * 1024 * 1024) {
+        return { ok: false, error: 'CSV file exceeds 20 MB limit.' };
+      }
+      const csvText = fs.readFileSync(filePath, 'utf8');
+      const parsed = parsePasswordsCsv(csvText);
+      if (parsed.error) {
+        return { ok: false, error: parsed.error };
+      }
+      const result = await this.passwordStore.upsertMany(parsed.items);
+      this.services.scheduleBroadcastAll();
+      return {
+        ok: true,
+        count: result.imported,
+        skipped: parsed.skipped + result.skipped,
+        filePath
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to import passwords CSV.'
+      };
+    }
+  }
+
+  async exportPasswordsCsv(): Promise<PasswordsTransferResult> {
+    const unlockRes = await this.passwordStore.ensureUnlocked();
+    this.services.scheduleBroadcastAll();
+    if (!unlockRes.ok) {
+      return { ok: false, error: unlockRes.error || 'Failed to unlock password vault.' };
+    }
+
+    const entries = this.passwordStore.listAllDecrypted();
+    if (entries.length === 0) {
+      return { ok: false, error: 'No saved passwords to export.' };
+    }
+
+    const confirm = await dialog.showMessageBox(this.win, {
+      type: 'warning',
+      title: 'Export Unencrypted Passwords?',
+      message: 'Exported CSV passwords are saved in plain text.',
+      detail:
+        'Anyone who can read the exported CSV file will be able to see your passwords. Delete the file once you finish importing it into another password manager.',
+      buttons: ['Cancel', 'Export CSV…'],
+      defaultId: 0,
+      cancelId: 0
+    });
+    if (confirm.response !== 1) {
+      return { ok: false, cancelled: true };
+    }
+
+    const saveRes = await dialog.showSaveDialog(this.win, {
+      title: 'Export Passwords (CSV)',
+      defaultPath: path.join(os.homedir(), 'Desktop', 'velvy-passwords.csv'),
+      filters: [{ name: 'CSV Files', extensions: ['csv'] }]
+    });
+    if (saveRes.canceled || !saveRes.filePath) {
+      return { ok: false, cancelled: true };
+    }
+
+    try {
+      const csv = serializePasswordsCsv(entries);
+      const tmpPath = `${saveRes.filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, csv, { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmpPath, saveRes.filePath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      return {
+        ok: true,
+        count: entries.length,
+        filePath: saveRes.filePath
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to export passwords CSV.'
+      };
+    }
+  }
+
+  private handleTargetUrlUpdate(wc: WebContents, rawUrl: string): void {
+    if (wc.isDestroyed() || this.isClosing) return;
+    const wcId = wc.id;
+    const clean = (rawUrl || '').trim();
+    if (this.lastLinkPreviewUrl.get(wcId) === clean) return;
+    this.lastLinkPreviewUrl.set(wcId, clean);
+    updateLinkPreviewInWebContents(wc, clean, this.getResolvedTheme());
+  }
+
+  relayoutFromGlobalSetting(): void {
+    if (this.isClosing || this.win.isDestroyed()) return;
+    this.layoutManager.layout(this.getLayoutState());
+    this.scheduleExternalBroadcast();
+  }
+
+  syncHoverPeekFromGlobalSetting(): void {
+    if (this.isClosing || this.win.isDestroyed()) return;
     if (!this.configStore.get().hoverPeekEnabled && this.sidebarPeeking) {
       this.sidebarPeeking = false;
       this.animateSidebarOffsetTo(0, 160);
     }
     this.syncHoverPeekWatcher();
-    this.scheduleBroadcast();
+  }
+
+  refreshAutoSleepTimestamps(favorites: boolean, pinned: boolean): void {
+    const now = Date.now();
+    for (const tab of this.tabs.values()) {
+      if (tab.info.isSleeping || !tab.view) continue;
+      if (favorites && (tab.info.kind === 'favorite' || tab.info.favoriteId)) {
+        tab.lastActivatedAt = now;
+      }
+      if (pinned && (tab.info.kind === 'pinned' || tab.info.pinnedId)) {
+        tab.lastActivatedAt = now;
+      }
+    }
   }
 
   async openChromeWebStore(): Promise<void> {
@@ -4676,6 +5432,61 @@ export class BrowserController {
     } catch {
       return null;
     }
+  }
+
+  private async applyScrollbarPreferenceToWebContents(wc: WebContents): Promise<void> {
+    if (wc.isDestroyed()) return;
+    const wcId = wc.id;
+    const showScrollbars = this.configStore.get().showScrollbars;
+    const prevKey = this.scrollbarCssKeys.get(wcId);
+
+    // Fast no-op when scrollbars are shown and no hide-scrollbar CSS is currently injected
+    if (showScrollbars && !prevKey) return;
+
+    const seq = (this.scrollbarOpSeq.get(wcId) ?? 0) + 1;
+    this.scrollbarOpSeq.set(wcId, seq);
+
+    if (prevKey) {
+      this.scrollbarCssKeys.delete(wcId);
+      try {
+        await wc.removeInsertedCSS(prevKey);
+      } catch {
+        // page may have already navigated away
+      }
+    }
+    if (wc.isDestroyed() || this.scrollbarOpSeq.get(wcId) !== seq) return;
+    if (this.configStore.get().showScrollbars) return;
+
+    try {
+      const key = await wc.insertCSS(HIDE_SCROLLBARS_CSS, { cssOrigin: 'user' });
+      if (wc.isDestroyed()) return;
+      if (this.scrollbarOpSeq.get(wcId) !== seq || this.configStore.get().showScrollbars) {
+        try {
+          await wc.removeInsertedCSS(key);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.scrollbarCssKeys.set(wcId, key);
+    } catch {
+      // ignore if view was destroyed during load
+    }
+  }
+
+  async refreshScrollbarsOnAllViews(): Promise<void> {
+    const jobs: Promise<void>[] = [];
+    for (const tab of this.tabs.values()) {
+      if (!tab.view || tab.info.isSleeping) continue;
+      const wc = tab.view.webContents;
+      if (!wc.isDestroyed()) {
+        jobs.push(this.applyScrollbarPreferenceToWebContents(wc));
+      }
+    }
+    if (this.glance && !this.glance.view.webContents.isDestroyed()) {
+      jobs.push(this.applyScrollbarPreferenceToWebContents(this.glance.view.webContents));
+    }
+    await Promise.allSettled(jobs);
   }
 
   private async applyPageModificationsToWebContents(wc: WebContents, url: string): Promise<void> {
@@ -4721,7 +5532,7 @@ export class BrowserController {
     }
   }
 
-  private async refreshPageModificationsForHost(host: string): Promise<void> {
+  async refreshPageModificationsForHost(host: string): Promise<void> {
     const cleanHost = host.toLowerCase();
     for (const tab of this.tabs.values()) {
       if (!tab.view || tab.info.isSleeping) continue;
@@ -4769,8 +5580,8 @@ export class BrowserController {
       const safeSelector = typeof rawSelector === 'string' ? sanitizeCssSelector(rawSelector) : null;
       if (safeSelector) {
         this.configStore.addPageSelector(host, safeSelector);
-        await this.refreshPageModificationsForHost(host);
-        this.scheduleBroadcast();
+        await this.services.refreshPageModificationsAll(host);
+        this.services.scheduleBroadcastAll();
       }
     } catch {
       // user navigated away or closed tab while picking
@@ -4779,21 +5590,21 @@ export class BrowserController {
 
   async removePageSelector(host: string, selector: string): Promise<void> {
     this.configStore.removePageSelector(host, selector);
-    await this.refreshPageModificationsForHost(host);
-    this.scheduleBroadcast();
+    await this.services.refreshPageModificationsAll(host);
+    this.services.scheduleBroadcastAll();
   }
 
   async undoLastPageSelector(host: string): Promise<void> {
     if (this.configStore.undoLastPageSelector(host)) {
-      await this.refreshPageModificationsForHost(host);
-      this.scheduleBroadcast();
+      await this.services.refreshPageModificationsAll(host);
+      this.services.scheduleBroadcastAll();
     }
   }
 
   async clearPageModifications(host: string): Promise<void> {
     this.configStore.clearPageModifications(host);
-    await this.refreshPageModificationsForHost(host);
-    this.scheduleBroadcast();
+    await this.services.refreshPageModificationsAll(host);
+    this.services.scheduleBroadcastAll();
   }
 
   async checkTechStackUpdates(): Promise<TechStackCheckResult> {
@@ -4860,13 +5671,13 @@ export class BrowserController {
 
   async unlockPasswordVault(): Promise<{ ok: boolean; error?: string }> {
     const res = await this.passwordStore.ensureUnlocked();
-    this.scheduleBroadcast();
+    this.services.scheduleBroadcastAll();
     return res;
   }
 
   lockPasswordVault(): void {
     this.passwordStore.lock();
-    this.scheduleBroadcast();
+    this.services.scheduleBroadcastAll();
   }
 
   async savePassword(input: SavePasswordInput): Promise<{ ok: boolean; error?: string }> {
@@ -4874,9 +5685,8 @@ export class BrowserController {
       await this.passwordStore.upsert(input);
       if (this.overlay?.type === 'password-editor') {
         this.setOverlay(null);
-      } else {
-        this.scheduleBroadcast();
       }
+      this.services.scheduleBroadcastAll();
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Failed to save password' };
@@ -4885,7 +5695,7 @@ export class BrowserController {
 
   async deletePassword(id: string): Promise<void> {
     if (await this.passwordStore.delete(id)) {
-      this.scheduleBroadcast();
+      this.services.scheduleBroadcastAll();
     }
   }
 
@@ -5073,7 +5883,7 @@ export class BrowserController {
   // Built-in Ad & Tracker Blocker
   // ---------------------------------------------------------------------------
 
-  private recordBlockedRequest(webContentsId: number): void {
+  recordBlockedRequest(webContentsId: number): boolean {
     const tabId = this.webContentsToTabId.get(webContentsId);
     if (tabId) {
       const tab = this.tabs.get(tabId);
@@ -5081,12 +5891,14 @@ export class BrowserController {
         tab.info.blockedCount = (tab.info.blockedCount ?? 0) + 1;
         this.scheduleBroadcast();
       }
-      return;
+      return true;
     }
     if (this.glance && this.glance.webContentsId === webContentsId) {
       this.glance.blockedCount += 1;
       this.scheduleBroadcast();
+      return true;
     }
+    return false;
   }
 
   private buildAdBlockerMenuItems(
@@ -5121,16 +5933,10 @@ export class BrowserController {
     ];
   }
 
-  async setAdBlockerConfig(
-    patch: Partial<AdBlockerConfig>,
-    reloadTarget?: () => void
-  ): Promise<void> {
-    const updated = this.adBlocker.updateConfig(patch);
-
-    // Refresh or clear cosmetic CSS across all open tabs + Glance
+  async refreshAdBlockerCosmetics(enabled: boolean): Promise<void> {
     for (const tab of this.tabs.values()) {
       if (!tab.view || tab.info.isSleeping || tab.view.webContents.isDestroyed()) continue;
-      if (!updated.enabled) {
+      if (!enabled) {
         tab.info.blockedCount = 0;
         await this.adBlocker.clearCosmetics(tab.view.webContents);
       } else {
@@ -5141,7 +5947,7 @@ export class BrowserController {
       }
     }
     if (this.glance && !this.glance.view.webContents.isDestroyed()) {
-      if (!updated.enabled) {
+      if (!enabled) {
         this.glance.blockedCount = 0;
         await this.adBlocker.clearCosmetics(this.glance.view.webContents);
       } else {
@@ -5151,21 +5957,15 @@ export class BrowserController {
         );
       }
     }
-
-    reloadTarget?.();
-    this.scheduleBroadcast();
   }
 
-  async toggleAdBlockerForHost(urlOrHost: string, reloadTarget?: () => void): Promise<void> {
-    const res = this.adBlocker.toggleHost(urlOrHost);
-    if (!res) return;
-
+  async handleAdBlockerHostToggled(host: string, enabledForHost: boolean): Promise<boolean> {
     let reloaded = false;
     for (const tab of this.tabs.values()) {
       if (!tab.view || tab.info.isSleeping || tab.view.webContents.isDestroyed()) continue;
       const tabUrl = tab.view.webContents.getURL() || tab.info.url;
-      if (normalizeBlockerHost(tabUrl) === res.host) {
-        if (!res.enabledForHost) {
+      if (normalizeBlockerHost(tabUrl) === host) {
+        if (!enabledForHost) {
           tab.info.blockedCount = 0;
           await this.adBlocker.clearCosmetics(tab.view.webContents);
         }
@@ -5175,8 +5975,8 @@ export class BrowserController {
     }
     if (this.glance && !this.glance.view.webContents.isDestroyed()) {
       const gUrl = this.glance.view.webContents.getURL() || this.glance.url;
-      if (normalizeBlockerHost(gUrl) === res.host) {
-        if (!res.enabledForHost) {
+      if (normalizeBlockerHost(gUrl) === host) {
+        if (!enabledForHost) {
           this.glance.blockedCount = 0;
           await this.adBlocker.clearCosmetics(this.glance.view.webContents);
         }
@@ -5184,11 +5984,28 @@ export class BrowserController {
         reloaded = true;
       }
     }
+    return reloaded;
+  }
 
+  async setAdBlockerConfig(
+    patch: Partial<AdBlockerConfig>,
+    reloadTarget?: () => void
+  ): Promise<void> {
+    const updated = this.adBlocker.updateConfig(patch);
+    await this.services.refreshAdBlockerAll(updated.enabled);
+    reloadTarget?.();
+    this.services.scheduleBroadcastAll();
+  }
+
+  async toggleAdBlockerForHost(urlOrHost: string, reloadTarget?: () => void): Promise<void> {
+    const res = this.adBlocker.toggleHost(urlOrHost);
+    if (!res) return;
+
+    const reloaded = await this.services.handleAdBlockerHostToggledAll(res.host, res.enabledForHost);
     if (!reloaded && reloadTarget) {
       reloadTarget();
     }
-    this.scheduleBroadcast();
+    this.services.scheduleBroadcastAll();
   }
 
   showAdBlockerMenuForActivePage(): void {
@@ -5327,20 +6144,26 @@ export class BrowserController {
    * so consecutive keyboard shortcuts like Cmd+W keep working without clicking.
    * Re-asserts on setImmediate to survive async AppKit firstResponder teardown after wc.close().
    */
-  private resolveWebContentsForFrame(frame?: Electron.WebFrameMain | null): WebContents | null {
+  findExactWebContentsForFrame(frame: Electron.WebFrameMain): WebContents | null {
+    const topFrame = frame.top || frame;
+    if (this.glance && !this.glance.view.webContents.isDestroyed()) {
+      if (this.glance.view.webContents.mainFrame === topFrame) {
+        return this.glance.view.webContents;
+      }
+    }
+    for (const tab of this.tabs.values()) {
+      const wc = tab.view?.webContents;
+      if (wc && !wc.isDestroyed() && wc.mainFrame === topFrame) {
+        return wc;
+      }
+    }
+    return null;
+  }
+
+  resolveWebContentsForFrame(frame?: Electron.WebFrameMain | null): WebContents | null {
     if (frame) {
-      const topFrame = frame.top || frame;
-      if (this.glance && !this.glance.view.webContents.isDestroyed()) {
-        if (this.glance.view.webContents.mainFrame === topFrame) {
-          return this.glance.view.webContents;
-        }
-      }
-      for (const tab of this.tabs.values()) {
-        const wc = tab.view?.webContents;
-        if (wc && !wc.isDestroyed() && wc.mainFrame === topFrame) {
-          return wc;
-        }
-      }
+      const exact = this.findExactWebContentsForFrame(frame);
+      if (exact) return exact;
     }
     return this.getActivePageTarget()?.wc ?? this.getFocusedTab()?.view?.webContents ?? null;
   }
@@ -5405,8 +6228,13 @@ export class BrowserController {
       : null;
 
     return {
+      windowId: this.id,
+      isPrivateWindow: this.isPrivateWindow,
+      windowCount: this.services.getWindowCount(),
+      defaultDownloadsDir: app.getPath('downloads'),
       config: this.configStore.get(),
       resolvedTheme: this.getResolvedTheme(),
+      windowOuterCornerRadius: this.windowOuterCornerRadius,
       activeSpaceId: activeSpace.id,
       tabs: Array.from(this.tabs.values()).map((t) => ({ ...t.info })),
       activeTabId: rt.activeTabId,
@@ -5418,8 +6246,8 @@ export class BrowserController {
       draggingResize: this.draggingResize,
       overlay: this.overlay,
       glance: glanceInfo,
-      downloads: this.downloadManager.list(),
-      extensions: this.extensionManager.listExtensions(activePartition),
+      downloads: this.downloadManager.list(this.isPrivateWindow ? this.id : null),
+      extensions: this.isPrivateWindow ? [] : this.extensionManager.listExtensions(activePartition),
       activePartition,
       activeWebContentsId: focused?.info.webContentsId ?? null,
       configPath: VELVY_CONFIG_PATH,
@@ -5440,6 +6268,15 @@ export class BrowserController {
       passwordVaultLocked: this.passwordStore.isLocked(),
       adBlockerStatus: this.adBlocker.getStatus()
     };
+  }
+
+  scheduleExternalBroadcast(): void {
+    if (this.isClosing || this.win.isDestroyed()) return;
+    if (this.broadcastTimer) return;
+    this.broadcastTimer = setTimeout(() => {
+      this.broadcastTimer = null;
+      this.broadcastSnapshot();
+    }, 16);
   }
 
   private scheduleBroadcast(): void {

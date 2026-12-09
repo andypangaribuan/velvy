@@ -1,13 +1,14 @@
 import React from 'react';
-import { Command, Plus } from 'lucide-react';
+import { Command, EyeOff, Plus } from 'lucide-react';
 import type { SpaceConfig } from '@shared/types';
 import { getDisplayHost } from '@shared/url';
 
 interface Props {
   activeSpace: SpaceConfig;
+  isPrivateWindow?: boolean;
 }
 
-export const WelcomeCanvas: React.FC<Props> = ({ activeSpace }) => {
+export const WelcomeCanvas: React.FC<Props> = ({ activeSpace, isPrivateWindow = false }) => {
   return (
     <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center relative overflow-hidden bg-[var(--velvy-canvas)]">
       <div
@@ -18,9 +19,17 @@ export const WelcomeCanvas: React.FC<Props> = ({ activeSpace }) => {
       />
 
       <div className="relative z-10 max-w-xl w-full flex flex-col items-center">
-        <h1 className="text-2xl font-semibold tracking-tight text-white">
-          Velvy <span className="text-white/40 font-normal">/ {activeSpace.name}</span>
-        </h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            Velvy <span className="text-white/40 font-normal">/ {activeSpace.name}</span>
+          </h1>
+          {isPrivateWindow && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-purple-500/20 text-purple-200 border border-purple-400/35">
+              <EyeOff className="w-3 h-3" />
+              Private
+            </span>
+          )}
+        </div>
 
         {/* Quick Command Bar Trigger */}
         <button
@@ -35,12 +44,22 @@ export const WelcomeCanvas: React.FC<Props> = ({ activeSpace }) => {
         >
           <span className="flex items-center gap-2.5">
             <Command className="w-4 h-4 text-white/50" />
-            <span>Search the web, open a URL, or run a command…</span>
+            <span>
+              {isPrivateWindow
+                ? 'Browse privately — enter a URL or search…'
+                : 'Search the web, open a URL, or run a command…'}
+            </span>
           </span>
           <kbd className="text-[11px] px-1.5 py-0.5 rounded bg-white/10 text-white/60">⌘T</kbd>
         </button>
 
-        {/* Favorites Quick Launch */}
+        {isPrivateWindow ? (
+          <p className="mt-5 text-xs text-white/45 max-w-sm">
+            Tabs, cookies, cache, and browsing history in this window are kept in memory only and
+            cleared when you close it.
+          </p>
+        ) : (
+        /* Favorites Quick Launch */
         <div className="mt-7 w-full">
           <div className="flex items-center justify-between mb-2.5 px-1">
             <span className="text-[11px] uppercase tracking-wider font-medium text-white/45">
@@ -121,6 +140,7 @@ export const WelcomeCanvas: React.FC<Props> = ({ activeSpace }) => {
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

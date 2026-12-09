@@ -4,9 +4,13 @@ import { IPC } from '@shared/ipc';
 import type {
   AdBlockerConfig,
   AppIconId,
+  BookmarksTransferResult,
   BrowserSnapshot,
   CreateSpaceInput,
+  HistoryClearRange,
+  HistoryQueryResult,
   OverlayState,
+  PasswordsTransferResult,
   SaveFavoriteInput,
   SavePasswordInput,
   SearchEngineId,
@@ -46,6 +50,34 @@ const api = {
     ipcRenderer.on(IPC.START_INLINE_RENAME, listener);
     return () => ipcRenderer.removeListener(IPC.START_INLINE_RENAME, listener);
   },
+
+  // Windows & Private Browsing
+  newWindow: (initialUrl?: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.NEW_WINDOW, initialUrl),
+  newPrivateWindow: (initialUrl?: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.NEW_PRIVATE_WINDOW, initialUrl),
+
+  // Browsing History
+  getHistory: (search?: string, limit?: number): Promise<HistoryQueryResult> =>
+    ipcRenderer.invoke(IPC.GET_HISTORY, search, limit),
+  deleteHistoryEntry: (id: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.DELETE_HISTORY_ENTRY, id),
+  clearHistory: (range: HistoryClearRange): Promise<{ removed: number }> =>
+    ipcRenderer.invoke(IPC.CLEAR_HISTORY, range),
+
+  // Import & Export
+  importBookmarksHtml: (spaceId?: string): Promise<BookmarksTransferResult> =>
+    ipcRenderer.invoke(IPC.IMPORT_BOOKMARKS_HTML, spaceId),
+  exportBookmarksHtml: (spaceId?: string): Promise<BookmarksTransferResult> =>
+    ipcRenderer.invoke(IPC.EXPORT_BOOKMARKS_HTML, spaceId),
+  importPasswordsCsv: (): Promise<PasswordsTransferResult> =>
+    ipcRenderer.invoke(IPC.IMPORT_PASSWORDS_CSV),
+  exportPasswordsCsv: (): Promise<PasswordsTransferResult> =>
+    ipcRenderer.invoke(IPC.EXPORT_PASSWORDS_CSV),
+
+  // Search Suggestions
+  fetchSearchSuggestions: (query: string): Promise<string[]> =>
+    ipcRenderer.invoke(IPC.FETCH_SEARCH_SUGGESTIONS, query),
 
   // Tabs & Navigation
   openUrl: (
@@ -242,6 +274,8 @@ const api = {
   revealDownload: (id: string): Promise<void> => ipcRenderer.invoke(IPC.REVEAL_DOWNLOAD, id),
   cancelDownload: (id: string): Promise<void> => ipcRenderer.invoke(IPC.CANCEL_DOWNLOAD, id),
   clearDownloads: (): Promise<void> => ipcRenderer.invoke(IPC.CLEAR_DOWNLOADS),
+  chooseDownloadDir: (): Promise<{ ok: boolean; cancelled?: boolean; downloadDir?: string }> =>
+    ipcRenderer.invoke(IPC.CHOOSE_DOWNLOAD_DIR),
 
   // Extensions
   installExtensionId: (
@@ -267,10 +301,18 @@ const api = {
   updateSettings: (patch: {
     appIcon?: AppIconId;
     theme?: ThemeMode;
+    windowBezel?: boolean;
+    windowBezelWidth?: number;
+    showScrollbars?: boolean;
     hoverPeekEnabled?: boolean;
     autoSleepMinutes?: number;
+    autoSleepFavorites?: boolean;
+    autoSleepPinned?: boolean;
     searchEngine?: SearchEngineId;
     customSearchUrl?: string;
+    searchSuggestionsEnabled?: boolean;
+    downloadDir?: string;
+    askWhereToSave?: boolean;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
     shortcuts?: ShortcutOverrides;

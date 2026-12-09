@@ -324,6 +324,76 @@ export class PasswordStore {
     return found ? { ...found } : null;
   }
 
+  listAllDecrypted(): StoredPasswordEntry[] {
+    if (this.isLocked()) return [];
+    return [...this.entries]
+      .sort((a, b) => a.host.localeCompare(b.host) || a.username.localeCompare(b.username))
+      .map((e) => ({ ...e }));
+  }
+
+  upsertMany(items: SavePasswordInput[]): Promise<{ imported: number; skipped: number }> {
+    return this.enqueueMutation(async () => {
+      const unlockRes = await this.ensureUnlocked();
+      if (!unlockRes.ok) {
+        throw new Error(unlockRes.error || 'Failed to unlock password vault.');
+      }
+      const gen = this.lockGeneration;
+      if (!this.unlocked) {
+        throw new Error('Password vault was locked before importing.');
+      }
+
+      const nextEntries = this.entries.map((e) => ({ ...e }));
+      let imported = 0;
+      let skipped = 0;
+      const now = new Date().toISOString();
+
+      for (const input of items) {
+        const target = normalizeCredentialTarget(input.urlOrHost);
+        const username = input.username?.trim() ?? '';
+        const password = input.password ?? '';
+        if (!target || !username || !password) {
+          skipped += 1;
+          continue;
+        }
+        const note = input.note?.trim() || undefined;
+        const existingIdx = nextEntries.findIndex(
+          (e) => e.host === target.host && e.username.toLowerCase() === username.toLowerCase()
+        );
+        if (existingIdx >= 0) {
+          nextEntries[existingIdx] = {
+            ...nextEntries[existingIdx],
+            host: target.host,
+            origin: target.origin,
+            username,
+            password,
+            note: note ?? nextEntries[existingIdx].note,
+            updatedAt: now
+          };
+        } else {
+          nextEntries.push({
+            id: `pwd-${crypto.randomUUID().slice(0, 10)}`,
+            host: target.host,
+            origin: target.origin,
+            username,
+            password,
+            note,
+            createdAt: now,
+            updatedAt: now
+          });
+        }
+        imported += 1;
+      }
+
+      if (imported > 0) {
+        await this.writeEntriesAtomic(nextEntries, gen);
+        if (this.lockGeneration === gen && this.unlocked) {
+          this.entries = nextEntries;
+        }
+      }
+      return { imported, skipped };
+    });
+  }
+
   upsert(input: SavePasswordInput): Promise<SavedPasswordSummary> {
     return this.enqueueMutation(async () => {
       const unlockRes = await this.ensureUnlocked();

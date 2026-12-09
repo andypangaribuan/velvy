@@ -8,14 +8,14 @@ Run `./tech-stack.sh` (or `npm run tech`) at any time to display the live instal
 
 | Category | Technology | Installed Version | Role in Velvy |
 | :--- | :--- | :--- | :--- |
-| **Desktop & Engine** | **Electron** (`BaseWindow` + `WebContentsView`) | `45.6.1` | Hosts the native macOS arm64 window and embeds real Chromium, V8, and bundled Node.js. |
+| **Desktop & Engine** | **Electron** (`BaseWindow` + `WebContentsView`) | `45.6.2` | Hosts the native macOS arm64 window and embeds real Chromium, V8, and bundled Node.js. |
 | **Rendering Engine** | **Chromium (Blink + V8 + Chrome DevTools)** | `156.0.8078.129` / V8 `15.6.75.95` | 100% Chrome compatibility for `code-server`, `sftpgo`, WebSockets, ScreenCaptureKit, Service Workers, and Chrome DevTools. |
 | **Bundled Runtime** | **Node.js (inside Electron)** | `24.23.0` | Main-process runtime bundled inside `Velvy.app` (zero host Node.js required). |
 | **Chrome Extensions** | **`electron-chrome-extensions`** + **`electron-chrome-web-store`** | `4.10.0` / `0.13.0` | `chrome.*` extension APIs, `<browser-action-list>` toolbar icons/popups, and direct Chrome Web Store installs & updates. |
 | **Ad & Tracker Blocker** | **`@ghostery/adblocker`** | `2.20.3` | Built-in EasyList + EasyPrivacy network & cosmetic CSS blocker with local binary cache and automatic localhost/LAN bypass. |
 | **UI Framework** | **React** + **TypeScript 7** | `19.3.1` / `7.0.2` | Renders the Arc/Zen-inspired Shell & Overlay UI with strict native TS 7 checking. |
-| **Styling & Icons** | **Tailwind CSS v4** (`@tailwindcss/vite`) + **Lucide React** | `4.3.5` / `1.88.0` | Dark / Light / System macOS vibrancy UI and crisp vector iconography. |
-| **Build Tooling** | **`electron-vite`** + **Vite** (Rolldown + Lightning CSS) | `6.0.0` / `8.4.1` | Sub-second builds and HMR across Main, Preload (`isolatedEntries`), and multi-entry Renderers (`shell`, `overlay`). |
+| **Styling & Icons** | **Tailwind CSS v4** (`@tailwindcss/vite`) + **Lucide React** | `4.3.5` / `1.89.0` | Dark / Light / System macOS vibrancy UI and crisp vector iconography. |
+| **Build Tooling** | **`electron-vite`** + **Vite** (Rolldown + Lightning CSS) | `6.0.0` / `8.4.2` | Sub-second builds and HMR across Main, Preload (`isolatedEntries`), and multi-entry Renderers (`shell`, `overlay`). |
 | **Packaging** | **`electron-builder`** | `26.18.0` | Packages a self-contained macOS Apple Silicon (`arm64`) `Velvy.app` and `.dmg`. |
 
 ---

@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
+import { getWindowFrameInsets } from '@shared/layout';
 import { useSnapshot } from '../shared/useSnapshot';
 import { CommandBarModal } from './components/CommandBarModal';
 import { ExtensionsModal } from './components/ExtensionsModal';
 import { FindBar } from './components/FindBar';
 import { GlanceOverlay } from './components/GlanceOverlay';
+import { HistoryModal } from './components/HistoryModal';
 import {
   AuthPromptModal,
   CertPromptModal,
@@ -59,11 +61,17 @@ export const OverlayApp: React.FC = () => {
             void window.velvy.endResizeDrag();
             return;
           }
+          const insets = getWindowFrameInsets(
+            snapshot.config.windowBezel ?? true,
+            snapshot.windowOuterCornerRadius,
+            snapshot.config.windowBezelWidth
+          );
           if (mode === 'sidebar') {
-            void window.velvy.setSidebarWidth(e.clientX);
+            void window.velvy.setSidebarWidth(e.clientX - Math.round(insets.left / 2));
           } else {
-            const leftEdge = snapshot.sidebarCollapsed ? 0 : snapshot.sidebarWidth;
-            const contentWidth = Math.max(240, window.innerWidth - leftEdge);
+            const leftEdge =
+              (snapshot.sidebarCollapsed ? 0 : snapshot.sidebarWidth) + insets.left;
+            const contentWidth = Math.max(240, window.innerWidth - leftEdge - insets.right);
             const ratio = (e.clientX - leftEdge) / contentWidth;
             void window.velvy.setSplitRatio(ratio);
           }
@@ -126,6 +134,8 @@ export const OverlayApp: React.FC = () => {
       );
     case 'extensions':
       return <ExtensionsModal snapshot={snapshot} />;
+    case 'history':
+      return <HistoryModal snapshot={snapshot} />;
     case 'settings':
       return <SettingsModal snapshot={snapshot} initialTab={ov.initialTab} />;
     case 'shortcuts':

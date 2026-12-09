@@ -6,7 +6,13 @@ import { safeStorage } from 'electron';
 import {
   APP_ICON_IDS,
   DEFAULT_APP_ICON,
+  DEFAULT_ASK_WHERE_TO_SAVE,
+  DEFAULT_DOWNLOAD_DIR,
+  DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
+  DEFAULT_SHOW_SCROLLBARS,
   DEFAULT_THEME_MODE,
+  DEFAULT_WINDOW_BEZEL,
+  DEFAULT_WINDOW_BEZEL_WIDTH,
   THEME_MODES,
   type AdBlockerConfig,
   type AdBlockerMode,
@@ -21,6 +27,7 @@ import {
   type SpaceRoutingRule,
   type TrustedCertRule
 } from '@shared/types';
+import { clampWindowBezelWidth } from '@shared/layout';
 import { normalizeBlockerHost } from '@shared/url';
 import { sanitizeCssSelector } from './element-picker';
 
@@ -67,12 +74,20 @@ export function createDefaultConfig(): VelvyConfig {
     activeSpaceId: 'space-work',
     appIcon: DEFAULT_APP_ICON,
     theme: DEFAULT_THEME_MODE,
+    windowBezel: DEFAULT_WINDOW_BEZEL,
+    windowBezelWidth: DEFAULT_WINDOW_BEZEL_WIDTH,
+    showScrollbars: DEFAULT_SHOW_SCROLLBARS,
     sidebarWidth: 248,
     sidebarCollapsed: false,
     hoverPeekEnabled: true,
     autoSleepMinutes: 10,
+    autoSleepFavorites: false,
+    autoSleepPinned: false,
     searchEngine: 'google',
     customSearchUrl: '',
+    searchSuggestionsEnabled: DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
+    downloadDir: DEFAULT_DOWNLOAD_DIR,
+    askWhereToSave: DEFAULT_ASK_WHERE_TO_SAVE,
     defaultAppModePatterns: ['code-server', 'vscode', ':8080', ':8443/code'],
     shortcuts: {},
     spaces: [
@@ -117,10 +132,16 @@ export function createDefaultConfig(): VelvyConfig {
 
 export class ConfigStore {
   private config: VelvyConfig;
+  private changeListeners = new Set<() => void>();
 
   constructor() {
     this.ensureDirectories();
     this.config = this.load();
+  }
+
+  onDidChange(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
   }
 
   private ensureDirectories(): void {
@@ -188,6 +209,16 @@ export class ConfigStore {
         theme: (THEME_MODES as readonly string[]).includes(parsed.theme as string)
           ? (parsed.theme as ThemeMode)
           : defaults.theme,
+        windowBezel:
+          typeof parsed.windowBezel === 'boolean' ? parsed.windowBezel : defaults.windowBezel,
+        windowBezelWidth:
+          typeof parsed.windowBezelWidth === 'number' && Number.isFinite(parsed.windowBezelWidth)
+            ? clampWindowBezelWidth(parsed.windowBezelWidth)
+            : defaults.windowBezelWidth,
+        showScrollbars:
+          typeof parsed.showScrollbars === 'boolean'
+            ? parsed.showScrollbars
+            : defaults.showScrollbars,
         sidebarWidth:
           typeof parsed.sidebarWidth === 'number'
             ? Math.max(190, Math.min(400, parsed.sidebarWidth))
@@ -198,6 +229,14 @@ export class ConfigStore {
           typeof parsed.autoSleepMinutes === 'number' && Number.isFinite(parsed.autoSleepMinutes)
             ? Math.max(0, Math.round(parsed.autoSleepMinutes))
             : defaults.autoSleepMinutes,
+        autoSleepFavorites:
+          typeof parsed.autoSleepFavorites === 'boolean'
+            ? parsed.autoSleepFavorites
+            : defaults.autoSleepFavorites,
+        autoSleepPinned:
+          typeof parsed.autoSleepPinned === 'boolean'
+            ? parsed.autoSleepPinned
+            : defaults.autoSleepPinned,
         searchEngine: (
           ['google', 'duckduckgo', 'brave', 'bing', 'kagi', 'perplexity', 'custom'] as SearchEngineId[]
         ).includes(parsed.searchEngine as SearchEngineId)
@@ -208,6 +247,18 @@ export class ConfigStore {
           /^https?:\/\//i.test(parsed.customSearchUrl.trim())
             ? parsed.customSearchUrl.trim()
             : defaults.customSearchUrl,
+        searchSuggestionsEnabled:
+          typeof parsed.searchSuggestionsEnabled === 'boolean'
+            ? parsed.searchSuggestionsEnabled
+            : defaults.searchSuggestionsEnabled,
+        downloadDir:
+          typeof parsed.downloadDir === 'string'
+            ? parsed.downloadDir.trim()
+            : defaults.downloadDir,
+        askWhereToSave:
+          typeof parsed.askWhereToSave === 'boolean'
+            ? parsed.askWhereToSave
+            : defaults.askWhereToSave,
         defaultAppModePatterns: Array.isArray(parsed.defaultAppModePatterns)
           ? parsed.defaultAppModePatterns
           : defaults.defaultAppModePatterns,
@@ -320,11 +371,20 @@ export class ConfigStore {
     return this.config;
   }
 
-  update(mutator: (draft: VelvyConfig) => void): VelvyConfig {
+  update(mutator: (draft: VelvyConfig) => void, opts?: { silent?: boolean }): VelvyConfig {
     const clone = structuredClone(this.config);
     mutator(clone);
     this.writeAtomic(clone);
     this.config = clone;
+    if (!opts?.silent) {
+      for (const listener of this.changeListeners) {
+        try {
+          listener();
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
     return this.config;
   }
 
@@ -480,6 +540,19 @@ export class ConfigStore {
         { url, title: title || url, visitedAt: new Date().toISOString() },
         ...draft.recentUrls.filter((r) => r.url !== url)
       ].slice(0, 80);
+    });
+  }
+
+  clearRecentUrlsSince(cutoffMs: number | null): void {
+    this.update((draft) => {
+      if (cutoffMs === null) {
+        draft.recentUrls = [];
+      } else {
+        draft.recentUrls = draft.recentUrls.filter((r) => {
+          const ts = Date.parse(r.visitedAt);
+          return Number.isNaN(ts) || ts < cutoffMs;
+        });
+      }
     });
   }
 

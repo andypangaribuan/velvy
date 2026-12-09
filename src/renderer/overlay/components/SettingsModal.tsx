@@ -1,11 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
   ArrowUpCircle,
+  ArrowUpDown,
+  Bookmark,
   Check,
   Copy,
   Cpu,
   Database,
+  Download,
   Edit3,
   Eraser,
   Eye,
@@ -32,19 +36,24 @@ import {
   Terminal,
   Trash2,
   Unlock,
+  Upload,
   X
 } from 'lucide-react';
-import type {
-  AppIconId,
-  BrowserSnapshot,
-  SearchEngineId,
-  SettingsTab,
-  SitePermissionType,
-  SpaceRoutingRule,
-  TechCategory,
-  TechStackItem,
-  ThemeMode
+import {
+  DEFAULT_WINDOW_BEZEL_WIDTH,
+  MAX_WINDOW_BEZEL_WIDTH,
+  MIN_WINDOW_BEZEL_WIDTH,
+  type AppIconId,
+  type BrowserSnapshot,
+  type SearchEngineId,
+  type SettingsTab,
+  type SitePermissionType,
+  type SpaceRoutingRule,
+  type TechCategory,
+  type TechStackItem,
+  type ThemeMode
 } from '@shared/types';
+import { clampWindowBezelWidth } from '@shared/layout';
 import warmSunsetIcon from '../../shared/icons/warm-sunset.png';
 import velvetRibbonIcon from '../../shared/icons/velvet-ribbon.png';
 import luminousGlassIcon from '../../shared/icons/luminous-glass.png';
@@ -81,6 +90,25 @@ const THEME_OPTIONS: ReadonlyArray<{
     id: 'system',
     name: 'System',
     description: 'Matches macOS'
+  }
+];
+
+const WINDOW_BEZEL_OPTIONS: ReadonlyArray<{
+  value: boolean;
+  name: string;
+  description: string;
+  isDefault?: boolean;
+}> = [
+  {
+    value: true,
+    name: 'With Bezel',
+    description: 'Top drag bezel & rounded frame',
+    isDefault: true
+  },
+  {
+    value: false,
+    name: 'Bezel-less',
+    description: 'Full edge-to-edge viewport'
   }
 ];
 
@@ -125,7 +153,8 @@ type ShortcutFilter = 'all' | 'universal' | 'normal' | 'modified';
 const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   general: {
     title: 'General',
-    subtitle: 'Default browser, theme, app icon, search engine, sidebar behavior, and auto-sleep.'
+    subtitle:
+      'Default browser, theme, window bezel, page scrollbars, app icon, search engine, sidebar, and auto-sleep.'
   },
   shortcuts: {
     title: 'Keyboard Shortcuts',
@@ -226,8 +255,23 @@ export const SettingsModal: React.FC<{
   );
   const [newRulePattern, setNewRulePattern] = useState('');
   const [newRuleSpaceId, setNewRuleSpaceId] = useState(
-    snapshot.activeSpaceId || snapshot.config.spaces[0]?.id || ''
+    snapshot.config.spaces.some((s) => s.id === snapshot.activeSpaceId)
+      ? snapshot.activeSpaceId
+      : snapshot.config.spaces[0]?.id || ''
   );
+  const [transferSpaceId, setTransferSpaceId] = useState(
+    snapshot.config.spaces.some((s) => s.id === snapshot.activeSpaceId)
+      ? snapshot.activeSpaceId
+      : snapshot.config.spaces[0]?.id || ''
+  );
+  const [bookmarksTransferNotice, setBookmarksTransferNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [passwordsTransferNotice, setPasswordsTransferNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [shortcutDraft, setShortcutDraft] = useState<ShortcutMap>(() =>
     resolveShortcuts(snapshot.config.shortcuts)
   );
@@ -1053,6 +1097,282 @@ export const SettingsModal: React.FC<{
                   </div>
                 </div>
 
+                {/* Window Bezel */}
+                {(() => {
+                  const activeBezel = snapshot.config.windowBezel ?? true;
+                  const activeBezelWidth = clampWindowBezelWidth(
+                    snapshot.config.windowBezelWidth ?? DEFAULT_WINDOW_BEZEL_WIDTH
+                  );
+                  const sliderPct =
+                    ((activeBezelWidth - MIN_WINDOW_BEZEL_WIDTH) /
+                      (MAX_WINDOW_BEZEL_WIDTH - MIN_WINDOW_BEZEL_WIDTH)) *
+                    100;
+                  const previewPad = Math.max(2, Math.round(activeBezelWidth * 0.65));
+                  const previewInnerRadius = Math.max(2, 8 - previewPad);
+                  return (
+                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-medium text-white">
+                          <AppWindow className="w-3.5 h-3.5 text-cyan-300" />
+                          Window Bezel
+                        </div>
+                        <div className="text-[11px] text-white/50 mt-0.5">
+                          Show a framed bezel around pages so you can drag the top bezel to move the
+                          browser window, or switch to a full bezel-less viewport.
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {WINDOW_BEZEL_OPTIONS.map((opt) => {
+                          const selected = activeBezel === opt.value;
+                          const isLightPreview = snapshot.resolvedTheme === 'light';
+                          const frameBg = isLightPreview ? '#eaeef6' : '#080a0f';
+                          const pageBg = isLightPreview ? '#ffffff' : '#111420';
+                          const rimColor = isLightPreview
+                            ? 'rgba(15, 23, 42, 0.14)'
+                            : 'rgba(255, 255, 255, 0.14)';
+                          const barPrimary = isLightPreview
+                            ? 'rgba(15, 23, 42, 0.22)'
+                            : 'rgba(255, 255, 255, 0.24)';
+                          const barMuted = isLightPreview
+                            ? 'rgba(15, 23, 42, 0.11)'
+                            : 'rgba(255, 255, 255, 0.11)';
+                          return (
+                            <button
+                              key={opt.name}
+                              type="button"
+                              onClick={() =>
+                                void window.velvy.updateSettings({ windowBezel: opt.value })
+                              }
+                              aria-pressed={selected}
+                              className={`group relative flex flex-col items-center gap-2 p-3 rounded-xl border transition-all text-center ${
+                                selected
+                                  ? 'bg-indigo-500/15 border-indigo-400/50 shadow-[0_0_0_1px_rgba(129,140,248,0.2)]'
+                                  : 'bg-[var(--velvy-input-translucent)] border-white/[0.07] hover:border-white/20 hover:bg-white/[0.04]'
+                              }`}
+                            >
+                              {selected && (
+                                <span
+                                  aria-label="Active window bezel mode"
+                                  className="absolute top-2 right-2 w-4 h-4 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow"
+                                >
+                                  <Check className="w-2.5 h-2.5" />
+                                </span>
+                              )}
+                              {/* Mini macOS window frame preview */}
+                              <div
+                                className="w-28 h-14 rounded-lg overflow-hidden border flex shadow-sm"
+                                style={{ borderColor: rimColor, backgroundColor: frameBg }}
+                              >
+                                {/* Sidebar */}
+                                <div
+                                  className="w-7 h-full flex flex-col gap-1 p-1.5 shrink-0"
+                                  style={{
+                                    backgroundColor: frameBg,
+                                    borderRight: opt.value ? 'none' : `1px solid ${rimColor}`
+                                  }}
+                                >
+                                  <div className="flex gap-0.5">
+                                    <span className="w-1 h-1 rounded-full bg-rose-400" />
+                                    <span className="w-1 h-1 rounded-full bg-amber-400" />
+                                    <span className="w-1 h-1 rounded-full bg-emerald-400" />
+                                  </div>
+                                  <div
+                                    className="h-1 w-full rounded-sm"
+                                    style={{
+                                      backgroundColor: isLightPreview
+                                        ? 'rgba(79,70,229,0.55)'
+                                        : 'rgba(129,140,248,0.6)'
+                                    }}
+                                  />
+                                  <div
+                                    className="h-1 w-3 rounded-sm"
+                                    style={{ backgroundColor: barPrimary }}
+                                  />
+                                </div>
+                                {/* Viewport area: concentric uniform bezel OR full-bleed */}
+                                {opt.value ? (
+                                  <div
+                                    className="flex-1 h-full flex flex-col"
+                                    style={{ padding: `${previewPad}px` }}
+                                  >
+                                    <div
+                                      className="flex-1 p-1.5 flex flex-col justify-center gap-1 border"
+                                      style={{
+                                        backgroundColor: pageBg,
+                                        borderColor: rimColor,
+                                        borderRadius: `${previewInnerRadius}px`
+                                      }}
+                                    >
+                                      <div
+                                        className="h-1.5 w-10 rounded-sm"
+                                        style={{ backgroundColor: barPrimary }}
+                                      />
+                                      <div
+                                        className="h-1.5 w-14 rounded-sm"
+                                        style={{ backgroundColor: barMuted }}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="flex-1 h-full p-2 flex flex-col justify-center gap-1"
+                                    style={{ backgroundColor: pageBg }}
+                                  >
+                                    <div
+                                      className="h-1.5 w-11 rounded-sm"
+                                      style={{ backgroundColor: barPrimary }}
+                                    />
+                                    <div
+                                      className="h-1.5 w-16 rounded-sm"
+                                      style={{ backgroundColor: barMuted }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                              <div className="min-w-0 w-full">
+                                <div className="text-[11px] font-medium text-white flex items-center justify-center gap-1">
+                                  <span>{opt.name}</span>
+                                  {opt.isDefault && (
+                                    <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-white/55 font-normal">
+                                      Default
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-white/45 truncate mt-0.5">
+                                  {opt.description}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Bezel Thickness Slider (2px–10px, default 6px centered midpoint) */}
+                      <div
+                        className={`rounded-lg bg-[var(--velvy-input-translucent)] border border-white/[0.07] px-3 py-2.5 space-y-2 transition-opacity ${
+                          activeBezel ? 'opacity-100' : 'opacity-45'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="velvy-bezel-thickness-slider"
+                            className="text-[11px] font-medium text-white/85"
+                          >
+                            Bezel Thickness
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            {activeBezelWidth === DEFAULT_WINDOW_BEZEL_WIDTH ? (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-white/10 text-white/55">
+                                Default
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={!activeBezel}
+                                onClick={() =>
+                                  void window.velvy.updateSettings({
+                                    windowBezelWidth: DEFAULT_WINDOW_BEZEL_WIDTH
+                                  })
+                                }
+                                className="text-[10px] text-indigo-300 hover:text-indigo-200 disabled:pointer-events-none transition-colors"
+                              >
+                                Reset
+                              </button>
+                            )}
+                            <span className="text-[11px] font-mono text-white/90 px-1.5 py-0.5 rounded bg-white/[0.07] min-w-[34px] text-center tabular-nums">
+                              {activeBezelWidth}px
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-[10px] text-white/45 shrink-0">Thin</span>
+                          <div className="relative flex-1 flex items-center py-1">
+                            {/* Subtle centered midpoint tick marking the 6px default */}
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute left-1/2 -translate-x-1/2 w-[2px] h-2.5 rounded-full bg-white/25"
+                            />
+                            <input
+                              id="velvy-bezel-thickness-slider"
+                              type="range"
+                              min={MIN_WINDOW_BEZEL_WIDTH}
+                              max={MAX_WINDOW_BEZEL_WIDTH}
+                              step={1}
+                              disabled={!activeBezel}
+                              value={activeBezelWidth}
+                              onChange={(e) => {
+                                const next = Number.parseInt(e.target.value, 10);
+                                if (Number.isFinite(next)) {
+                                  void window.velvy.updateSettings({ windowBezelWidth: next });
+                                }
+                              }}
+                              style={{
+                                background: `linear-gradient(to right, #6366f1 ${sliderPct}%, var(--velvy-switch-off) ${sliderPct}%)`
+                              }}
+                              className="velvy-range relative z-10 w-full cursor-pointer disabled:cursor-default"
+                            />
+                          </div>
+                          <span className="text-[10px] text-white/45 shrink-0">Thick</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Page Scrollbars */}
+                {(() => {
+                  const showScrollbars = snapshot.config.showScrollbars ?? true;
+                  return (
+                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-medium text-white">
+                          <ArrowUpDown className="w-3.5 h-3.5 text-sky-300" />
+                          Page Scrollbars
+                        </div>
+                        <div className="text-[11px] text-white/50 mt-0.5">
+                          Show or hide scrollbars on web pages. Trackpad and mouse-wheel scrolling
+                          keep working when hidden.
+                        </div>
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="Page scrollbars visibility"
+                        className="inline-flex items-center p-0.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] shrink-0"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={showScrollbars}
+                          onClick={() =>
+                            void window.velvy.updateSettings({ showScrollbars: true })
+                          }
+                          className={`px-3 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            showScrollbars
+                              ? 'bg-indigo-600 text-white shadow-sm'
+                              : 'text-white/60 hover:text-white'
+                          }`}
+                        >
+                          Show
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={!showScrollbars}
+                          onClick={() =>
+                            void window.velvy.updateSettings({ showScrollbars: false })
+                          }
+                          className={`px-3 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                            !showScrollbars
+                              ? 'bg-indigo-600 text-white shadow-sm'
+                              : 'text-white/60 hover:text-white'
+                          }`}
+                        >
+                          Hide
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* App Icon */}
                 <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
                   <div className="flex items-start justify-between gap-3">
@@ -1162,6 +1482,194 @@ export const SettingsModal: React.FC<{
                       )}
                     </div>
                   )}
+
+                  {/* Optional Search Suggestions Toggle */}
+                  {(() => {
+                    const suggestionsOn = snapshot.config.searchSuggestionsEnabled ?? true;
+                    return (
+                      <div className="pt-2.5 border-t border-white/[0.07] flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-medium text-white/90">
+                            Command Bar Search Suggestions
+                          </div>
+                          <div className="text-[10px] text-white/45 mt-0.5">
+                            Show live autocomplete suggestions while typing queries. URLs, local
+                            hostnames, and Private windows are never sent.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={suggestionsOn}
+                          aria-label="Command Bar search suggestions"
+                          onClick={() =>
+                            void window.velvy.updateSettings({
+                              searchSuggestionsEnabled: !suggestionsOn
+                            })
+                          }
+                          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+                            suggestionsOn ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              suggestionsOn ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Downloads */}
+                {(() => {
+                  const customDownloadDir = snapshot.config.downloadDir?.trim() || '';
+                  const effectiveDownloadDir = customDownloadDir || snapshot.defaultDownloadsDir;
+                  const askWhereToSave = snapshot.config.askWhereToSave ?? false;
+                  return (
+                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-medium text-white">
+                            <Download className="w-3.5 h-3.5 text-indigo-300" />
+                            Downloads
+                          </div>
+                          <div className="text-[11px] text-white/50 mt-0.5">
+                            Default location for saved files, PDF exports, and SFTPGo downloads.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {customDownloadDir && (
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.updateSettings({ downloadDir: '' })}
+                              className="px-2 py-1 rounded-md text-[11px] bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-white/70 hover:text-white transition-colors"
+                            >
+                              Reset
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void window.velvy.chooseDownloadDir()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-white transition-colors"
+                          >
+                            <FolderOpen className="w-3 h-3" />
+                            Choose Folder…
+                          </button>
+                        </div>
+                      </div>
+                      <div className="px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] font-mono text-[11px] text-white/75 truncate select-text">
+                        {effectiveDownloadDir}
+                      </div>
+                      <div className="pt-2 border-t border-white/[0.07] flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-medium text-white/90">
+                            Ask where to save each file
+                          </div>
+                          <div className="text-[10px] text-white/45 mt-0.5">
+                            {askWhereToSave
+                              ? 'Shows a macOS Save As dialog before downloading each file.'
+                              : 'Saves directly to your download folder with automatic deduplication.'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={askWhereToSave}
+                          aria-label="Ask where to save each file"
+                          onClick={() =>
+                            void window.velvy.updateSettings({ askWhereToSave: !askWhereToSave })
+                          }
+                          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+                            askWhereToSave ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              askWhereToSave ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Import & Export Bookmarks */}
+                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium text-white">
+                        <Bookmark className="w-3.5 h-3.5 text-indigo-300" />
+                        Bookmarks Import &amp; Export
+                      </div>
+                      <div className="text-[11px] text-white/50 mt-0.5">
+                        Import or export standard Netscape HTML bookmarks (compatible with Chrome,
+                        Safari, Firefox, Brave, and Arc).
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={transferSpaceId}
+                      onChange={(e) => setTransferSpaceId(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-[11px] text-white outline-none focus:border-indigo-400"
+                    >
+                      {snapshot.config.spaces.map((sp) => (
+                        <option key={sp.id} value={sp.id}>
+                          {sp.icon} {sp.name} ({sp.bookmarks.length})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setBookmarksTransferNotice(null);
+                        const res = await window.velvy.importBookmarksHtml(transferSpaceId);
+                        if (!isMountedRef.current || res.cancelled) return;
+                        setBookmarksTransferNotice({
+                          ok: res.ok,
+                          text: res.ok
+                            ? `Imported ${res.count ?? 0} bookmarks${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
+                            : res.error || 'Failed to import bookmarks.'
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-white text-[11px] font-medium transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Import HTML…
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setBookmarksTransferNotice(null);
+                        const res = await window.velvy.exportBookmarksHtml(transferSpaceId);
+                        if (!isMountedRef.current || res.cancelled) return;
+                        setBookmarksTransferNotice({
+                          ok: res.ok,
+                          text: res.ok
+                            ? `Exported ${res.count ?? 0} bookmarks to HTML.`
+                            : res.error || 'Failed to export bookmarks.'
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-white/80 hover:text-white text-[11px] font-medium transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Export HTML…
+                    </button>
+                  </div>
+                  {bookmarksTransferNotice && (
+                    <div
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] border ${
+                        bookmarksTransferNotice.ok
+                          ? 'bg-emerald-500/12 border-emerald-400/25 text-emerald-200'
+                          : 'bg-rose-500/15 border-rose-400/30 text-rose-200'
+                      }`}
+                    >
+                      {bookmarksTransferNotice.text}
+                    </div>
+                  )}
                 </div>
 
                 {/* Sidebar Behavior */}
@@ -1191,50 +1699,158 @@ export const SettingsModal: React.FC<{
                 </div>
 
                 {/* Tab Auto-Sleep */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-medium text-white">
-                        <Moon className="w-3.5 h-3.5 text-indigo-300" />
-                        Auto-Sleep Idle Tabs
+                {(() => {
+                  const autoSleepFavorites = snapshot.config.autoSleepFavorites ?? false;
+                  const autoSleepPinned = snapshot.config.autoSleepPinned ?? false;
+                  const autoSleepEnabled = normalizedSleepMinutes > 0;
+                  return (
+                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-medium text-white">
+                            <Moon className="w-3.5 h-3.5 text-indigo-300" />
+                            Auto-Sleep Idle Tabs
+                          </div>
+                          <div className="text-[11px] text-white/50 mt-0.5">
+                            Put inactive background tabs to sleep to free memory. Active,
+                            split-view, and audio-playing tabs never auto-sleep.
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <input
+                            type="number"
+                            min={0}
+                            max={1440}
+                            value={autoSleepMinutes}
+                            onChange={(e) => setAutoSleepMinutes(e.target.value)}
+                            className="w-16 px-2 py-1 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-xs text-right outline-none focus:border-indigo-400 select-text"
+                          />
+                          <span className="text-[11px] text-white/45">min</span>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-white/50 mt-0.5">
-                        Put inactive Today tabs to sleep to free memory. Pinned tabs, Favorites,
-                        and active/audible tabs never sleep.
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {AUTO_SLEEP_PRESETS.map((preset) => {
+                          const selected = normalizedSleepMinutes === preset.minutes;
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => setAutoSleepMinutes(String(preset.minutes))}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                selected
+                                  ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
+                                  : 'bg-[var(--velvy-input)] text-white/60 hover:text-white border border-white/[0.07]'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Favorite & Pinned Auto-Sleep Policy */}
+                      <div
+                        className={`pt-2.5 border-t border-white/[0.07] space-y-2.5 transition-opacity ${
+                          autoSleepEnabled ? 'opacity-100' : 'opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-white/90">
+                              Favorite Pages
+                            </div>
+                            <div className="text-[10px] text-white/45 mt-0.5">
+                              {autoSleepFavorites
+                                ? 'Idle favorites auto-sleep unless Prevent Auto-Sleep is checked via right-click.'
+                                : 'Favorite pages stay awake and never auto-sleep.'}
+                            </div>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Favorite pages auto-sleep"
+                            className="inline-flex items-center p-0.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] shrink-0"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={!autoSleepFavorites}
+                              onClick={() =>
+                                void window.velvy.updateSettings({ autoSleepFavorites: false })
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                !autoSleepFavorites
+                                  ? 'bg-indigo-600 text-white shadow-sm'
+                                  : 'text-white/60 hover:text-white'
+                              }`}
+                            >
+                              Prevent
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={autoSleepFavorites}
+                              onClick={() =>
+                                void window.velvy.updateSettings({ autoSleepFavorites: true })
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                autoSleepFavorites
+                                  ? 'bg-indigo-600 text-white shadow-sm'
+                                  : 'text-white/60 hover:text-white'
+                              }`}
+                            >
+                              Allow
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium text-white/90">
+                              Pinned Pages
+                            </div>
+                            <div className="text-[10px] text-white/45 mt-0.5">
+                              {autoSleepPinned
+                                ? 'Idle pinned pages auto-sleep unless Prevent Auto-Sleep is checked via right-click.'
+                                : 'Pinned pages stay awake and never auto-sleep.'}
+                            </div>
+                          </div>
+                          <div
+                            role="group"
+                            aria-label="Pinned pages auto-sleep"
+                            className="inline-flex items-center p-0.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] shrink-0"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={!autoSleepPinned}
+                              onClick={() =>
+                                void window.velvy.updateSettings({ autoSleepPinned: false })
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                !autoSleepPinned
+                                  ? 'bg-indigo-600 text-white shadow-sm'
+                                  : 'text-white/60 hover:text-white'
+                              }`}
+                            >
+                              Prevent
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={autoSleepPinned}
+                              onClick={() =>
+                                void window.velvy.updateSettings({ autoSleepPinned: true })
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                                autoSleepPinned
+                                  ? 'bg-indigo-600 text-white shadow-sm'
+                                  : 'text-white/60 hover:text-white'
+                              }`}
+                            >
+                              Allow
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <input
-                        type="number"
-                        min={0}
-                        max={1440}
-                        value={autoSleepMinutes}
-                        onChange={(e) => setAutoSleepMinutes(e.target.value)}
-                        className="w-16 px-2 py-1 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white font-mono text-xs text-right outline-none focus:border-indigo-400 select-text"
-                      />
-                      <span className="text-[11px] text-white/45">min</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {AUTO_SLEEP_PRESETS.map((preset) => {
-                      const selected = normalizedSleepMinutes === preset.minutes;
-                      return (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => setAutoSleepMinutes(String(preset.minutes))}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                            selected
-                              ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
-                              : 'bg-[var(--velvy-input)] text-white/60 hover:text-white border border-white/[0.07]'
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* IDE Mode URL Patterns */}
                 <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
@@ -1479,7 +2095,47 @@ export const SettingsModal: React.FC<{
                       </button>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={!snapshot.passwordVaultAvailable}
+                      onClick={async () => {
+                        setPasswordsTransferNotice(null);
+                        const res = await window.velvy.importPasswordsCsv();
+                        if (!isMountedRef.current || res.cancelled) return;
+                        setPasswordsTransferNotice({
+                          ok: res.ok,
+                          text: res.ok
+                            ? `Imported ${res.count ?? 0} passwords${res.skipped ? ` (${res.skipped} skipped)` : ''}.`
+                            : res.error || 'Failed to import passwords CSV.'
+                        });
+                      }}
+                      title="Import passwords from Chrome, Safari, Firefox, or Bitwarden CSV"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 border border-white/[0.08] text-white/80 hover:text-white text-[11px] transition-colors"
+                    >
+                      <Upload className="w-3 h-3" />
+                      Import CSV
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!snapshot.passwordVaultAvailable}
+                      onClick={async () => {
+                        setPasswordsTransferNotice(null);
+                        const res = await window.velvy.exportPasswordsCsv();
+                        if (!isMountedRef.current || res.cancelled) return;
+                        setPasswordsTransferNotice({
+                          ok: res.ok,
+                          text: res.ok
+                            ? `Exported ${res.count ?? 0} passwords to CSV.`
+                            : res.error || 'Failed to export passwords CSV.'
+                        });
+                      }}
+                      title="Export saved passwords as Chrome-compatible CSV"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 border border-white/[0.08] text-white/80 hover:text-white text-[11px] transition-colors"
+                    >
+                      <Download className="w-3 h-3" />
+                      Export CSV
+                    </button>
                     {!snapshot.passwordVaultLocked && snapshot.savedPasswords.length > 0 && (
                       <button
                         type="button"
@@ -1507,6 +2163,25 @@ export const SettingsModal: React.FC<{
                     </button>
                   </div>
                 </div>
+
+                {passwordsTransferNotice && (
+                  <div
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[11px] border ${
+                      passwordsTransferNotice.ok
+                        ? 'bg-emerald-500/12 border-emerald-400/25 text-emerald-200'
+                        : 'bg-rose-500/15 border-rose-400/30 text-rose-200'
+                    }`}
+                  >
+                    <span>{passwordsTransferNotice.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPasswordsTransferNotice(null)}
+                      className="text-white/50 hover:text-white shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-emerald-500/8 border border-emerald-400/20 text-[11px] text-emerald-200/90">
                   <span className="inline-flex items-center gap-1.5">

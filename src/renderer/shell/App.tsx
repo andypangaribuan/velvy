@@ -7,9 +7,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Columns2,
   Copy,
+  Download,
   Edit3,
+  EyeOff,
   FolderPlus,
   Globe,
   HelpCircle,
@@ -28,12 +31,14 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  Upload,
   Volume2,
   VolumeX,
   Wrench,
   X
 } from 'lucide-react';
-import type { BookmarkEntry, FavoriteApp, PinnedItem, TabInfo } from '@shared/types';
+import type { BookmarkEntry, FavoriteApp, PinnedItem, SpaceConfig, TabInfo } from '@shared/types';
+import { getWindowFrameInsets } from '@shared/layout';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
 import { getDisplayHost, isInternalOrLocalHostname, normalizeBlockerHost } from '@shared/url';
 import { useSnapshot } from '../shared/useSnapshot';
@@ -59,6 +64,7 @@ export const ShellApp: React.FC = () => {
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [showBookmarks, setShowBookmarks] = useState(false);
   const [bookmarkFilter, setBookmarkFilter] = useState('');
+  const [bookmarkTransferMsg, setBookmarkTransferMsg] = useState<string | null>(null);
   const [dragItem, setDragItem] = useState<{
     kind: 'favorite' | 'pinned' | 'today' | 'bookmark';
     id: string;
@@ -178,9 +184,21 @@ export const ShellApp: React.FC = () => {
     return null;
   }
 
-  const activeSpace =
-    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-    snapshot.config.spaces[0];
+  const isPrivateWindow = snapshot.isPrivateWindow;
+  const activeSpace: SpaceConfig | undefined = isPrivateWindow
+    ? {
+        id: 'private',
+        name: 'Private',
+        icon: '🕶️',
+        accentColor: '#9333ea',
+        partition: snapshot.activePartition,
+        isolatedSession: true,
+        favorites: [],
+        pinned: [],
+        bookmarks: []
+      }
+    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+      snapshot.config.spaces[0];
 
   if (!activeSpace) {
     return null;
@@ -212,7 +230,9 @@ export const ShellApp: React.FC = () => {
     const rt = findRuntimeTabForFavorite(fav.id);
     const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
     const isMounted = Boolean(rt && !rt.isSleeping);
+    const isSleeping = Boolean(rt && rt.isSleeping);
     const isDragOver = dragItem?.kind === 'favorite' && dragOverId === fav.id && dragItem.id !== fav.id;
+    const isAutoSleepProtected = Boolean(snapshot.config.autoSleepFavorites && fav.preventAutoSleep);
 
     return (
       <div
@@ -254,7 +274,7 @@ export const ShellApp: React.FC = () => {
             tabId: rt?.id
           });
         }}
-        title={`${fav.title} (${fav.url})\nClick to open • Option+Click for Split View • Drag to reorder • Right-click for options`}
+        title={`${fav.title} (${fav.url})${isSleeping ? ' [Sleeping]' : ''}${isAutoSleepProtected ? ' [Prevent Auto-Sleep]' : ''}\nClick to open • Option+Click for Split View • Drag to reorder • Right-click for options`}
         className={`group relative flex flex-col items-center justify-center p-2 rounded-xl border transition-all cursor-pointer select-none ${
           isDragOver
             ? 'ring-2 ring-indigo-400 border-indigo-400/70 bg-indigo-500/15'
@@ -263,7 +283,7 @@ export const ShellApp: React.FC = () => {
               : 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] hover:border-white/12'
         }`}
       >
-        {/* Status dot or clickable audio mute indicator */}
+        {/* Status dot, sleeping moon icon, or clickable audio mute indicator */}
         {rt && (rt.isAudible || rt.isMuted) ? (
           <button
             type="button"
@@ -278,6 +298,13 @@ export const ShellApp: React.FC = () => {
           >
             {rt.isMuted ? <VolumeX className="w-2.5 h-2.5" /> : <Volume2 className="w-2.5 h-2.5" />}
           </button>
+        ) : isSleeping ? (
+          <span
+            title="Sleeping — click to wake"
+            className="absolute top-1 left-1 text-white/35"
+          >
+            <Moon className="w-2.5 h-2.5" />
+          </span>
         ) : (
           isMounted && (
             <span
@@ -318,7 +345,11 @@ export const ShellApp: React.FC = () => {
         </div>
 
         {/* Icon */}
-        <div className="w-7 h-7 rounded-lg flex items-center justify-center overflow-hidden bg-white/8 text-[11px] font-semibold text-white/90">
+        <div
+          className={`w-7 h-7 rounded-lg flex items-center justify-center overflow-hidden bg-white/8 text-[11px] font-semibold text-white/90 ${
+            isSleeping ? 'opacity-65' : ''
+          }`}
+        >
           <FaviconImg
             src={rt?.favicon || fav.iconUrl}
             className="w-4 h-4 object-contain"
@@ -326,7 +357,11 @@ export const ShellApp: React.FC = () => {
           />
         </div>
 
-        <span className="mt-1 text-[10px] text-white/80 truncate max-w-full leading-tight">
+        <span
+          className={`mt-1 text-[10px] text-white/80 truncate max-w-full leading-tight ${
+            isSleeping ? 'opacity-65 italic' : ''
+          }`}
+        >
           {fav.title}
         </span>
 
@@ -459,6 +494,11 @@ export const ShellApp: React.FC = () => {
             tabId: rt?.id
           });
         }}
+        title={
+          snapshot.config.autoSleepPinned && item.preventAutoSleep
+            ? `${displayTitle} (${rt?.url || item.url}) [Prevent Auto-Sleep]`
+            : undefined
+        }
         className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors ${
           isDragOver ? 'border-t-2 border-indigo-400 ' : ''
         }${
@@ -716,17 +756,27 @@ export const ShellApp: React.FC = () => {
   };
 
   const isLight = snapshot.resolvedTheme === 'light';
+  const windowBezel = snapshot.config.windowBezel ?? true;
+  const frameInsets = getWindowFrameInsets(
+    windowBezel,
+    snapshot.windowOuterCornerRadius,
+    snapshot.config.windowBezelWidth
+  );
+  const bezelFrameShadow = isLight
+    ? '0 0 0 0.5px rgba(15, 23, 42, 0.12), 0 1px 6px rgba(15, 23, 42, 0.06)'
+    : '0 0 0 0.5px rgba(255, 255, 255, 0.13), 0 2px 10px rgba(0, 0, 0, 0.42)';
 
   return (
     <div
       className="h-full w-full flex flex-col relative overflow-hidden"
       style={{
-        background: isLight
-          ? `linear-gradient(160deg, ${accent}1a 0%, rgba(244,246,251,0.97) 34%, rgba(238,241,248,0.99) 100%)`
-          : `linear-gradient(160deg, ${accent}16 0%, rgba(9,10,14,0.97) 34%, rgba(5,6,9,0.99) 100%)`
+        backgroundColor: isLight ? 'var(--velvy-sidebar)' : 'rgba(8, 9, 14, 0.94)',
+        backgroundImage: isLight
+          ? `linear-gradient(160deg, ${accent}14 0%, transparent 40%)`
+          : `linear-gradient(160deg, ${accent}22 0%, transparent 42%)`
       }}
     >
-      {/* Main Row: Smoothly Animated Sidebar + Bezel-less Content Frame */}
+      {/* Main Row: Smoothly Animated Sidebar + Content Frame (With Bezel or Bezel-less) */}
       <div className="flex-1 flex min-h-0 w-full overflow-hidden">
         <aside
           style={{
@@ -739,7 +789,11 @@ export const ShellApp: React.FC = () => {
                 : 'margin-left 190ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out',
             pointerEvents: snapshot.sidebarCollapsed ? 'none' : 'auto'
           }}
-          className="relative h-full flex flex-col shrink-0 select-none border-r border-white/[0.07] bg-[var(--velvy-sidebar)] will-change-[margin-left,opacity]"
+          className={`relative h-full flex flex-col shrink-0 select-none will-change-[margin-left,opacity] ${
+            windowBezel
+              ? 'bg-transparent'
+              : 'border-r border-white/[0.07] bg-[var(--velvy-sidebar)]'
+          }`}
         >
               {/* Top Window Drag Strip + Traffic Light Clearance + Nav Controls */}
               <div className="app-drag h-[42px] flex items-center justify-between pl-[76px] pr-2.5 shrink-0">
@@ -944,60 +998,117 @@ export const ShellApp: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Chrome Extensions <browser-action-list> + Bookmarks + Extensions */}
-                  <div className="flex items-center gap-1 min-w-0">
-                    <browser-action-list
-                      key={snapshot.activePartition}
-                      partition={snapshot.activePartition}
-                      tab={
-                        snapshot.activeWebContentsId
-                          ? String(snapshot.activeWebContentsId)
-                          : undefined
-                      }
-                      alignment="bottom left"
-                    />
-                    <button
-                      onClick={() => setShowBookmarks((v) => !v)}
-                      title={showBookmarks ? 'Back to Tabs' : 'Bookmarks'}
-                      className={`p-1 rounded-md transition-colors shrink-0 ${
-                        showBookmarks
-                          ? 'bg-indigo-500/25 text-indigo-200'
-                          : 'hover:bg-white/10 text-white/55 hover:text-white'
-                      }`}
+                  {/* Chrome Extensions <browser-action-list> + Bookmarks + Extensions (Normal windows) */}
+                  {isPrivateWindow ? (
+                    <span
+                      title="Private Window — cookies, cache & history are cleared when closed"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-purple-500/20 text-purple-200 border border-purple-400/30 shrink-0"
                     >
-                      <Bookmark className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => void window.velvy.showOverlay({ type: 'extensions' })}
-                      title={`Manage & Install Chrome Extensions (${formatShortcutDisplay(shortcuts.openExtensions)})`}
-                      className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white shrink-0"
-                    >
-                      <Puzzle className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                      <EyeOff className="w-3 h-3" />
+                      Private
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1 min-w-0">
+                      <browser-action-list
+                        key={snapshot.activePartition}
+                        partition={snapshot.activePartition}
+                        tab={
+                          snapshot.activeWebContentsId
+                            ? String(snapshot.activeWebContentsId)
+                            : undefined
+                        }
+                        alignment="bottom left"
+                      />
+                      <button
+                        onClick={() => {
+                          setBookmarkTransferMsg(null);
+                          setShowBookmarks((v) => !v);
+                        }}
+                        title={showBookmarks ? 'Back to Tabs' : 'Bookmarks'}
+                        className={`p-1 rounded-md transition-colors shrink-0 ${
+                          showBookmarks
+                            ? 'bg-indigo-500/25 text-indigo-200'
+                            : 'hover:bg-white/10 text-white/55 hover:text-white'
+                        }`}
+                      >
+                        <Bookmark className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => void window.velvy.showOverlay({ type: 'extensions' })}
+                        title={`Manage & Install Chrome Extensions (${formatShortcutDisplay(shortcuts.openExtensions)})`}
+                        className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white shrink-0"
+                      >
+                        <Puzzle className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
               {/* Scrollable Sidebar Body: Either Bookmarks View OR Favorites + Pinned + Today */}
               <div className="flex-1 overflow-y-auto velvy-scroll px-2.5 pb-2 space-y-3">
-                {showBookmarks ? (
+                {showBookmarks && !isPrivateWindow ? (
                   <div className="space-y-2.5 pt-0.5">
-                    <div className="flex items-center justify-between px-1">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white/90">
-                        <Bookmark className="w-3.5 h-3.5 text-indigo-300" />
-                        <span>Bookmarks</span>
-                        <span className="text-[10px] font-normal text-white/40">
+                    <div className="flex items-center justify-between px-1 gap-1">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white/90 min-w-0">
+                        <Bookmark className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                        <span className="truncate">Bookmarks</span>
+                        <span className="text-[10px] font-normal text-white/40 shrink-0">
                           ({activeSpace.bookmarks.length})
                         </span>
                       </div>
-                      <button
-                        onClick={() => setShowBookmarks(false)}
-                        title="Back to Pages"
-                        className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-white/65 hover:text-white transition-colors"
-                      >
-                        Done
-                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          onClick={async () => {
+                            const res = await window.velvy.importBookmarksHtml(activeSpace.id);
+                            if (res.cancelled) return;
+                            setBookmarkTransferMsg(
+                              res.ok
+                                ? `Imported ${res.count ?? 0}${res.skipped ? ` (${res.skipped} skipped)` : ''}`
+                                : res.error || 'Import failed'
+                            );
+                          }}
+                          title="Import Bookmarks HTML…"
+                          className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white transition-colors"
+                        >
+                          <Upload className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            const res = await window.velvy.exportBookmarksHtml(activeSpace.id);
+                            if (res.cancelled) return;
+                            setBookmarkTransferMsg(
+                              res.ok
+                                ? `Exported ${res.count ?? 0} bookmarks`
+                                : res.error || 'Export failed'
+                            );
+                          }}
+                          title="Export Bookmarks HTML…"
+                          className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white transition-colors"
+                        >
+                          <Download className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={() => setShowBookmarks(false)}
+                          title="Back to Pages"
+                          className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-white/65 hover:text-white transition-colors ml-0.5"
+                        >
+                          Done
+                        </button>
+                      </div>
                     </div>
+
+                    {bookmarkTransferMsg && (
+                      <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-indigo-500/15 border border-indigo-400/25 text-[10px] text-indigo-200">
+                        <span className="truncate">{bookmarkTransferMsg}</span>
+                        <button
+                          onClick={() => setBookmarkTransferMsg(null)}
+                          className="text-white/50 hover:text-white shrink-0"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    )}
 
                     {/* Quick Filter */}
                     <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08]">
@@ -1173,38 +1284,47 @@ export const ShellApp: React.FC = () => {
                 ) : (
                   <>
                 {/* Space Header */}
-                <div className="flex items-center justify-between px-1 pt-0.5">
-                  <button
-                    onClick={() =>
-                      void window.velvy.showOverlay({
-                        type: 'space-editor',
-                        spaceId: activeSpace.id
-                      })
-                    }
-                    className="flex items-center gap-1.5 text-xs font-semibold text-white/85 hover:text-white"
-                    title="Edit Space"
-                  >
-                    <span>{activeSpace.icon}</span>
-                    <span>{activeSpace.name}</span>
-                  </button>
-                  <button
-                    onClick={() =>
-                      void window.velvy.showOverlay({
-                        type: 'favorite-editor',
-                        spaceId: activeSpace.id,
-                        initialUrl: focusedTab?.url,
-                        initialTitle: focusedTab?.title
-                      })
-                    }
-                    title="Add Favorite App"
-                    className="p-1 rounded-md hover:bg-white/10 text-white/45 hover:text-white"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                {isPrivateWindow ? (
+                  <div className="flex items-center justify-between px-1 pt-0.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-purple-200">
+                      <EyeOff className="w-3.5 h-3.5 text-purple-300" />
+                      <span>Private Browsing</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between px-1 pt-0.5">
+                    <button
+                      onClick={() =>
+                        void window.velvy.showOverlay({
+                          type: 'space-editor',
+                          spaceId: activeSpace.id
+                        })
+                      }
+                      className="flex items-center gap-1.5 text-xs font-semibold text-white/85 hover:text-white"
+                      title="Edit Space"
+                    >
+                      <span>{activeSpace.icon}</span>
+                      <span>{activeSpace.name}</span>
+                    </button>
+                    <button
+                      onClick={() =>
+                        void window.velvy.showOverlay({
+                          type: 'favorite-editor',
+                          spaceId: activeSpace.id,
+                          initialUrl: focusedTab?.url,
+                          initialTitle: focusedTab?.title
+                        })
+                      }
+                      title="Add Favorite App"
+                      className="p-1 rounded-md hover:bg-white/10 text-white/45 hover:text-white"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
-                {/* Favorites Grid (Arc Top Tiles) */}
-                {activeSpace.favorites.length > 0 && (
+                {/* Favorites Grid (Arc Top Tiles — Normal windows only) */}
+                {!isPrivateWindow && activeSpace.favorites.length > 0 && (
                   <div className="grid grid-cols-3 gap-1.5">
                     {activeSpace.favorites.map((fav, idx) => renderFavoriteTile(fav, idx))}
                   </div>
@@ -1259,33 +1379,35 @@ export const ShellApp: React.FC = () => {
                   </div>
                 )}
 
-                {/* Pinned Tabs & Folders */}
-                <div>
-                  <div className="flex items-center justify-between px-1 mb-1">
-                    <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
-                      Pinned
-                    </span>
-                    <button
-                      onClick={() => {
-                        const name = `Folder ${activeSpace.pinned.length + 1}`;
-                        void window.velvy.createPinnedFolder(activeSpace.id, name);
-                      }}
-                      title="New Pinned Folder"
-                      className="p-0.5 rounded hover:bg-white/10 text-white/40 hover:text-white"
-                    >
-                      <FolderPlus className="w-3 h-3" />
-                    </button>
+                {/* Pinned Tabs & Folders (Normal windows only) */}
+                {!isPrivateWindow && (
+                  <div>
+                    <div className="flex items-center justify-between px-1 mb-1">
+                      <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
+                        Pinned
+                      </span>
+                      <button
+                        onClick={() => {
+                          const name = `Folder ${activeSpace.pinned.length + 1}`;
+                          void window.velvy.createPinnedFolder(activeSpace.id, name);
+                        }}
+                        title="New Pinned Folder"
+                        className="p-0.5 rounded hover:bg-white/10 text-white/40 hover:text-white"
+                      >
+                        <FolderPlus className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <div className="space-y-0.5">
+                      {activeSpace.pinned.map((item) => renderPinnedItem(item))}
+                    </div>
                   </div>
-                  <div className="space-y-0.5">
-                    {activeSpace.pinned.map((item) => renderPinnedItem(item))}
-                  </div>
-                </div>
+                )}
 
                 {/* Divider + New Tab + Today Tabs */}
-                <div className="pt-1 border-t border-white/10">
+                <div className={isPrivateWindow ? 'pt-0.5' : 'pt-1 border-t border-white/10'}>
                   <div className="flex items-center justify-between px-1 mb-1.5">
                     <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
-                      Today
+                      {isPrivateWindow ? 'Private Tabs' : 'Today'}
                     </span>
                     <div className="flex items-center gap-2">
                       {snapshot.canReopenClosedTab && (
@@ -1336,42 +1458,60 @@ export const ShellApp: React.FC = () => {
               <DownloadsDrawer downloads={snapshot.downloads} />
 
               {/* Bottom Space Switcher & Settings Footer */}
-              <div className="h-[42px] px-2.5 border-t border-white/[0.07] flex items-center justify-between shrink-0 bg-[var(--velvy-chrome-bar)]">
-                <div className="flex items-center gap-1 overflow-x-auto velvy-scroll py-1">
-                  {snapshot.config.spaces.map((sp) => {
-                    const active = sp.id === activeSpace.id;
-                    return (
-                      <button
-                        key={sp.id}
-                        onClick={() => void window.velvy.switchSpace(sp.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          void window.velvy.showOverlay({
-                            type: 'space-editor',
-                            spaceId: sp.id
-                          });
-                        }}
-                        title={`${sp.name}${sp.isolatedSession ? ' (Isolated session)' : ' (Shared session)'}\nRight-click to edit`}
-                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-all shrink-0 ${
-                          active
-                            ? 'bg-white/18 ring-1 ring-white/30 scale-105'
-                            : 'opacity-55 hover:opacity-100 hover:bg-white/10'
-                        }`}
-                      >
-                        {sp.icon}
-                      </button>
-                    );
-                  })}
-                  <button
-                    onClick={() => void window.velvy.showOverlay({ type: 'space-editor' })}
-                    title="Create Space"
-                    className="w-7 h-7 rounded-lg flex items-center justify-center text-white/45 hover:text-white hover:bg-white/10 shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+              <div
+                className={`h-[42px] px-2.5 border-t border-white/[0.07] flex items-center justify-between shrink-0 ${
+                  windowBezel ? 'bg-transparent' : 'bg-[var(--velvy-chrome-bar)]'
+                }`}
+              >
+                {isPrivateWindow ? (
+                  <div className="flex items-center gap-1.5 text-[10px] text-purple-200/80 min-w-0 truncate">
+                    <EyeOff className="w-3 h-3 text-purple-300 shrink-0" />
+                    <span className="truncate">Ephemeral session</span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1 overflow-x-auto velvy-scroll py-1">
+                    {snapshot.config.spaces.map((sp) => {
+                      const active = sp.id === activeSpace.id;
+                      return (
+                        <button
+                          key={sp.id}
+                          onClick={() => void window.velvy.switchSpace(sp.id)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            void window.velvy.showOverlay({
+                              type: 'space-editor',
+                              spaceId: sp.id
+                            });
+                          }}
+                          title={`${sp.name}${sp.isolatedSession ? ' (Isolated session)' : ' (Shared session)'}\nRight-click to edit`}
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-all shrink-0 ${
+                            active
+                              ? 'bg-white/18 ring-1 ring-white/30 scale-105'
+                              : 'opacity-55 hover:opacity-100 hover:bg-white/10'
+                          }`}
+                        >
+                          {sp.icon}
+                        </button>
+                      );
+                    })}
+                    <button
+                      onClick={() => void window.velvy.showOverlay({ type: 'space-editor' })}
+                      title="Create Space"
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-white/45 hover:text-white hover:bg-white/10 shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    onClick={() => void window.velvy.showOverlay({ type: 'history' })}
+                    title={`Browsing History (${formatShortcutDisplay(shortcuts.openHistory)})`}
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white"
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                  </button>
                   <button
                     onClick={() => void window.velvy.showOverlay({ type: 'shortcuts' })}
                     title="Keyboard Shortcuts"
@@ -1388,28 +1528,113 @@ export const ShellApp: React.FC = () => {
                   </button>
                 </div>
               </div>
-              {/* Draggable Sidebar Resize Handle (flush on right edge, zero bezel gap) */}
+              {/* Draggable Sidebar Resize Handle (flush on right edge in Bezel-less mode) */}
+              {!windowBezel && (
+                <div
+                  onMouseDown={(e) => startResizeDrag(e, 'sidebar')}
+                  title="Drag to resize sidebar"
+                  className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-400/50 transition-colors z-30"
+                />
+              )}
+        </aside>
+
+        {/* Content Viewport Area (With Draggable Top Bezel or Bezel-less Full-Bleed) */}
+        <main className="flex-1 h-full min-w-0 relative flex flex-col">
+          {windowBezel && (
+            <div
+              aria-label="Window drag bar"
+              style={{ height: `${frameInsets.top}px` }}
+              className="app-drag shrink-0 w-full select-none"
+            />
+          )}
+
+          <div
+            className="flex-1 min-h-0 w-full relative"
+            style={
+              windowBezel
+                ? {
+                    paddingLeft: `${frameInsets.left}px`,
+                    paddingRight: `${frameInsets.right}px`,
+                    paddingBottom: `${frameInsets.bottom}px`
+                  }
+                : undefined
+            }
+          >
+            {/* Sidebar Resize Handle centered inside the left bezel gutter when expanded (min 6px hit target) */}
+            {windowBezel && !snapshot.sidebarCollapsed && (
               <div
                 onMouseDown={(e) => startResizeDrag(e, 'sidebar')}
                 title="Drag to resize sidebar"
-                className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-400/50 transition-colors z-30"
-              />
-        </aside>
-
-        {/* Bezel-less Full-Bleed Content Viewport */}
-        <main className="flex-1 h-full min-w-0 relative">
-          <div className="w-full h-full overflow-hidden relative bg-[var(--velvy-canvas)]">
-            {!leftTab && !rightTab && <WelcomeCanvas activeSpace={activeSpace} />}
-
-            {/* Split View Center Divider Handle (visible in the 4px seam between left & right views) */}
-            {leftTab && rightTab && (
-              <div
-                onMouseDown={(e) => startResizeDrag(e, 'split')}
-                title="Drag to resize Split View panes"
-                style={{ left: `calc(${snapshot.splitRatio * 100}% - 2px)` }}
-                className="absolute top-0 bottom-0 w-1 cursor-col-resize flex items-center justify-center group z-20 bg-white/10 hover:bg-indigo-400 transition-colors"
-              />
+                style={{
+                  width: `${Math.max(6, frameInsets.left)}px`,
+                  left: `${frameInsets.left - Math.max(6, frameInsets.left)}px`,
+                  bottom: `${frameInsets.bottom}px`
+                }}
+                className="app-no-drag group absolute top-0 cursor-col-resize flex items-center justify-center z-30"
+              >
+                <div className="w-[2px] h-full rounded-full bg-transparent group-hover:bg-indigo-400/65 transition-colors" />
+              </div>
             )}
+
+            <div
+              style={
+                windowBezel && !(leftTab && rightTab)
+                  ? {
+                      borderRadius: `${frameInsets.borderRadius}px`,
+                      boxShadow: bezelFrameShadow
+                    }
+                  : undefined
+              }
+              className={`w-full h-full relative ${
+                leftTab && rightTab && windowBezel
+                  ? 'bg-transparent'
+                  : 'overflow-hidden bg-[var(--velvy-canvas)]'
+              }`}
+            >
+              {!leftTab && !rightTab && (
+                <WelcomeCanvas activeSpace={activeSpace} isPrivateWindow={isPrivateWindow} />
+              )}
+
+              {/* Concentric Apple-style pane frames behind Split View panes when bezel is enabled */}
+              {leftTab && rightTab && windowBezel && (
+                <>
+                  <div
+                    style={{
+                      width: `calc((100% - 4px) * ${snapshot.splitRatio})`,
+                      borderRadius: `${frameInsets.borderRadius}px`,
+                      boxShadow: bezelFrameShadow
+                    }}
+                    className="pointer-events-none absolute top-0 bottom-0 left-0 bg-[var(--velvy-canvas)]"
+                  />
+                  <div
+                    style={{
+                      width: `calc((100% - 4px) * ${1 - snapshot.splitRatio})`,
+                      borderRadius: `${frameInsets.borderRadius}px`,
+                      boxShadow: bezelFrameShadow
+                    }}
+                    className="pointer-events-none absolute top-0 bottom-0 right-0 bg-[var(--velvy-canvas)]"
+                  />
+                </>
+              )}
+
+              {/* Split View Center Divider Handle (visible in the 4px seam between left & right views) */}
+              {leftTab && rightTab && (
+                <div
+                  onMouseDown={(e) => startResizeDrag(e, 'split')}
+                  title="Drag to resize Split View panes"
+                  style={{ left: `calc((100% - 4px) * ${snapshot.splitRatio})` }}
+                  className={
+                    windowBezel
+                      ? 'absolute top-0 bottom-0 w-1 cursor-col-resize flex items-center justify-center group z-20'
+                      : 'absolute top-0 bottom-0 w-1 cursor-col-resize flex items-center justify-center group z-20 bg-white/10 hover:bg-indigo-400 transition-colors'
+                  }
+                >
+                  {windowBezel && (
+                    <div className="w-0.5 h-10 rounded-full bg-white/20 group-hover:h-full group-hover:w-1 group-hover:bg-indigo-400 transition-all" />
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </main>
       </div>

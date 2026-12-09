@@ -16,6 +16,9 @@ export type ShortcutActionId =
   | 'nextSpace'
   // Normal Mode (passed through to code-server when IDE Mode is active)
   | 'toggleSidebar'
+  | 'newWindow'
+  | 'newPrivateWindow'
+  | 'openHistory'
   | 'commandBar'
   | 'editUrl'
   | 'closeTab'
@@ -65,6 +68,9 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
 
   // Normal Mode
   { id: 'toggleSidebar', label: 'Collapse / Expand Sidebar', group: 'normal', defaultCombo: 'Cmd+.' },
+  { id: 'newWindow', label: 'New Browser Window', group: 'normal', defaultCombo: 'Cmd+N' },
+  { id: 'newPrivateWindow', label: 'New Private Window', group: 'normal', defaultCombo: 'Cmd+Shift+N' },
+  { id: 'openHistory', label: 'Browsing History', group: 'normal', defaultCombo: 'Cmd+Y' },
   { id: 'commandBar', label: 'Command Bar (New Tab)', group: 'normal', defaultCombo: 'Cmd+T' },
   { id: 'editUrl', label: 'Command Bar (Edit URL)', group: 'normal', defaultCombo: 'Cmd+L' },
   { id: 'closeTab', label: 'Close Active Tab', group: 'normal', defaultCombo: 'Cmd+W' },

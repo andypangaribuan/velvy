@@ -61,7 +61,7 @@ When verifying changes (or running automated Electron smoke/E2E tests):
 2. **macOS Headless/Background Focus Caveat**: When Electron is launched from a CLI runner without becoming macOS's key window, `webContents.isFocused()` can return `false` even though focus switched properly inside the window. Track focus transitions via `app.on('web-contents-created', (_, wc) => wc.on('focus', ...))` instead of polling `isFocused()`.
 3. **E2E Window-Close Test**: If testing `win.close()` + `sessionRestore` persistence in an Electron script, attach `app.on('window-all-closed', (e) => e.preventDefault())` so the harness stays alive long enough to inspect `~/.config/velvy/config.json` and exit cleanly.
 4. **Dark & Light Visual QA**: Verify both `theme: 'dark'` and `theme: 'light'` via `shellView.webContents.capturePage()` and `overlayView.webContents.capturePage()` across Home/Sidebar, Settings, Command Bar, and Permission/Security modals to confirm crisp Retina text and WCAG contrast.
-5. **Packaged Bundle Checks**: After `npm run package:dir`, verify `CFBundleIdentifier === studio.supervise.velvy`, `CFBundleName === Velvy`, unpacked extension `dist/` directories under `Contents/Resources/app.asar.unpacked/`, fresh-install `config.json` (`0o600`, `theme: "dark"`, `appIcon: "warm-sunset"`, empty `pinned: []`), and zero stderr JS errors.
+5. **Packaged Bundle Checks**: After `npm run package:dir`, verify `CFBundleIdentifier === studio.supervise.velvy`, `CFBundleName === Velvy`, unpacked extension `dist/` directories under `Contents/Resources/app.asar.unpacked/`, fresh-install `config.json` (`0o600`, `theme: "dark"`, `appIcon: "warm-sunset"`, `windowBezel: true`, empty `pinned: []`), and zero stderr JS errors.
 
 ---
 

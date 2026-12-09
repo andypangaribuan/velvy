@@ -1,32 +1,41 @@
-import { app, Menu, nativeTheme, type MenuItemConstructorOptions } from 'electron';
-import { BrowserController } from './browser-controller';
-import { applyMacDockIcon } from './app-icon';
-import { ConfigStore } from './config-store';
+import { app, Menu, type MenuItemConstructorOptions } from 'electron';
 import { registerIpcHandlers } from './ipc-handlers';
+import { WindowManager } from './window-manager';
 
 app.setName('Velvy');
 
-let controller: BrowserController | null = null;
-let controllerReady = false;
+let windowManager: WindowManager | null = null;
+let managerReady = false;
 const pendingExternalUrls: string[] = [];
 
 function handleIncomingExternalUrl(url: string): void {
   const clean = url.trim();
   if (!/^https?:\/\//i.test(clean)) return;
-  if (controller && controllerReady) {
-    if (controller.win.isDestroyed()) return;
-    if (controller.win.isMinimized()) controller.win.restore();
-    controller.win.show();
-    controller.win.focus();
-    void controller.openExternalUrl(clean);
+  if (windowManager && managerReady) {
+    const target = windowManager.getActiveController({ normalOnly: true });
+    if (target && !target.win.isDestroyed()) {
+      if (target.win.isMinimized()) target.win.restore();
+      target.win.show();
+      target.win.focus();
+      void target.openExternalUrl(clean);
+    } else {
+      void windowManager.createWindow({ isPrivate: false, initialUrl: clean });
+    }
   } else {
     pendingExternalUrls.push(clean);
   }
 }
 
-function installMinimalMacMenu(ctrl: BrowserController): void {
+function installMinimalMacMenu(wm: WindowManager): void {
+  const withActive = (fn: (ctrl: NonNullable<ReturnType<WindowManager['getActiveController']>>) => void): void => {
+    const active = wm.getActiveController();
+    if (active && !active.win.isDestroyed()) {
+      fn(active);
+    }
+  };
+
   // Keep accelerators minimal so ShortcutManager (before-input-event) controls
-  // Cmd+W, Cmd+P, Cmd+F, Cmd+R, Cmd+L cleanly for code-server App Passthrough Mode!
+  // Cmd+W, Cmd+P, Cmd+F, Cmd+R, Cmd+L, Cmd+N, Cmd+Y cleanly for code-server App Passthrough Mode!
   const template: MenuItemConstructorOptions[] = [
     {
       label: 'Velvy',
@@ -35,19 +44,22 @@ function installMinimalMacMenu(ctrl: BrowserController): void {
         { type: 'separator' },
         {
           label: 'Settings…',
-          click: () => ctrl.setOverlay({ type: 'settings' })
+          click: () => withActive((c) => c.setOverlay({ type: 'settings' }))
         },
         {
           label: 'Extensions…',
-          click: () => ctrl.setOverlay({ type: 'extensions' })
+          click: () =>
+            withActive((c) => {
+              if (!c.isPrivateWindow) c.setOverlay({ type: 'extensions' });
+            })
         },
         {
           label: 'Keyboard Shortcuts',
-          click: () => ctrl.setOverlay({ type: 'shortcuts' })
+          click: () => withActive((c) => c.setOverlay({ type: 'shortcuts' }))
         },
         {
           label: 'Open ~/.config/velvy/config.json',
-          click: () => ctrl.openConfigFile()
+          click: () => withActive((c) => c.openConfigFile())
         },
         { type: 'separator' },
         { role: 'services' },
@@ -57,6 +69,48 @@ function installMinimalMacMenu(ctrl: BrowserController): void {
         { role: 'unhide' },
         { type: 'separator' },
         { role: 'quit' }
+      ]
+    },
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'New Window (⌘N)',
+          click: () =>
+            void wm.createWindow({
+              isPrivate: false,
+              offsetFrom: wm.getActiveController()?.win
+            })
+        },
+        {
+          label: 'New Private Window (⌘⇧N)',
+          click: () =>
+            void wm.createWindow({
+              isPrivate: true,
+              offsetFrom: wm.getActiveController()?.win
+            })
+        },
+        { type: 'separator' },
+        {
+          label: 'Command Bar (⌘T)',
+          click: () =>
+            withActive((c) =>
+              c.setOverlay({ type: 'command-bar', initialQuery: '', target: 'new-tab' })
+            )
+        },
+        {
+          label: 'Reopen Closed Tab (⌘⇧T)',
+          click: () => withActive((c) => void c.reopenClosedTab())
+        },
+        { type: 'separator' },
+        {
+          label: 'Print…',
+          click: () => withActive((c) => c.printPage())
+        },
+        {
+          label: 'Save Page as PDF…',
+          click: () => withActive((c) => void c.savePageAsPdf())
+        }
       ]
     },
     {
@@ -76,16 +130,24 @@ function installMinimalMacMenu(ctrl: BrowserController): void {
     {
       label: 'View',
       submenu: [
-        { label: 'Toggle Sidebar (⌘.)', click: () => ctrl.toggleSidebar() },
-        {
-          label: 'Command Bar',
-          click: () => ctrl.setOverlay({ type: 'command-bar', initialQuery: '', target: 'new-tab' })
-        },
-        { label: 'Reopen Closed Tab', click: () => void ctrl.reopenClosedTab() },
-        { label: 'Print…', click: () => ctrl.printPage() },
-        { label: 'Toggle DevTools', click: () => ctrl.openDevTools() },
+        { label: 'Toggle Sidebar (⌘.)', click: () => withActive((c) => c.toggleSidebar()) },
+        { label: 'Toggle DevTools (⌘⌥I)', click: () => withActive((c) => c.openDevTools()) },
         { type: 'separator' },
         { role: 'togglefullscreen' }
+      ]
+    },
+    {
+      label: 'History',
+      submenu: [
+        {
+          label: 'Show Browsing History (⌘Y)',
+          click: () => withActive((c) => c.setOverlay({ type: 'history' }))
+        },
+        { type: 'separator' },
+        {
+          label: 'Reopen Last Closed Tab',
+          click: () => withActive((c) => void c.reopenClosedTab())
+        }
       ]
     },
     {
@@ -119,10 +181,13 @@ if (!gotLock) {
       handleIncomingExternalUrl(incomingUrl);
       return;
     }
-    if (controller && !controller.win.isDestroyed()) {
-      if (controller.win.isMinimized()) controller.win.restore();
-      controller.win.show();
-      controller.win.focus();
+    const active = windowManager?.getActiveController();
+    if (active && !active.win.isDestroyed()) {
+      if (active.win.isMinimized()) active.win.restore();
+      active.win.show();
+      active.win.focus();
+    } else if (windowManager && managerReady) {
+      void windowManager.createWindow({ isPrivate: false });
     }
   });
 
@@ -134,31 +199,31 @@ if (!gotLock) {
   });
 
   app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-    if (!controller) {
+    if (!windowManager) {
       callback(false);
       return;
     }
-    controller.certManager.handleCertificateError(event, url, error, certificate, callback, webContents);
+    windowManager.handleCertificateError(event, webContents, url, error, certificate, callback);
   });
 
   app.on('login', (event, webContents, request, authInfo, callback) => {
-    if (!controller) {
+    if (!windowManager) {
       callback();
       return;
     }
-    controller.certManager.handleBasicAuth(event, request.url, authInfo, callback, webContents);
+    windowManager.handleBasicAuth(event, webContents, request, authInfo, callback);
   });
 
   app.whenReady().then(async () => {
-    const configStore = new ConfigStore();
-    nativeTheme.themeSource = configStore.get().theme;
-    applyMacDockIcon(configStore.get().appIcon);
-    controller = new BrowserController(configStore);
-    registerIpcHandlers(controller);
-    installMinimalMacMenu(controller);
-    await controller.init();
-    if (controller.win.isDestroyed()) return;
-    controllerReady = true;
+    windowManager = new WindowManager();
+    registerIpcHandlers(windowManager);
+    installMinimalMacMenu(windowManager);
+    const primary = await windowManager.createWindow({
+      isPrivate: false,
+      restoreSession: true
+    });
+    if (primary.win.isDestroyed()) return;
+    managerReady = true;
 
     // Drain any URLs passed via macOS open-url or launch argv before init finished
     const argvUrl = process.argv.find((arg) => /^https?:\/\//i.test(arg));
@@ -166,20 +231,24 @@ if (!gotLock) {
     while (pendingExternalUrls.length > 0) {
       const nextUrl = pendingExternalUrls.shift();
       if (nextUrl) {
-        void controller.openExternalUrl(nextUrl);
+        void primary.openExternalUrl(nextUrl);
       }
     }
 
     app.on('activate', () => {
-      if (controller && !controller.win.isDestroyed()) {
-        controller.win.show();
-        controller.win.focus();
+      if (!windowManager) return;
+      const active = windowManager.getActiveController();
+      if (active && !active.win.isDestroyed()) {
+        active.win.show();
+        active.win.focus();
+      } else {
+        void windowManager.createWindow({ isPrivate: false, restoreSession: true });
       }
     });
   });
 
   app.on('before-quit', () => {
-    controller?.persistSessionNow();
+    windowManager?.flushBeforeQuit();
   });
 
   app.on('window-all-closed', () => {

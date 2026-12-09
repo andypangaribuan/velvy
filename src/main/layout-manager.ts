@@ -1,12 +1,18 @@
 import type { BaseWindow, Rectangle, WebContentsView } from 'electron';
-import { computeGlanceFrame, GLANCE_INSET } from '@shared/layout';
+import {
+  computeGlanceFrame,
+  getWindowFrameInsets,
+  GLANCE_INSET,
+  SPLIT_GAP
+} from '@shared/layout';
 import type { GlanceBounds } from '@shared/types';
 
-export const FRAME_PADDING = 0;
-export const SPLIT_GAP = 4;
-export const SIDEBAR_HANDLE_GAP = 0;
+export { SPLIT_GAP };
 
 export interface LayoutState {
+  windowBezel: boolean;
+  windowBezelWidth: number;
+  windowOuterCornerRadius: number;
   sidebarCollapsed: boolean;
   sidebarPeeking: boolean;
   sidebarWidth: number;
@@ -26,6 +32,8 @@ export class LayoutManager {
   private mountedViews = new Set<WebContentsView>();
   private mountedGlanceView: WebContentsView | null = null;
   private lastWindowButtonsVisible: boolean | null = null;
+  private lastContentBorderRadius: number | null = null;
+  private lastOverlayBorderRadius: number | null = null;
 
   constructor(
     private win: BaseWindow,
@@ -44,7 +52,7 @@ export class LayoutManager {
     if (this.win.isDestroyed()) return;
     if (this.mountedViews.has(view)) return;
     this.mountedViews.add(view);
-    view.setBorderRadius(0);
+    view.setBorderRadius(this.lastContentBorderRadius ?? 0);
     view.setVisible(false);
     this.win.contentView.addChildView(view);
     // Keep overlayView (and active glanceView, if any) above tab content views
@@ -106,17 +114,28 @@ export class LayoutManager {
     this.layout(state);
   }
 
+  private setOverlayBorderRadius(radius: number): void {
+    if (this.lastOverlayBorderRadius === radius) return;
+    this.lastOverlayBorderRadius = radius;
+    this.overlayView.setBorderRadius(radius);
+  }
+
   getContentAreaBounds(state: LayoutState): Rectangle {
     if (this.win.isDestroyed()) {
       return { x: 0, y: 0, width: 0, height: 0 };
     }
     const [winWidth, winHeight] = this.win.getContentSize();
+    const insets = getWindowFrameInsets(
+      state.windowBezel,
+      state.windowOuterCornerRadius,
+      state.windowBezelWidth
+    );
     const offset = Math.max(0, Math.round(state.sidebarOffset));
 
-    const x = offset > 0 ? offset + SIDEBAR_HANDLE_GAP : FRAME_PADDING;
-    const y = FRAME_PADDING;
-    const width = Math.max(120, winWidth - x - FRAME_PADDING);
-    const height = Math.max(120, winHeight - y - FRAME_PADDING);
+    const x = offset + insets.left;
+    const y = insets.top;
+    const width = Math.max(120, winWidth - x - insets.right);
+    const height = Math.max(120, winHeight - y - insets.bottom);
 
     return { x, y, width, height };
   }
@@ -144,11 +163,28 @@ export class LayoutManager {
       this.win.setWindowButtonVisibility(buttonsVisible);
     }
 
+    const insets = getWindowFrameInsets(
+      state.windowBezel,
+      state.windowOuterCornerRadius,
+      state.windowBezelWidth
+    );
+
+    // Keep rounded viewport corners synced across all mounted content views when bezel mode toggles
+    if (this.lastContentBorderRadius !== insets.borderRadius) {
+      this.lastContentBorderRadius = insets.borderRadius;
+      for (const view of this.mountedViews) {
+        if (view !== state.htmlFullScreenView) {
+          view.setBorderRadius(insets.borderRadius);
+        }
+      }
+    }
+
     // Layer 1: Shell fills full window
     this.shellView.setBounds({ x: 0, y: 0, width: winWidth, height: winHeight });
 
     // Layer 2: Active Content View(s) (or single true fullscreen HTML5 video/element)
     if (state.htmlFullScreenView && state.htmlFullScreenView !== state.glanceView) {
+      state.htmlFullScreenView.setBorderRadius(0);
       state.htmlFullScreenView.setBounds({ x: 0, y: 0, width: winWidth, height: winHeight });
     } else {
       const content = this.getContentAreaBounds(state);
@@ -157,12 +193,14 @@ export class LayoutManager {
         const leftWidth = Math.max(120, Math.round((content.width - SPLIT_GAP) * clampedRatio));
         const rightWidth = Math.max(120, content.width - SPLIT_GAP - leftWidth);
 
+        this.leftView.setBorderRadius(insets.borderRadius);
         this.leftView.setBounds({
           x: content.x,
           y: content.y,
           width: leftWidth,
           height: content.height
         });
+        this.rightView.setBorderRadius(insets.borderRadius);
         this.rightView.setBounds({
           x: content.x + leftWidth + SPLIT_GAP,
           y: content.y,
@@ -170,8 +208,10 @@ export class LayoutManager {
           height: content.height
         });
       } else if (this.leftView) {
+        this.leftView.setBorderRadius(insets.borderRadius);
         this.leftView.setBounds(content);
       } else if (this.rightView) {
+        this.rightView.setBorderRadius(insets.borderRadius);
         this.rightView.setBounds(content);
       }
     }
@@ -193,6 +233,7 @@ export class LayoutManager {
         glanceView.setBounds({ x: 0, y: 0, width: winWidth, height: winHeight });
         glanceView.setVisible(true);
         if (modalAboveFullscreen) {
+          this.setOverlayBorderRadius(0);
           this.overlayView.setBounds({ x: 0, y: 0, width: winWidth, height: winHeight });
           this.overlayView.setVisible(true);
           this.win.contentView.addChildView(glanceView);
@@ -216,9 +257,10 @@ export class LayoutManager {
       // When a modal overlay (Command Bar, Settings, Cert/Auth/Permission, Find) or resize drag
       // is active, overlayView covers the full window ABOVE glanceView.
       // During normal Glance viewing, overlayView covers ONLY the content area (right of the sidebar)
-      // so the sidebar stays bright, uncovered, and fully interactive (including Hover-to-Peek)!
+      // so the sidebar and top bezel stay bright, uncovered, and fully interactive (including drag & Hover-to-Peek)!
       const modalAboveGlance = state.overlayVisible || state.draggingResize;
 
+      this.setOverlayBorderRadius(modalAboveGlance ? 0 : insets.borderRadius);
       this.overlayView.setBounds(
         modalAboveGlance ? { x: 0, y: 0, width: winWidth, height: winHeight } : content
       );
@@ -239,6 +281,7 @@ export class LayoutManager {
 
     if (needOverlay) {
       // Ensure overlay stays top-most above all content views
+      this.setOverlayBorderRadius(0);
       this.win.contentView.addChildView(this.overlayView);
       this.overlayView.setBounds({ x: 0, y: 0, width: winWidth, height: winHeight });
       this.overlayView.setVisible(true);

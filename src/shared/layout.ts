@@ -1,7 +1,75 @@
-import type { GlanceBounds } from './types';
+import {
+  DEFAULT_WINDOW_BEZEL_WIDTH,
+  MAX_WINDOW_BEZEL_WIDTH,
+  MIN_WINDOW_BEZEL_WIDTH,
+  type GlanceBounds
+} from './types';
+
+export { DEFAULT_WINDOW_BEZEL_WIDTH, MAX_WINDOW_BEZEL_WIDTH, MIN_WINDOW_BEZEL_WIDTH };
 
 export const GLANCE_HEADER_HEIGHT = 40;
 export const GLANCE_INSET = 4;
+
+export const WINDOW_BEZEL_WIDTH = DEFAULT_WINDOW_BEZEL_WIDTH;
+export const WINDOW_BEZEL_TOP = WINDOW_BEZEL_WIDTH;
+export const WINDOW_BEZEL_SIDE = WINDOW_BEZEL_WIDTH;
+export const WINDOW_BEZEL_BOTTOM = WINDOW_BEZEL_WIDTH;
+export const MACOS_WINDOW_OUTER_RADIUS = 16; // macOS 26+ (Tahoe/27) native NSWindow corner radius
+export const MACOS_LEGACY_WINDOW_OUTER_RADIUS = 12; // macOS 13–15 (Ventura–Sequoia)
+export const WINDOW_BEZEL_MIN_INNER_RADIUS = 4;
+export const SPLIT_GAP = 4;
+
+export interface WindowFrameInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+  borderRadius: number;
+}
+
+export function clampWindowBezelWidth(width: number): number {
+  if (typeof width !== 'number' || !Number.isFinite(width)) {
+    return DEFAULT_WINDOW_BEZEL_WIDTH;
+  }
+  return Math.max(MIN_WINDOW_BEZEL_WIDTH, Math.min(MAX_WINDOW_BEZEL_WIDTH, Math.round(width)));
+}
+
+/**
+ * Apple HIG concentric corner radius principle:
+ *   innerRadius = outerRadius - bezelInset
+ * Keeps the bezel thickness mathematically uniform around every 90° window corner
+ * (sharing the exact center of curvature with the native macOS NSWindow).
+ */
+export function computeConcentricRadius(
+  outerRadius: number,
+  inset: number,
+  minRadius = WINDOW_BEZEL_MIN_INNER_RADIUS
+): number {
+  return Math.max(minRadius, Math.round(outerRadius - inset));
+}
+
+/**
+ * Shared frame geometry for Velvy's configurable Window Bezel ("With Bezel" vs "Bezel-less").
+ * Used identically by LayoutManager (Main Process), ShellApp, and OverlayApp so native
+ * WebContentsViews, CSS frame chrome, and Split View drag math stay pixel-aligned.
+ */
+export function getWindowFrameInsets(
+  windowBezel: boolean,
+  outerCornerRadius = MACOS_WINDOW_OUTER_RADIUS,
+  bezelWidth = DEFAULT_WINDOW_BEZEL_WIDTH
+): WindowFrameInsets {
+  if (!windowBezel) {
+    return { top: 0, right: 0, bottom: 0, left: 0, borderRadius: 0 };
+  }
+  const width = clampWindowBezelWidth(bezelWidth);
+  return {
+    top: width,
+    right: width,
+    bottom: width,
+    left: width,
+    borderRadius: computeConcentricRadius(outerCornerRadius, width)
+  };
+}
 
 /**
  * Deterministic pixel frame for the floating Glance card inside the content area.

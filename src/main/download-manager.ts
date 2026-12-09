@@ -50,13 +50,39 @@ export class DownloadManager {
   private reservedPaths = new Set<string>();
   private downloads = new Map<
     string,
-    { info: DownloadItemInfo; item: DownloadItem | null; isActive: boolean }
+    {
+      info: DownloadItemInfo;
+      item: DownloadItem | null;
+      isActive: boolean;
+      privateWindowId: string | null;
+    }
   >();
 
-  constructor(private onChanged: () => void) {}
+  constructor(
+    private onChanged: () => void,
+    private getDownloadSettings: () => { downloadDir: string; askWhereToSave: boolean } = () => ({
+      downloadDir: '',
+      askWhereToSave: false
+    })
+  ) {}
 
-  private resolveUniqueDownloadPath(filename: string): string {
-    const downloadsDir = path.resolve(app.getPath('downloads'));
+  resolveBaseDownloadDir(): string {
+    const configured = this.getDownloadSettings().downloadDir?.trim();
+    if (configured) {
+      try {
+        const resolved = path.resolve(configured);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          return resolved;
+        }
+      } catch {
+        // fallback to system Downloads directory
+      }
+    }
+    return path.resolve(app.getPath('downloads'));
+  }
+
+  private resolveUniqueDownloadPath(filename: string, reserve: boolean): string {
+    const downloadsDir = this.resolveBaseDownloadDir();
     const safeName = sanitizeDownloadFilename(filename);
     const ext = path.extname(safeName);
     const stem = ext ? safeName.slice(0, -ext.length) : safeName;
@@ -72,7 +98,9 @@ export class DownloadManager {
       candidate = path.join(downloadsDir, `${stem} (${counter})${ext}`);
       counter += 1;
     }
-    this.reservedPaths.add(candidate);
+    if (reserve) {
+      this.reservedPaths.add(candidate);
+    }
     return candidate;
   }
 
@@ -92,35 +120,50 @@ export class DownloadManager {
     }
   }
 
-  attachSession(ses: Session): void {
+  attachSession(ses: Session, opts?: { privateWindowId?: string }): void {
     if (this.attachedSessions.has(ses)) return;
     this.attachedSessions.add(ses);
+    const privateWindowId = opts?.privateWindowId ?? null;
 
     ses.on('will-download', (_event, item) => {
-      // Save directly to ~/Downloads (auto-deduplicated like Chrome/Arc) without blocking Save-As modal
-      const targetPath = this.resolveUniqueDownloadPath(item.getFilename());
-      item.setSavePath(targetPath);
+      const { askWhereToSave } = this.getDownloadSettings();
+      const targetPath = this.resolveUniqueDownloadPath(item.getFilename(), !askWhereToSave);
+
+      if (askWhereToSave) {
+        // Show native macOS Save As dialog pre-filled with our sanitized filename & configured folder
+        item.setSaveDialogOptions({
+          title: 'Save File As',
+          defaultPath: targetPath
+        });
+      } else {
+        // Save directly to configured download folder (auto-deduplicated like Chrome/Arc)
+        item.setSavePath(targetPath);
+      }
 
       const id = crypto.randomUUID();
       const info: DownloadItemInfo = {
         id,
         filename: path.basename(targetPath),
         url: item.getURL(),
-        savePath: targetPath,
+        savePath: askWhereToSave ? '' : targetPath,
         totalBytes: item.getTotalBytes(),
         receivedBytes: item.getReceivedBytes(),
         state: 'progressing',
         startedAt: Date.now()
       };
 
-      this.downloads.set(id, { info, item, isActive: true });
+      this.downloads.set(id, { info, item, isActive: true, privateWindowId });
       this.pruneCompletedDownloads();
       this.onChanged();
 
       item.on('updated', (_e, state) => {
         const entry = this.downloads.get(id);
         if (!entry) return;
-        entry.info.savePath = item.getSavePath() || targetPath;
+        const actualPath = item.getSavePath() || entry.info.savePath || targetPath;
+        entry.info.savePath = actualPath;
+        if (actualPath) {
+          entry.info.filename = path.basename(actualPath);
+        }
         entry.info.totalBytes = item.getTotalBytes();
         entry.info.receivedBytes = item.getReceivedBytes();
         entry.info.state = state === 'interrupted' ? 'interrupted' : 'progressing';
@@ -128,12 +171,18 @@ export class DownloadManager {
       });
 
       item.once('done', (_e, state) => {
-        this.reservedPaths.delete(targetPath);
+        if (!askWhereToSave) {
+          this.reservedPaths.delete(targetPath);
+        }
         const entry = this.downloads.get(id);
         if (!entry) return;
         entry.isActive = false;
         entry.item = null;
-        entry.info.savePath = item.getSavePath() || targetPath;
+        const actualPath = item.getSavePath() || entry.info.savePath || targetPath;
+        entry.info.savePath = actualPath;
+        if (actualPath) {
+          entry.info.filename = path.basename(actualPath);
+        }
         entry.info.receivedBytes = item.getReceivedBytes();
         entry.info.totalBytes = item.getTotalBytes() || item.getReceivedBytes();
         entry.info.state =
@@ -148,30 +197,36 @@ export class DownloadManager {
     });
   }
 
-  list(): DownloadItemInfo[] {
+  list(privateWindowId: string | null = null): DownloadItemInfo[] {
     return Array.from(this.downloads.values())
+      .filter((d) => d.privateWindowId === privateWindowId)
       .map((d) => ({ ...d.info }))
       .sort((a, b) => b.startedAt - a.startedAt)
       .slice(0, 30);
   }
 
-  open(id: string): void {
+  open(id: string, privateWindowId: string | null = null): void {
     const entry = this.downloads.get(id);
-    if (entry && entry.info.state === 'completed' && entry.info.savePath) {
+    if (
+      entry &&
+      entry.privateWindowId === privateWindowId &&
+      entry.info.state === 'completed' &&
+      entry.info.savePath
+    ) {
       void shell.openPath(entry.info.savePath);
     }
   }
 
-  reveal(id: string): void {
+  reveal(id: string, privateWindowId: string | null = null): void {
     const entry = this.downloads.get(id);
-    if (entry?.info.savePath) {
+    if (entry && entry.privateWindowId === privateWindowId && entry.info.savePath) {
       shell.showItemInFolder(entry.info.savePath);
     }
   }
 
-  cancel(id: string): void {
+  cancel(id: string, privateWindowId: string | null = null): void {
     const entry = this.downloads.get(id);
-    if (entry && entry.isActive && entry.item) {
+    if (entry && entry.privateWindowId === privateWindowId && entry.isActive && entry.item) {
       try {
         entry.item.cancel();
       } catch {
@@ -180,12 +235,32 @@ export class DownloadManager {
     }
   }
 
-  clearCompleted(): void {
+  clearCompleted(privateWindowId: string | null = null): void {
     for (const [id, entry] of this.downloads) {
-      if (!entry.isActive) {
+      if (!entry.isActive && entry.privateWindowId === privateWindowId) {
         this.downloads.delete(id);
       }
     }
     this.onChanged();
+  }
+
+  clearForPrivateWindow(windowId: string): void {
+    let changed = false;
+    for (const [id, entry] of this.downloads) {
+      if (entry.privateWindowId === windowId) {
+        if (entry.isActive && entry.item) {
+          try {
+            entry.item.cancel();
+          } catch {
+            // ignore
+          }
+        }
+        this.downloads.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.onChanged();
+    }
   }
 }

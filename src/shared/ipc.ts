@@ -3,6 +3,24 @@ export const IPC = {
   GET_SNAPSHOT: 'velvy:get-snapshot',
   SNAPSHOT_UPDATED: 'velvy:snapshot-updated',
 
+  // Windows & Private Browsing
+  NEW_WINDOW: 'velvy:new-window',
+  NEW_PRIVATE_WINDOW: 'velvy:new-private-window',
+
+  // Browsing History
+  GET_HISTORY: 'velvy:get-history',
+  DELETE_HISTORY_ENTRY: 'velvy:delete-history-entry',
+  CLEAR_HISTORY: 'velvy:clear-history',
+
+  // Import & Export
+  IMPORT_BOOKMARKS_HTML: 'velvy:import-bookmarks-html',
+  EXPORT_BOOKMARKS_HTML: 'velvy:export-bookmarks-html',
+  IMPORT_PASSWORDS_CSV: 'velvy:import-passwords-csv',
+  EXPORT_PASSWORDS_CSV: 'velvy:export-passwords-csv',
+
+  // Search Suggestions
+  FETCH_SEARCH_SUGGESTIONS: 'velvy:fetch-search-suggestions',
+
   // Tabs & navigation
   OPEN_URL: 'velvy:open-url',
   ACTIVATE_TAB: 'velvy:activate-tab',
@@ -119,6 +137,7 @@ export const IPC = {
   REVEAL_DOWNLOAD: 'velvy:reveal-download',
   CANCEL_DOWNLOAD: 'velvy:cancel-download',
   CLEAR_DOWNLOADS: 'velvy:clear-downloads',
+  CHOOSE_DOWNLOAD_DIR: 'velvy:choose-download-dir',
 
   // Extensions
   INSTALL_EXTENSION_ID: 'velvy:install-extension-id',

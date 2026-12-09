@@ -42,6 +42,9 @@ export const ShortcutsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snapsh
       formatShortcutDisplay(s.ideEditUrl)
     ],
     ['Close Active Tab', formatShortcutDisplay(s.closeTab), formatShortcutDisplay(s.ideCloseTab)],
+    ['New Browser Window', formatShortcutDisplay(s.newWindow), 'File → New Window'],
+    ['New Private Window', formatShortcutDisplay(s.newPrivateWindow), 'File → New Private Window'],
+    ['Browsing History', formatShortcutDisplay(s.openHistory), 'History → Show History'],
     ['Reopen Closed Tab', formatShortcutDisplay(s.reopenClosedTab), '— (passed to app)'],
     ['Mute / Unmute Tab', formatShortcutDisplay(s.toggleMuteTab), '— (passed to app)'],
     ['Print Page', formatShortcutDisplay(s.printPage), '— (passed to app)'],
@@ -171,7 +174,8 @@ export const FavoriteEditorModal: React.FC<{
   const [url, setUrl] = useState(existing?.url || state.initialUrl || 'http://localhost:8080');
   const [customIcon, setCustomIcon] = useState(existing?.customIcon || '');
   const [appMode, setAppMode] = useState(existing?.appMode ?? false);
-  const [keepAlive, setKeepAlive] = useState(existing?.keepAlive ?? true);
+  const [keepAlive] = useState(existing?.keepAlive ?? true);
+  const [preventAutoSleep, setPreventAutoSleep] = useState(existing?.preventAutoSleep ?? false);
 
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
@@ -183,7 +187,8 @@ export const FavoriteEditorModal: React.FC<{
       url: url.trim(),
       customIcon: customIcon.trim() || undefined,
       appMode,
-      keepAlive
+      keepAlive,
+      preventAutoSleep
     });
   };
 
@@ -261,14 +266,21 @@ export const FavoriteEditorModal: React.FC<{
             </span>
           </label>
 
-          <label className="flex items-center gap-2 text-white/80 cursor-pointer">
+          <label className="flex items-start gap-2 text-white/80 cursor-pointer">
             <input
               type="checkbox"
-              checked={keepAlive}
-              onChange={(e) => setKeepAlive(e.target.checked)}
-              className="accent-indigo-500"
+              checked={preventAutoSleep}
+              onChange={(e) => setPreventAutoSleep(e.target.checked)}
+              className="accent-indigo-500 mt-0.5"
             />
-            <span>Keep alive in background (preserve WebSockets & terminals)</span>
+            <span>
+              <span>Prevent Auto-Sleep (preserve WebSockets &amp; terminals)</span>
+              {!snapshot.config.autoSleepFavorites && (
+                <span className="block text-[10px] text-white/45 mt-0.5">
+                  All Favorites currently prevent auto-sleep in Settings.
+                </span>
+              )}
+            </span>
           </label>
 
           <div className="flex items-center justify-between pt-3">

@@ -7,7 +7,8 @@ export interface FavoriteApp {
   iconUrl?: string;
   customIcon?: string; // emoji or short label fallback
   appMode: boolean; // IDE/App shortcut passthrough (ideal for code-server)
-  keepAlive: boolean; // never auto-sleep background tab
+  keepAlive: boolean; // legacy background keep-alive flag
+  preventAutoSleep?: boolean; // per-item override when global autoSleepFavorites is enabled
 }
 
 export interface PinnedTabEntry {
@@ -18,6 +19,7 @@ export interface PinnedTabEntry {
   url: string;
   iconUrl?: string;
   appMode?: boolean;
+  preventAutoSleep?: boolean; // per-item override when global autoSleepPinned is enabled
 }
 
 export interface PinnedFolderEntry {
@@ -163,18 +165,68 @@ export const THEME_MODES = ['dark', 'light', 'system'] as const;
 export type ThemeMode = (typeof THEME_MODES)[number];
 export type ResolvedTheme = 'dark' | 'light';
 export const DEFAULT_THEME_MODE: ThemeMode = 'dark';
+export const DEFAULT_WINDOW_BEZEL = true;
+export const MIN_WINDOW_BEZEL_WIDTH = 2;
+export const MAX_WINDOW_BEZEL_WIDTH = 10;
+export const DEFAULT_WINDOW_BEZEL_WIDTH = 6;
+export const DEFAULT_SHOW_SCROLLBARS = true;
+export const DEFAULT_DOWNLOAD_DIR = '';
+export const DEFAULT_ASK_WHERE_TO_SAVE = false;
+export const DEFAULT_SEARCH_SUGGESTIONS_ENABLED = true;
+
+export interface HistoryEntry {
+  id: string;
+  url: string;
+  title: string;
+  favicon?: string;
+  spaceId: string;
+  visitedAt: string;
+}
+
+export type HistoryClearRange = 'hour' | 'today' | 'week' | 'all';
+
+export interface HistoryQueryResult {
+  entries: HistoryEntry[];
+  totalCount: number;
+}
+
+export interface BookmarksTransferResult {
+  ok: boolean;
+  cancelled?: boolean;
+  count?: number;
+  skipped?: number;
+  filePath?: string;
+  error?: string;
+}
+
+export interface PasswordsTransferResult {
+  ok: boolean;
+  cancelled?: boolean;
+  count?: number;
+  skipped?: number;
+  filePath?: string;
+  error?: string;
+}
 
 export interface VelvyConfig {
   schemaVersion: 1;
   activeSpaceId: string;
   appIcon: AppIconId;
   theme: ThemeMode;
+  windowBezel: boolean;
+  windowBezelWidth: number;
+  showScrollbars: boolean;
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   hoverPeekEnabled: boolean;
-  autoSleepMinutes: number; // 0 = disabled; pinned & favorite tabs never auto-sleep
+  autoSleepMinutes: number; // 0 = disabled
+  autoSleepFavorites: boolean; // false = prevent auto-sleep for Favorites (default), true = allow
+  autoSleepPinned: boolean; // false = prevent auto-sleep for Pinned pages (default), true = allow
   searchEngine: SearchEngineId;
   customSearchUrl: string;
+  searchSuggestionsEnabled: boolean;
+  downloadDir: string;
+  askWhereToSave: boolean;
   defaultAppModePatterns: string[];
   shortcuts: ShortcutOverrides;
   spaces: SpaceConfig[];
@@ -217,6 +269,7 @@ export interface TabInfo {
   isSleeping: boolean;
   appMode: boolean;
   keepAlive: boolean;
+  preventAutoSleep?: boolean;
   zoomFactor: number;
   hasPasswordForm?: boolean;
   blockedCount?: number;
@@ -351,6 +404,7 @@ export type OverlayState =
       origins: string[];
     }
   | { type: 'extensions' }
+  | { type: 'history' }
   | { type: 'settings'; initialTab?: SettingsTab }
   | { type: 'shortcuts' }
   | { type: 'favorite-editor'; spaceId: string; favoriteId?: string; initialUrl?: string; initialTitle?: string }
@@ -418,8 +472,13 @@ export interface GlanceInfo {
 }
 
 export interface BrowserSnapshot {
+  windowId: string;
+  isPrivateWindow: boolean;
+  windowCount: number;
+  defaultDownloadsDir: string;
   config: VelvyConfig;
   resolvedTheme: ResolvedTheme;
+  windowOuterCornerRadius: number;
   activeSpaceId: string;
   tabs: TabInfo[];
   activeTabId: string | null;
@@ -471,4 +530,5 @@ export interface SaveFavoriteInput {
   customIcon?: string;
   appMode: boolean;
   keepAlive: boolean;
+  preventAutoSleep?: boolean;
 }

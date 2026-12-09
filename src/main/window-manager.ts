@@ -52,6 +52,7 @@ export class WindowManager {
   private cachedIsDefaultBrowser: boolean;
   private lastPersistedSessionJson: string | null = null;
   private lastAppliedSecureDnsKey: string | null = null;
+  private secureDnsApplyError: string | null = null;
 
   constructor(configStore?: ConfigStore) {
     this.configStore = configStore ?? new ConfigStore();
@@ -361,8 +362,8 @@ export class WindowManager {
 
   applySecureDns(config: SecureDnsConfig): void {
     const resolved = resolveHostResolverConfig(config);
-    const key = `${resolved.secureDnsMode}|${resolved.secureDnsServers.join(',')}`;
-    if (key === this.lastAppliedSecureDnsKey) return;
+    const key = `${resolved.secureDnsMode}\n${resolved.secureDnsServers.join('\n')}`;
+    if (key === this.lastAppliedSecureDnsKey && !this.secureDnsApplyError) return;
     try {
       app.configureHostResolver({
         enableBuiltInResolver: resolved.enableBuiltInResolver,
@@ -370,8 +371,26 @@ export class WindowManager {
         secureDnsServers: resolved.secureDnsServers
       });
       this.lastAppliedSecureDnsKey = key;
+      this.secureDnsApplyError = null;
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Host resolver rejected DoH configuration';
       console.error('[velvy] Failed to configure Secure DNS host resolver:', err);
+      this.secureDnsApplyError = msg;
+      // Recover explicitly to automatic OS default so Chromium never stays stuck on a stale provider
+      if (resolved.secureDnsMode === 'secure') {
+        try {
+          app.configureHostResolver({
+            enableBuiltInResolver: true,
+            secureDnsMode: 'automatic',
+            secureDnsServers: []
+          });
+          this.lastAppliedSecureDnsKey = 'automatic\n';
+        } catch {
+          this.lastAppliedSecureDnsKey = null;
+        }
+      } else {
+        this.lastAppliedSecureDnsKey = null;
+      }
     }
   }
 
@@ -387,6 +406,7 @@ export class WindowManager {
       getCachedIsDefaultBrowser: () => this.cachedIsDefaultBrowser,
       refreshDefaultBrowserStatus: () => this.refreshDefaultBrowserStatus(),
       applySecureDns: (config) => this.applySecureDns(config),
+      getSecureDnsApplyError: () => this.secureDnsApplyError,
       configureSession: (ses, opts) => this.configureSession(ses, opts),
       teardownPrivateSession: (ses) => this.teardownPrivateSession(ses),
       createWindow: (opts) => this.createWindow(opts),

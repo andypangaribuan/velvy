@@ -58,6 +58,7 @@ import {
 } from '@shared/types';
 import {
   getSecureDnsProvider,
+  MAX_CUSTOM_DOH_TEMPLATES,
   parseCustomDohTemplates,
   resolveHostResolverConfig,
   SECURE_DNS_PROVIDERS
@@ -2875,23 +2876,44 @@ export const SettingsModal: React.FC<{
                   const dnsEnabled = persistedSecureDns.mode !== 'off';
                   const selectedProvider = getSecureDnsProvider(persistedSecureDns.provider);
                   const resolvedDns = resolveHostResolverConfig(persistedSecureDns);
+                  const runtimeApplyError = snapshot.secureDnsApplyError ?? null;
+                  const effectiveFallback =
+                    resolvedDns.fallbackToAutomatic || Boolean(runtimeApplyError);
                   const draftParsed = parseCustomDohTemplates(customDnsDraft);
                   const customDraftTrimmed = customDnsDraft.trim();
-                  const customDraftDirty =
-                    customDraftTrimmed !== persistedSecureDns.customTemplates.trim();
+                  const persistedCustomTrimmed = persistedSecureDns.customTemplates.trim();
+                  const customDraftDirty = customDraftTrimmed !== persistedCustomTrimmed;
+                  const customDraftOverflow =
+                    persistedSecureDns.provider === 'custom' && draftParsed.overflowCount > 0;
                   const customDraftInvalid =
                     persistedSecureDns.provider === 'custom' &&
                     customDraftTrimmed.length > 0 &&
                     draftParsed.invalid.length > 0;
+                  const canClearCustomDns =
+                    customDraftTrimmed.length === 0 && persistedCustomTrimmed.length > 0;
                   const canApplyCustomDns =
                     customDraftTrimmed.length > 0 &&
                     draftParsed.valid.length > 0 &&
-                    draftParsed.invalid.length === 0;
+                    draftParsed.invalid.length === 0 &&
+                    draftParsed.overflowCount === 0;
+                  const canSubmitCustomDns = canClearCustomDns || (canApplyCustomDns && customDraftDirty);
 
                   const applyCustomDnsTemplates = (): void => {
+                    if (canClearCustomDns) {
+                      setCustomDnsDraft('');
+                      void window.velvy.updateSettings({
+                        secureDns: {
+                          mode: 'secure',
+                          provider: 'custom',
+                          customTemplates: ''
+                        }
+                      });
+                      return;
+                    }
                     if (!canApplyCustomDns) return;
                     const normalizedTemplates = draftParsed.valid.join(' ');
                     setCustomDnsDraft(normalizedTemplates);
+                    if (normalizedTemplates === persistedCustomTrimmed) return;
                     void window.velvy.updateSettings({
                       secureDns: {
                         mode: 'secure',
@@ -2911,7 +2933,7 @@ export const SettingsModal: React.FC<{
                           label: 'OS Default (Auto DoH)',
                           cls: 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
                         }
-                      : resolvedDns.fallbackToAutomatic
+                      : effectiveFallback
                         ? {
                             label: 'Fallback: OS Default',
                             cls: 'bg-amber-500/15 border-amber-400/35 text-amber-200'
@@ -2974,17 +2996,23 @@ export const SettingsModal: React.FC<{
 
                         {/* Chrome-style mode radio choices when Secure DNS is enabled */}
                         {dnsEnabled && (
-                          <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
+                          <div
+                            role="radiogroup"
+                            aria-label="Secure DNS mode"
+                            className="pt-3 border-t border-white/[0.06] space-y-2.5"
+                          >
                             {/* Option 1: OS default (when available) */}
                             <button
                               type="button"
                               role="radio"
                               aria-checked={persistedSecureDns.mode === 'automatic'}
-                              onClick={() =>
-                                void window.velvy.updateSettings({
-                                  secureDns: { mode: 'automatic' }
-                                })
-                              }
+                              onClick={() => {
+                                if (persistedSecureDns.mode !== 'automatic') {
+                                  void window.velvy.updateSettings({
+                                    secureDns: { mode: 'automatic' }
+                                  });
+                                }
+                              }}
                               className={`w-full text-left flex items-start gap-2.5 p-2.5 rounded-lg border transition-colors ${
                                 persistedSecureDns.mode === 'automatic'
                                   ? 'bg-indigo-500/12 border-indigo-400/40'
@@ -3028,11 +3056,13 @@ export const SettingsModal: React.FC<{
                                 type="button"
                                 role="radio"
                                 aria-checked={persistedSecureDns.mode === 'secure'}
-                                onClick={() =>
-                                  void window.velvy.updateSettings({
-                                    secureDns: { mode: 'secure' }
-                                  })
-                                }
+                                onClick={() => {
+                                  if (persistedSecureDns.mode !== 'secure') {
+                                    void window.velvy.updateSettings({
+                                      secureDns: { mode: 'secure' }
+                                    });
+                                  }
+                                }}
                                 className="w-full text-left flex items-start gap-2.5 p-2.5"
                               >
                                 <span
@@ -3088,12 +3118,23 @@ export const SettingsModal: React.FC<{
                                       <div className="px-2.5 py-1.5 rounded-md bg-[var(--velvy-input)] border border-white/[0.08] font-mono text-[10px] text-white/75 truncate select-text">
                                         {selectedProvider.template}
                                       </div>
+                                      {runtimeApplyError && (
+                                        <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            Host resolver rejected endpoint ({runtimeApplyError});
+                                            using OS default.
+                                          </span>
+                                        </div>
+                                      )}
                                     </div>
                                   ) : (
                                     <div className="space-y-1.5">
                                       <div className="flex items-center gap-1.5">
                                         <input
                                           aria-label="Custom DNS-over-HTTPS template URL"
+                                          spellCheck={false}
+                                          autoComplete="off"
                                           value={customDnsDraft}
                                           onChange={(e) => setCustomDnsDraft(e.target.value)}
                                           onKeyDown={(e) => {
@@ -3103,19 +3144,19 @@ export const SettingsModal: React.FC<{
                                             }
                                           }}
                                           placeholder="https://dns.nextdns.io/your-id  or  https://dns.example.com/dns-query{?dns}"
-                                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.12] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
+                                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.12] text-white placeholder:text-white/35 font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
                                         />
                                         <button
                                           type="button"
-                                          disabled={!canApplyCustomDns || !customDraftDirty}
+                                          disabled={!canSubmitCustomDns}
                                           onClick={applyCustomDnsTemplates}
                                           className={`px-3 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition-colors ${
-                                            canApplyCustomDns && customDraftDirty
+                                            canSubmitCustomDns
                                               ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
                                               : 'bg-white/[0.06] text-white/35 cursor-not-allowed'
                                           }`}
                                         >
-                                          Apply
+                                          {canClearCustomDns ? 'Clear' : 'Apply'}
                                         </button>
                                       </div>
                                       {customDraftInvalid ? (
@@ -3123,15 +3164,41 @@ export const SettingsModal: React.FC<{
                                           <AlertTriangle className="w-3 h-3 shrink-0" />
                                           <span>
                                             Enter valid <code>https://</code> RFC 8484 DoH template
-                                            URL(s). Invalid entries safely fall back to OS default.
+                                            URL(s) without credentials or <code>#fragments</code>.
+                                          </span>
+                                        </div>
+                                      ) : customDraftOverflow ? (
+                                        <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            Maximum {MAX_CUSTOM_DOH_TEMPLATES} DoH endpoints
+                                            supported — remove extra URL(s) before applying.
+                                          </span>
+                                        </div>
+                                      ) : canClearCustomDns ? (
+                                        <div className="text-[10px] text-amber-200/85">
+                                          Click <strong>Clear</strong> or press <code>↵</code> to
+                                          clear saved custom DoH and fall back to OS default.
+                                        </div>
+                                      ) : customDraftDirty && canApplyCustomDns ? (
+                                        <div className="text-[10px] text-indigo-200/90">
+                                          Click <strong>Apply</strong> or press <code>↵</code> to
+                                          activate these DoH endpoint(s).
+                                        </div>
+                                      ) : runtimeApplyError ? (
+                                        <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            Rejected by host resolver ({runtimeApplyError}); fell
+                                            back safely to OS default.
                                           </span>
                                         </div>
                                       ) : resolvedDns.fallbackToAutomatic ? (
                                         <div className="text-[10px] text-white/50">
                                           Enter an <code>https://</code> DoH endpoint and click{' '}
                                           <strong className="text-white/75">Apply</strong> (using OS
-                                          default until configured). Multiple space-separated URLs
-                                          are supported.
+                                          default until configured). Up to {MAX_CUSTOM_DOH_TEMPLATES}{' '}
+                                          space-separated URLs are supported.
                                         </div>
                                       ) : (
                                         <div className="text-[10px] text-emerald-300 flex items-center gap-1">

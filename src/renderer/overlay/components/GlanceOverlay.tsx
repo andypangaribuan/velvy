@@ -123,8 +123,8 @@ export const GlanceOverlay: React.FC<Props> = ({ glance, adBlocker }) => {
             >
               {glance.isLoading ? (
                 <>
-                  <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden" />
-                  <X className="w-3.5 h-3.5 hidden group-hover:block" />
+                  <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden group-focus-visible:hidden" />
+                  <X className="w-3.5 h-3.5 hidden group-hover:block group-focus-visible:block" />
                 </>
               ) : (
                 <RotateCw className="w-3.5 h-3.5" />

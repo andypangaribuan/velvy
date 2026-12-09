@@ -304,6 +304,11 @@ export const ShellApp: React.FC = () => {
         {rt?.isLoading ? (
           <button
             type="button"
+            draggable={false}
+            onDragStart={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
             onClick={(e) => {
               e.stopPropagation();
               void window.velvy.stopTab(rt.id);
@@ -311,10 +316,10 @@ export const ShellApp: React.FC = () => {
             onMouseDown={(e) => e.stopPropagation()}
             title="Stop loading"
             aria-label="Stop loading favorite"
-            className="group/stop absolute top-1 left-1 p-0.5 rounded bg-[var(--velvy-pill-bg)] hover:bg-white/20 transition-colors"
+            className="group/stop absolute top-1 left-1 p-0.5 rounded bg-[var(--velvy-pill-bg)] hover:bg-[var(--velvy-surface-hover)] transition-colors"
           >
-            <RotateCw className="w-2.5 h-2.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
-            <X className="w-2.5 h-2.5 text-white hidden group-hover/stop:block" />
+            <RotateCw className="w-2.5 h-2.5 text-indigo-300 animate-spin group-hover/stop:hidden group-focus-visible/stop:hidden" />
+            <X className="w-2.5 h-2.5 text-white hidden group-hover/stop:block group-focus-visible/stop:block" />
           </button>
         ) : rt && (rt.isAudible || rt.isMuted) ? (
           <button
@@ -542,6 +547,11 @@ export const ShellApp: React.FC = () => {
         {rt?.isLoading ? (
           <button
             type="button"
+            draggable={false}
+            onDragStart={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
             onClick={(e) => {
               e.stopPropagation();
               void window.velvy.stopTab(rt.id);
@@ -551,8 +561,8 @@ export const ShellApp: React.FC = () => {
             aria-label="Stop loading pinned tab"
             className="group/stop -m-0.5 p-0.5 rounded hover:bg-white/15 shrink-0 flex items-center justify-center transition-colors"
           >
-            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
-            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block" />
+            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden group-focus-visible/stop:hidden" />
+            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block group-focus-visible/stop:block" />
           </button>
         ) : rt?.isSleeping ? (
           <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
@@ -708,6 +718,11 @@ export const ShellApp: React.FC = () => {
         {tab.isLoading ? (
           <button
             type="button"
+            draggable={false}
+            onDragStart={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
             onClick={(e) => {
               e.stopPropagation();
               void window.velvy.stopTab(tab.id);
@@ -717,8 +732,8 @@ export const ShellApp: React.FC = () => {
             aria-label="Stop loading tab"
             className="group/stop -m-0.5 p-0.5 rounded hover:bg-white/15 shrink-0 flex items-center justify-center transition-colors"
           >
-            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
-            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block" />
+            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden group-focus-visible/stop:hidden" />
+            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block group-focus-visible/stop:block" />
           </button>
         ) : tab.isSleeping ? (
           <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
@@ -900,8 +915,8 @@ export const ShellApp: React.FC = () => {
                   >
                     {focusedTab?.isLoading ? (
                       <>
-                        <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden" />
-                        <X className="w-3.5 h-3.5 hidden group-hover:block" />
+                        <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden group-focus-visible:hidden" />
+                        <X className="w-3.5 h-3.5 hidden group-hover:block group-focus-visible:block" />
                       </>
                     ) : (
                       <RotateCw className="w-3.5 h-3.5" />

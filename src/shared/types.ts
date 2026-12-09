@@ -533,6 +533,7 @@ export interface BrowserSnapshot {
   passwordVaultAvailable: boolean;
   passwordVaultLocked: boolean;
   adBlockerStatus: AdBlockerStatus;
+  secureDnsApplyError?: string | null;
 }
 
 export interface CreateSpaceInput {

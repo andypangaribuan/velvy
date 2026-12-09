@@ -131,6 +131,7 @@ export interface WindowServices {
   getCachedIsDefaultBrowser: () => boolean;
   refreshDefaultBrowserStatus: () => boolean;
   applySecureDns: (config: SecureDnsConfig) => void;
+  getSecureDnsApplyError: () => string | null;
   configureSession: (ses: Session, opts?: { privateWindowId?: string }) => void;
   teardownPrivateSession: (ses: Session) => void;
   createWindow: (opts?: {
@@ -6792,7 +6793,8 @@ export class BrowserController {
       savedPasswords: this.passwordStore.listSummaries(),
       passwordVaultAvailable: this.passwordStore.isAvailable(),
       passwordVaultLocked: this.passwordStore.isLocked(),
-      adBlockerStatus: this.adBlocker.getStatus()
+      adBlockerStatus: this.adBlocker.getStatus(),
+      secureDnsApplyError: this.services.getSecureDnsApplyError()
     };
   }
 

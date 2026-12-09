@@ -9,6 +9,7 @@ import type {
   SaveFavoriteInput,
   SavePasswordInput,
   SearchEngineId,
+  SecureDnsConfig,
   SitePermissionType,
   SpaceRoutingRule,
   ThemeMode,
@@ -152,6 +153,9 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   );
   handleUi(IPC.RELOAD_TAB, (controller, _e, tabId?: string, ignoreCache?: boolean) =>
     controller.reloadTab(typeof tabId === 'string' ? tabId : undefined, Boolean(ignoreCache))
+  );
+  handleUi(IPC.STOP_TAB, (controller, _e, tabId?: string) =>
+    controller.stopTab(typeof tabId === 'string' ? tabId : undefined)
   );
   handleUi(IPC.GO_BACK, (controller, _e, tabId?: string) =>
     controller.goBack(typeof tabId === 'string' ? tabId : undefined)
@@ -364,6 +368,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.GLANCE_RELOAD, (controller, _e, ignoreCache?: boolean) =>
     controller.glanceReload(Boolean(ignoreCache))
   );
+  handleUi(IPC.GLANCE_STOP, (controller) => controller.glanceStop());
   handleUi(IPC.GLANCE_TOGGLE_MUTE, (controller) => controller.glanceToggleMute());
   handleUi(IPC.GLANCE_COPY_URL, (controller) => controller.glanceCopyUrl());
 
@@ -575,6 +580,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         searchSuggestionsEnabled?: boolean;
         downloadDir?: string;
         askWhereToSave?: boolean;
+        secureDns?: Partial<SecureDnsConfig>;
         defaultAppModePatterns?: string[];
         spaceRoutingRules?: SpaceRoutingRule[];
         shortcuts?: ShortcutOverrides;

@@ -40,12 +40,15 @@ import {
   X
 } from 'lucide-react';
 import {
+  DEFAULT_SECURE_DNS_CONFIG,
   DEFAULT_WINDOW_BEZEL_WIDTH,
   MAX_WINDOW_BEZEL_WIDTH,
   MIN_WINDOW_BEZEL_WIDTH,
   type AppIconId,
   type BrowserSnapshot,
   type SearchEngineId,
+  type SecureDnsMode,
+  type SecureDnsProviderId,
   type SettingsTab,
   type SitePermissionType,
   type SpaceRoutingRule,
@@ -53,6 +56,12 @@ import {
   type TechStackItem,
   type ThemeMode
 } from '@shared/types';
+import {
+  getSecureDnsProvider,
+  parseCustomDohTemplates,
+  resolveHostResolverConfig,
+  SECURE_DNS_PROVIDERS
+} from '@shared/dns';
 import { clampWindowBezelWidth } from '@shared/layout';
 import warmSunsetIcon from '../../shared/icons/warm-sunset.png';
 import velvetRibbonIcon from '../../shared/icons/velvet-ribbon.png';
@@ -174,7 +183,8 @@ const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   },
   privacy: {
     title: 'Privacy & Security',
-    subtitle: 'Site permissions, trusted self-signed TLS certificates, and Space cookies/cache.'
+    subtitle:
+      'Ad blocker, Secure DNS (DoH) provider, site permissions, trusted self-signed certificates, and Space data.'
   },
   about: {
     title: 'About & Engine',
@@ -269,6 +279,11 @@ export const SettingsModal: React.FC<{
   );
   const bezelWidthTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBezelWidthRef = useRef<number | null>(null);
+  const persistedSecureDns = snapshot.config.secureDns ?? DEFAULT_SECURE_DNS_CONFIG;
+  const [customDnsDraft, setCustomDnsDraft] = useState(persistedSecureDns.customTemplates);
+  const lastEnabledDnsModeRef = useRef<Exclude<SecureDnsMode, 'off'>>(
+    persistedSecureDns.mode === 'secure' ? 'secure' : 'automatic'
+  );
   const [bookmarksTransferNotice, setBookmarksTransferNotice] = useState<{
     ok: boolean;
     text: string;
@@ -340,6 +355,16 @@ export const SettingsModal: React.FC<{
       setBezelWidthDraft(persistedBezelWidth);
     }
   }, [persistedBezelWidth]);
+
+  useEffect(() => {
+    setCustomDnsDraft(persistedSecureDns.customTemplates);
+  }, [persistedSecureDns.customTemplates]);
+
+  useEffect(() => {
+    if (persistedSecureDns.mode === 'automatic' || persistedSecureDns.mode === 'secure') {
+      lastEnabledDnsModeRef.current = persistedSecureDns.mode;
+    }
+  }, [persistedSecureDns.mode]);
 
   const flushBezelWidth = (value?: number): void => {
     if (bezelWidthTimerRef.current) {
@@ -2844,6 +2869,297 @@ export const SettingsModal: React.FC<{
                     </div>
                   )}
                 </div>
+
+                {/* DNS Provider (Secure DNS / DNS-over-HTTPS) */}
+                {(() => {
+                  const dnsEnabled = persistedSecureDns.mode !== 'off';
+                  const selectedProvider = getSecureDnsProvider(persistedSecureDns.provider);
+                  const resolvedDns = resolveHostResolverConfig(persistedSecureDns);
+                  const draftParsed = parseCustomDohTemplates(customDnsDraft);
+                  const customDraftTrimmed = customDnsDraft.trim();
+                  const customDraftDirty =
+                    customDraftTrimmed !== persistedSecureDns.customTemplates.trim();
+                  const customDraftInvalid =
+                    persistedSecureDns.provider === 'custom' &&
+                    customDraftTrimmed.length > 0 &&
+                    draftParsed.invalid.length > 0;
+                  const canApplyCustomDns =
+                    customDraftTrimmed.length > 0 &&
+                    draftParsed.valid.length > 0 &&
+                    draftParsed.invalid.length === 0;
+
+                  const applyCustomDnsTemplates = (): void => {
+                    if (!canApplyCustomDns) return;
+                    const normalizedTemplates = draftParsed.valid.join(' ');
+                    setCustomDnsDraft(normalizedTemplates);
+                    void window.velvy.updateSettings({
+                      secureDns: {
+                        mode: 'secure',
+                        provider: 'custom',
+                        customTemplates: normalizedTemplates
+                      }
+                    });
+                  };
+
+                  const statusBadge = !dnsEnabled
+                    ? {
+                        label: 'Off (System DNS)',
+                        cls: 'bg-white/[0.06] border-white/[0.08] text-white/55'
+                      }
+                    : persistedSecureDns.mode === 'automatic'
+                      ? {
+                          label: 'OS Default (Auto DoH)',
+                          cls: 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                        }
+                      : resolvedDns.fallbackToAutomatic
+                        ? {
+                            label: 'Fallback: OS Default',
+                            cls: 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                          }
+                        : {
+                            label:
+                              persistedSecureDns.provider === 'custom'
+                                ? 'Custom DoH Active'
+                                : selectedProvider.name,
+                            cls: 'bg-indigo-500/18 border-indigo-400/35 text-indigo-200'
+                          };
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                          <Globe className="w-3 h-3 text-sky-300" />
+                          DNS Provider (Secure DNS)
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10px] font-medium truncate max-w-[220px] ${statusBadge.cls}`}
+                        >
+                          {statusBadge.label}
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                        {/* Master toggle: Use secure DNS */}
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="font-medium text-white">Use secure DNS</div>
+                            <div className="text-[11px] text-white/50 mt-0.5">
+                              Determines how Velvy connects to websites over an encrypted
+                              DNS-over-HTTPS (DoH) connection.
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={dnsEnabled}
+                            aria-label="Use secure DNS"
+                            onClick={() =>
+                              void window.velvy.updateSettings({
+                                secureDns: {
+                                  mode: dnsEnabled ? 'off' : lastEnabledDnsModeRef.current
+                                }
+                              })
+                            }
+                            className={`relative w-10 h-5 rounded-full shrink-0 transition-colors ${
+                              dnsEnabled ? 'bg-emerald-600' : 'bg-[var(--velvy-switch-off)]'
+                            }`}
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                                dnsEnabled ? 'translate-x-5' : 'translate-x-0'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {/* Chrome-style mode radio choices when Secure DNS is enabled */}
+                        {dnsEnabled && (
+                          <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
+                            {/* Option 1: OS default (when available) */}
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={persistedSecureDns.mode === 'automatic'}
+                              onClick={() =>
+                                void window.velvy.updateSettings({
+                                  secureDns: { mode: 'automatic' }
+                                })
+                              }
+                              className={`w-full text-left flex items-start gap-2.5 p-2.5 rounded-lg border transition-colors ${
+                                persistedSecureDns.mode === 'automatic'
+                                  ? 'bg-indigo-500/12 border-indigo-400/40'
+                                  : 'bg-[var(--velvy-input-translucent)] border-white/[0.06] hover:border-white/15'
+                              }`}
+                            >
+                              <span
+                                className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors ${
+                                  persistedSecureDns.mode === 'automatic'
+                                    ? 'border-indigo-400'
+                                    : 'border-white/30'
+                                }`}
+                              >
+                                {persistedSecureDns.mode === 'automatic' && (
+                                  <span className="w-2 h-2 rounded-full bg-indigo-500" />
+                                )}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="text-[11px] font-medium text-white flex items-center gap-1.5">
+                                  <span>OS default (when available)</span>
+                                  <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-white/55 font-normal">
+                                    Default
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-white/45 mt-0.5">
+                                  Uses your current macOS/network DNS provider and automatically
+                                  upgrades to DNS-over-HTTPS when supported.
+                                </div>
+                              </div>
+                            </button>
+
+                            {/* Option 2: Select DNS provider */}
+                            <div
+                              className={`rounded-lg border transition-colors ${
+                                persistedSecureDns.mode === 'secure'
+                                  ? 'bg-indigo-500/12 border-indigo-400/40'
+                                  : 'bg-[var(--velvy-input-translucent)] border-white/[0.06] hover:border-white/15'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={persistedSecureDns.mode === 'secure'}
+                                onClick={() =>
+                                  void window.velvy.updateSettings({
+                                    secureDns: { mode: 'secure' }
+                                  })
+                                }
+                                className="w-full text-left flex items-start gap-2.5 p-2.5"
+                              >
+                                <span
+                                  className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors ${
+                                    persistedSecureDns.mode === 'secure'
+                                      ? 'border-indigo-400'
+                                      : 'border-white/30'
+                                  }`}
+                                >
+                                  {persistedSecureDns.mode === 'secure' && (
+                                    <span className="w-2 h-2 rounded-full bg-indigo-500" />
+                                  )}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="text-[11px] font-medium text-white">
+                                    Select DNS provider
+                                  </div>
+                                  <div className="text-[10px] text-white/45 mt-0.5">
+                                    Always encrypt DNS lookups using your selected DNS-over-HTTPS
+                                    provider.
+                                  </div>
+                                </div>
+                              </button>
+
+                              {persistedSecureDns.mode === 'secure' && (
+                                <div className="px-2.5 pb-2.5 pl-9 space-y-2.5">
+                                  <select
+                                    aria-label="Select DNS provider"
+                                    value={persistedSecureDns.provider}
+                                    onChange={(e) => {
+                                      const nextProvider = e.target.value as SecureDnsProviderId;
+                                      void window.velvy.updateSettings({
+                                        secureDns: {
+                                          mode: 'secure',
+                                          provider: nextProvider
+                                        }
+                                      });
+                                    }}
+                                    className="w-full px-2.5 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.12] text-[11px] text-white outline-none focus:border-indigo-400"
+                                  >
+                                    {SECURE_DNS_PROVIDERS.map((prov) => (
+                                      <option key={prov.id} value={prov.id}>
+                                        {prov.name}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  {persistedSecureDns.provider !== 'custom' ? (
+                                    <div className="space-y-1">
+                                      <div className="text-[10px] text-white/55">
+                                        {selectedProvider.description}
+                                      </div>
+                                      <div className="px-2.5 py-1.5 rounded-md bg-[var(--velvy-input)] border border-white/[0.08] font-mono text-[10px] text-white/75 truncate select-text">
+                                        {selectedProvider.template}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center gap-1.5">
+                                        <input
+                                          aria-label="Custom DNS-over-HTTPS template URL"
+                                          value={customDnsDraft}
+                                          onChange={(e) => setCustomDnsDraft(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              applyCustomDnsTemplates();
+                                            }
+                                          }}
+                                          placeholder="https://dns.nextdns.io/your-id  or  https://dns.example.com/dns-query{?dns}"
+                                          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.12] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={!canApplyCustomDns || !customDraftDirty}
+                                          onClick={applyCustomDnsTemplates}
+                                          className={`px-3 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition-colors ${
+                                            canApplyCustomDns && customDraftDirty
+                                              ? 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                                              : 'bg-white/[0.06] text-white/35 cursor-not-allowed'
+                                          }`}
+                                        >
+                                          Apply
+                                        </button>
+                                      </div>
+                                      {customDraftInvalid ? (
+                                        <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            Enter valid <code>https://</code> RFC 8484 DoH template
+                                            URL(s). Invalid entries safely fall back to OS default.
+                                          </span>
+                                        </div>
+                                      ) : resolvedDns.fallbackToAutomatic ? (
+                                        <div className="text-[10px] text-white/50">
+                                          Enter an <code>https://</code> DoH endpoint and click{' '}
+                                          <strong className="text-white/75">Apply</strong> (using OS
+                                          default until configured). Multiple space-separated URLs
+                                          are supported.
+                                        </div>
+                                      ) : (
+                                        <div className="text-[10px] text-emerald-300 flex items-center gap-1">
+                                          <Check className="w-3 h-3 shrink-0" />
+                                          <span className="truncate font-mono">
+                                            Active: {resolvedDns.secureDnsServers.join(', ')}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  <div className="text-[10px] text-white/45 leading-relaxed">
+                                    Public DoH providers cannot resolve private split-horizon
+                                    domains (e.g. <code>*.internal</code>). Use{' '}
+                                    <strong className="text-white/70">OS default</strong> or a
+                                    custom LAN/NextDNS endpoint if needed; <code>localhost</code>{' '}
+                                    and LAN IPs are unaffected.
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Site Permissions */}
                 <div className="space-y-2">

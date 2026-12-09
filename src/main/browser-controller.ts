@@ -43,6 +43,7 @@ import {
   type ResolvedTheme,
   type SaveFavoriteInput,
   type SavePasswordInput,
+  type SecureDnsConfig,
   type SearchEngineId,
   type SpaceConfig,
   type SpaceRoutingRule,
@@ -74,6 +75,7 @@ import {
   matchesAppModePattern,
   normalizeUrlInput
 } from '@shared/url';
+import { normalizeSecureDnsConfig } from '@shared/dns';
 import { findClosestOpenedTabId, type OrderedSidebarSlot } from '@shared/tab-order';
 import {
   AdBlockerManager,
@@ -128,6 +130,7 @@ export interface WindowServices {
   defaultDownloadsDir: string;
   getCachedIsDefaultBrowser: () => boolean;
   refreshDefaultBrowserStatus: () => boolean;
+  applySecureDns: (config: SecureDnsConfig) => void;
   configureSession: (ses: Session, opts?: { privateWindowId?: string }) => void;
   teardownPrivateSession: (ses: Session) => void;
   createWindow: (opts?: {
@@ -2186,12 +2189,17 @@ export class BrowserController {
           if (!wc.isDestroyed()) wc.navigationHistory.goForward();
         }
       },
-      {
-        label: 'Reload',
-        click: () => {
-          if (!wc.isDestroyed()) wc.reload();
-        }
-      },
+      tab.info.isLoading
+        ? {
+            label: 'Stop Loading',
+            click: () => this.stopTab(tab.info.id)
+          }
+        : {
+            label: 'Reload',
+            click: () => {
+              if (!wc.isDestroyed()) wc.reload();
+            }
+          },
       ...(zoomPercent !== 100
         ? [
             {
@@ -2960,6 +2968,19 @@ export class BrowserController {
     }
   }
 
+  stopTab(tabId?: string): void {
+    const tab = tabId ? this.tabs.get(tabId) : this.getFocusedTab();
+    if (!tab) return;
+    const wc = tab.view?.webContents;
+    if (wc && !wc.isDestroyed()) {
+      wc.stop();
+    }
+    if (tab.info.isLoading) {
+      tab.info.isLoading = false;
+      this.scheduleBroadcast();
+    }
+  }
+
   goBack(tabId?: string): void {
     const tab = tabId ? this.tabs.get(tabId) : this.getFocusedTab();
     const wc = tab?.view?.webContents;
@@ -3435,10 +3456,15 @@ export class BrowserController {
           label: 'Duplicate Tab',
           click: () => void this.duplicateTab(tab.info.id)
         },
-        {
-          label: 'Reload',
-          click: () => this.reloadTab(tab.info.id)
-        },
+        tab.info.isLoading
+          ? {
+              label: 'Stop Loading',
+              click: () => this.stopTab(tab.info.id)
+            }
+          : {
+              label: 'Reload',
+              click: () => this.reloadTab(tab.info.id)
+            },
         ...(!tab.info.isSleeping
           ? [
               {
@@ -3545,10 +3571,15 @@ export class BrowserController {
           : []),
         ...(rt
           ? [
-              {
-                label: 'Reload',
-                click: () => this.reloadTab(rt.info.id)
-              },
+              rt.info.isLoading
+                ? {
+                    label: 'Stop Loading',
+                    click: () => this.stopTab(rt.info.id)
+                  }
+                : {
+                    label: 'Reload',
+                    click: () => this.reloadTab(rt.info.id)
+                  },
               ...(!rt.info.isSleeping
                 ? [
                     {
@@ -3616,10 +3647,15 @@ export class BrowserController {
                     }
                   ]
                 : []),
-              {
-                label: 'Reload',
-                click: () => this.reloadTab(rt.info.id)
-              },
+              rt.info.isLoading
+                ? {
+                    label: 'Stop Loading',
+                    click: () => this.stopTab(rt.info.id)
+                  }
+                : {
+                    label: 'Reload',
+                    click: () => this.reloadTab(rt.info.id)
+                  },
               ...(!rt.info.isSleeping
                 ? [
                     {
@@ -4852,7 +4888,9 @@ export class BrowserController {
         enabled: wc.navigationHistory.canGoForward(),
         click: () => this.glanceGoForward()
       },
-      { label: 'Reload', click: () => this.glanceReload(false) },
+      glance.isLoading
+        ? { label: 'Stop Loading', click: () => this.glanceStop() }
+        : { label: 'Reload', click: () => this.glanceReload(false) },
       ...(zoomPercent !== 100
         ? [{ label: `Reset Zoom (${zoomPercent}%)`, click: () => this.setGlanceZoom(1) }]
         : []),
@@ -5035,6 +5073,18 @@ export class BrowserController {
     if (!wc || wc.isDestroyed()) return;
     if (ignoreCache) wc.reloadIgnoringCache();
     else wc.reload();
+  }
+
+  glanceStop(): void {
+    if (!this.glance) return;
+    const wc = this.glance.view.webContents;
+    if (!wc.isDestroyed()) {
+      wc.stop();
+    }
+    if (this.glance.isLoading) {
+      this.glance.isLoading = false;
+      this.scheduleBroadcast();
+    }
   }
 
   glanceToggleMute(): void {
@@ -5301,6 +5351,7 @@ export class BrowserController {
     searchSuggestionsEnabled?: boolean;
     downloadDir?: string;
     askWhereToSave?: boolean;
+    secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
     shortcuts?: ShortcutOverrides;
@@ -5311,6 +5362,7 @@ export class BrowserController {
     let scrollbarsChanged = false;
     let enabledAutoSleepFavorites = false;
     let enabledAutoSleepPinned = false;
+    let nextSecureDns: SecureDnsConfig | null = null;
     this.configStore.update((draft) => {
       if (isValidAppIconId(patch.appIcon) && draft.appIcon !== patch.appIcon) {
         draft.appIcon = patch.appIcon;
@@ -5397,6 +5449,20 @@ export class BrowserController {
       if (typeof patch.askWhereToSave === 'boolean') {
         draft.askWhereToSave = patch.askWhereToSave;
       }
+      if (patch.secureDns && typeof patch.secureDns === 'object') {
+        const normalized = normalizeSecureDnsConfig(
+          { ...draft.secureDns, ...patch.secureDns },
+          draft.secureDns
+        );
+        if (
+          normalized.mode !== draft.secureDns.mode ||
+          normalized.provider !== draft.secureDns.provider ||
+          normalized.customTemplates !== draft.secureDns.customTemplates
+        ) {
+          draft.secureDns = normalized;
+          nextSecureDns = normalized;
+        }
+      }
       if (Array.isArray(patch.defaultAppModePatterns)) {
         draft.defaultAppModePatterns = patch.defaultAppModePatterns
           .filter((p): p is string => typeof p === 'string')
@@ -5452,6 +5518,9 @@ export class BrowserController {
     }
     if (enabledAutoSleepFavorites || enabledAutoSleepPinned) {
       this.services.refreshAutoSleepTimersAll(enabledAutoSleepFavorites, enabledAutoSleepPinned);
+    }
+    if (nextSecureDns) {
+      this.services.applySecureDns(nextSecureDns);
     }
     this.services.syncHoverPeekAll();
     this.services.scheduleBroadcastAll();

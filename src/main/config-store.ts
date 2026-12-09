@@ -9,6 +9,7 @@ import {
   DEFAULT_ASK_WHERE_TO_SAVE,
   DEFAULT_DOWNLOAD_DIR,
   DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
+  DEFAULT_SECURE_DNS_CONFIG,
   DEFAULT_SHOW_SCROLLBARS,
   DEFAULT_THEME_MODE,
   DEFAULT_WINDOW_BEZEL,
@@ -28,6 +29,7 @@ import {
   type TrustedCertRule
 } from '@shared/types';
 import { clampWindowBezelWidth } from '@shared/layout';
+import { normalizeSecureDnsConfig } from '@shared/dns';
 import { normalizeBlockerHost } from '@shared/url';
 import { sanitizeCssSelector } from './element-picker';
 
@@ -123,6 +125,7 @@ export function createDefaultConfig(): VelvyConfig {
       cosmeticFiltering: true,
       disabledHosts: []
     },
+    secureDns: { ...DEFAULT_SECURE_DNS_CONFIG },
     pageModifications: [],
     unpackedExtensions: [],
     disabledExtensionIds: [],
@@ -303,6 +306,7 @@ export class ConfigStore {
             )
           : [],
         adBlocker: normalizeAdBlockerConfig(parsed.adBlocker, defaults.adBlocker),
+        secureDns: normalizeSecureDnsConfig(parsed.secureDns, defaults.secureDns),
         pageModifications: Array.isArray(parsed.pageModifications)
           ? parsed.pageModifications
               .filter(

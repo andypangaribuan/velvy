@@ -14,6 +14,7 @@ import type {
   SaveFavoriteInput,
   SavePasswordInput,
   SearchEngineId,
+  SecureDnsConfig,
   SitePermissionType,
   SpaceRoutingRule,
   TechStackCheckResult,
@@ -110,6 +111,7 @@ const api = {
   }): Promise<void> => ipcRenderer.invoke(IPC.SHOW_TAB_CONTEXT_MENU, payload),
   reloadTab: (tabId?: string, ignoreCache?: boolean): Promise<void> =>
     ipcRenderer.invoke(IPC.RELOAD_TAB, tabId, ignoreCache),
+  stopTab: (tabId?: string): Promise<void> => ipcRenderer.invoke(IPC.STOP_TAB, tabId),
   goBack: (tabId?: string): Promise<void> => ipcRenderer.invoke(IPC.GO_BACK, tabId),
   goForward: (tabId?: string): Promise<void> => ipcRenderer.invoke(IPC.GO_FORWARD, tabId),
   toggleAppMode: (tabId?: string): Promise<void> => ipcRenderer.invoke(IPC.TOGGLE_APP_MODE, tabId),
@@ -207,6 +209,7 @@ const api = {
   glanceGoForward: (): Promise<void> => ipcRenderer.invoke(IPC.GLANCE_GO_FORWARD),
   glanceReload: (ignoreCache?: boolean): Promise<void> =>
     ipcRenderer.invoke(IPC.GLANCE_RELOAD, ignoreCache),
+  glanceStop: (): Promise<void> => ipcRenderer.invoke(IPC.GLANCE_STOP),
   glanceToggleMute: (): Promise<void> => ipcRenderer.invoke(IPC.GLANCE_TOGGLE_MUTE),
   glanceCopyUrl: (): Promise<void> => ipcRenderer.invoke(IPC.GLANCE_COPY_URL),
 
@@ -313,6 +316,7 @@ const api = {
     searchSuggestionsEnabled?: boolean;
     downloadDir?: string;
     askWhereToSave?: boolean;
+    secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
     shortcuts?: ShortcutOverrides;

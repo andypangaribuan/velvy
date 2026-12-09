@@ -300,8 +300,23 @@ export const ShellApp: React.FC = () => {
               : 'bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.06] hover:border-white/12'
         }`}
       >
-        {/* Status dot, sleeping moon icon, or clickable audio mute indicator */}
-        {rt && (rt.isAudible || rt.isMuted) ? (
+        {/* Status dot, loading stop button, sleeping moon icon, or clickable audio mute indicator */}
+        {rt?.isLoading ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.stopTab(rt.id);
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            title="Stop loading"
+            aria-label="Stop loading favorite"
+            className="group/stop absolute top-1 left-1 p-0.5 rounded bg-[var(--velvy-pill-bg)] hover:bg-white/20 transition-colors"
+          >
+            <RotateCw className="w-2.5 h-2.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
+            <X className="w-2.5 h-2.5 text-white hidden group-hover/stop:block" />
+          </button>
+        ) : rt && (rt.isAudible || rt.isMuted) ? (
           <button
             type="button"
             onClick={(e) => {
@@ -525,7 +540,20 @@ export const ShellApp: React.FC = () => {
         }`}
       >
         {rt?.isLoading ? (
-          <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.stopTab(rt.id);
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            title="Stop loading"
+            aria-label="Stop loading pinned tab"
+            className="group/stop -m-0.5 p-0.5 rounded hover:bg-white/15 shrink-0 flex items-center justify-center transition-colors"
+          >
+            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
+            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block" />
+          </button>
         ) : rt?.isSleeping ? (
           <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
         ) : (
@@ -678,7 +706,20 @@ export const ShellApp: React.FC = () => {
         }`}
       >
         {tab.isLoading ? (
-          <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void window.velvy.stopTab(tab.id);
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+            title="Stop loading"
+            aria-label="Stop loading tab"
+            className="group/stop -m-0.5 p-0.5 rounded hover:bg-white/15 shrink-0 flex items-center justify-center transition-colors"
+          >
+            <RotateCw className="w-3.5 h-3.5 text-indigo-300 animate-spin group-hover/stop:hidden" />
+            <X className="w-3.5 h-3.5 text-white hidden group-hover/stop:block" />
+          </button>
         ) : tab.isSleeping ? (
           <Moon className="w-3.5 h-3.5 text-white/35 shrink-0" />
         ) : (
@@ -842,13 +883,29 @@ export const ShellApp: React.FC = () => {
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                   <button
-                    onClick={(e) => void window.velvy.reloadTab(undefined, e.shiftKey)}
-                    title="Reload (⌘R • Shift+Click Hard Reload)"
-                    className="p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white"
+                    onClick={(e) => {
+                      if (focusedTab?.isLoading) {
+                        void window.velvy.stopTab(focusedTab.id);
+                      } else {
+                        void window.velvy.reloadTab(undefined, e.shiftKey);
+                      }
+                    }}
+                    title={
+                      focusedTab?.isLoading
+                        ? 'Stop loading'
+                        : 'Reload (⌘R • Shift+Click Hard Reload)'
+                    }
+                    aria-label={focusedTab?.isLoading ? 'Stop loading' : 'Reload'}
+                    className="group p-1.5 rounded-lg hover:bg-white/10 text-white/65 hover:text-white transition-colors"
                   >
-                    <RotateCw
-                      className={`w-3.5 h-3.5 ${focusedTab?.isLoading ? 'animate-spin text-indigo-300' : ''}`}
-                    />
+                    {focusedTab?.isLoading ? (
+                      <>
+                        <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden" />
+                        <X className="w-3.5 h-3.5 hidden group-hover:block" />
+                      </>
+                    ) : (
+                      <RotateCw className="w-3.5 h-3.5" />
+                    )}
                   </button>
                 </div>
               </div>

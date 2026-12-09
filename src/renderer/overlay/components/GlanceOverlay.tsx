@@ -110,11 +110,25 @@ export const GlanceOverlay: React.FC<Props> = ({ glance, adBlocker }) => {
             </button>
             <button
               type="button"
-              onClick={(e) => void window.velvy.glanceReload(e.shiftKey)}
-              title="Reload (⌘R)"
-              className="p-1.5 rounded-lg text-white/65 hover:text-white hover:bg-white/10 transition-colors"
+              onClick={(e) => {
+                if (glance.isLoading) {
+                  void window.velvy.glanceStop();
+                } else {
+                  void window.velvy.glanceReload(e.shiftKey);
+                }
+              }}
+              title={glance.isLoading ? 'Stop loading' : 'Reload (⌘R)'}
+              aria-label={glance.isLoading ? 'Stop loading' : 'Reload'}
+              className="group p-1.5 rounded-lg text-white/65 hover:text-white hover:bg-white/10 transition-colors"
             >
-              <RotateCw className={`w-3.5 h-3.5 ${glance.isLoading ? 'animate-spin text-indigo-300' : ''}`} />
+              {glance.isLoading ? (
+                <>
+                  <RotateCw className="w-3.5 h-3.5 animate-spin text-indigo-300 group-hover:hidden" />
+                  <X className="w-3.5 h-3.5 hidden group-hover:block" />
+                </>
+              ) : (
+                <RotateCw className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
 

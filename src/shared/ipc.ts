@@ -36,6 +36,7 @@ export const IPC = {
   SHOW_TAB_CONTEXT_MENU: 'velvy:show-tab-context-menu',
   START_INLINE_RENAME: 'velvy:start-inline-rename',
   RELOAD_TAB: 'velvy:reload-tab',
+  STOP_TAB: 'velvy:stop-tab',
   GO_BACK: 'velvy:go-back',
   GO_FORWARD: 'velvy:go-forward',
   TOGGLE_APP_MODE: 'velvy:toggle-app-mode',
@@ -98,6 +99,7 @@ export const IPC = {
   GLANCE_GO_BACK: 'velvy:glance-go-back',
   GLANCE_GO_FORWARD: 'velvy:glance-go-forward',
   GLANCE_RELOAD: 'velvy:glance-reload',
+  GLANCE_STOP: 'velvy:glance-stop',
   GLANCE_TOGGLE_MUTE: 'velvy:glance-toggle-mute',
   GLANCE_COPY_URL: 'velvy:glance-copy-url',
 

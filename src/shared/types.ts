@@ -110,6 +110,33 @@ export interface AdBlockerConfig {
   disabledHosts: string[];
 }
 
+export const SECURE_DNS_MODES = ['off', 'automatic', 'secure'] as const;
+export type SecureDnsMode = (typeof SECURE_DNS_MODES)[number];
+
+export const SECURE_DNS_PROVIDER_IDS = [
+  'cloudflare',
+  'google',
+  'quad9',
+  'opendns',
+  'nextdns',
+  'adguard',
+  'cleanbrowsing',
+  'custom'
+] as const;
+export type SecureDnsProviderId = (typeof SECURE_DNS_PROVIDER_IDS)[number];
+
+export interface SecureDnsConfig {
+  mode: SecureDnsMode;
+  provider: SecureDnsProviderId;
+  customTemplates: string; // space- or newline-separated RFC 8484 https:// DoH template URI(s)
+}
+
+export const DEFAULT_SECURE_DNS_CONFIG: SecureDnsConfig = {
+  mode: 'automatic',
+  provider: 'cloudflare',
+  customTemplates: ''
+};
+
 export interface AdBlockerStatus {
   ready: boolean;
   updating: boolean;
@@ -234,6 +261,7 @@ export interface VelvyConfig {
   trustedCerts: TrustedCertRule[];
   sitePermissions: SitePermissionRule[];
   adBlocker: AdBlockerConfig;
+  secureDns: SecureDnsConfig;
   pageModifications: PageModificationRule[];
   unpackedExtensions: UnpackedExtensionEntry[];
   disabledExtensionIds: string[];

@@ -10,7 +10,13 @@ import {
   type Session,
   type WebContents
 } from 'electron';
-import type { PersistedSessionState, PersistedSpaceSession, PersistedTabEntry } from '@shared/types';
+import type {
+  PersistedSessionState,
+  PersistedSpaceSession,
+  PersistedTabEntry,
+  SecureDnsConfig
+} from '@shared/types';
+import { resolveHostResolverConfig } from '@shared/dns';
 import { AdBlockerManager } from './ad-blocker';
 import { applyMacDockIcon } from './app-icon';
 import { BrowserController, type WindowServices } from './browser-controller';
@@ -45,6 +51,7 @@ export class WindowManager {
   private readonly defaultDownloadsDir: string;
   private cachedIsDefaultBrowser: boolean;
   private lastPersistedSessionJson: string | null = null;
+  private lastAppliedSecureDnsKey: string | null = null;
 
   constructor(configStore?: ConfigStore) {
     this.configStore = configStore ?? new ConfigStore();
@@ -56,6 +63,7 @@ export class WindowManager {
     const cfg = this.configStore.get();
     nativeTheme.themeSource = cfg.theme;
     applyMacDockIcon(cfg.appIcon);
+    this.applySecureDns(cfg.secureDns);
 
     if (cfg.sessionRestore) {
       try {
@@ -351,6 +359,22 @@ export class WindowManager {
     return this.cachedIsDefaultBrowser;
   }
 
+  applySecureDns(config: SecureDnsConfig): void {
+    const resolved = resolveHostResolverConfig(config);
+    const key = `${resolved.secureDnsMode}|${resolved.secureDnsServers.join(',')}`;
+    if (key === this.lastAppliedSecureDnsKey) return;
+    try {
+      app.configureHostResolver({
+        enableBuiltInResolver: resolved.enableBuiltInResolver,
+        secureDnsMode: resolved.secureDnsMode,
+        secureDnsServers: resolved.secureDnsServers
+      });
+      this.lastAppliedSecureDnsKey = key;
+    } catch (err) {
+      console.error('[velvy] Failed to configure Secure DNS host resolver:', err);
+    }
+  }
+
   private createServices(): WindowServices {
     return {
       configStore: this.configStore,
@@ -362,6 +386,7 @@ export class WindowManager {
       defaultDownloadsDir: this.defaultDownloadsDir,
       getCachedIsDefaultBrowser: () => this.cachedIsDefaultBrowser,
       refreshDefaultBrowserStatus: () => this.refreshDefaultBrowserStatus(),
+      applySecureDns: (config) => this.applySecureDns(config),
       configureSession: (ses, opts) => this.configureSession(ses, opts),
       teardownPrivateSession: (ses) => this.teardownPrivateSession(ses),
       createWindow: (opts) => this.createWindow(opts),

@@ -84,6 +84,7 @@ Managed by [`src/main/password-store.ts`](../src/main/password-store.ts) and [`s
 - **Configurable Idle Auto-Sleep (`autoSleepMinutes`, `autoSleepFavorites`, `autoSleepPinned`)**: Defaults to `10` minutes (`0` disables) with `autoSleepFavorites: false` and `autoSleepPinned: false` (both toggleable between **Prevent** and **Allow** in **Settings → General**). Active, split-view, and audible tabs never auto-sleep. When **Allow** is enabled for Favorite and/or Pinned pages, right-clicking any Favorite or Pinned item adds a persistent **Prevent Auto-Sleep** checkbox (`preventAutoSleep`) to exempt specific apps (like `code-server`). Right-clicking an awake Favorite also offers **Sleep Tab** for manual sleeping.
 - **Space Auto-Routing (`spaceRoutingRules`)**: Matches host-only wildcards (`*.internal` — checked strictly against host/hostname, never query strings), URL/path wildcards (`https://github.com/myorg/*`), or substrings to route links into their target Space.
 - **Persistent Page Element Removal (`pageModifications`)**: Right-click any page → **Remove an Element…** launches an isolated Shadow DOM (`992`) picker (`↑`/`↓` parent/child, `Esc` cancel). Sanitized selectors save per host and re-apply via `insertCSS(..., { cssOrigin: 'user' })`.
+- **Built-in Secure DNS / DNS-over-HTTPS (`secureDns`)** ([`src/shared/dns.ts`](../src/shared/dns.ts)): Chrome-style **DNS Provider** selector in **Settings → Privacy & Security** backed by Chromium's `app.configureHostResolver(...)` (applies live with zero restart). Supports **Use secure DNS** toggle (`off` / `automatic` / `secure`), **OS default (when available)**, built-in RFC 8484 DoH presets (**Cloudflare 1.1.1.1**, **Google Public DNS**, **Quad9 9.9.9.9**, **OpenDNS**, **NextDNS**, **AdGuard DNS**, **CleanBrowsing Family Filter**), and **Custom** `https://` DoH template URL(s) with strict RFC 8484 validation and safe automatic fallback if empty/invalid.
 - **Customizable Keyboard Shortcuts (`shortcuts`)**: Override any Universal or Normal shortcut in **Settings (`⌘,`)** or `config.json` (`""` unbinds).
 
 All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../src/main/config-store.ts):
@@ -142,6 +143,11 @@ All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../sr
     "mode": "ads-and-trackers",
     "cosmeticFiltering": true,
     "disabledHosts": []
+  },
+  "secureDns": {
+    "mode": "automatic",
+    "provider": "cloudflare",
+    "customTemplates": ""
   },
   "pageModifications": [],
   "unpackedExtensions": [],

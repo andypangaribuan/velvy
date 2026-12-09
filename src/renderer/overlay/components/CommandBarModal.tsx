@@ -378,10 +378,18 @@ export const CommandBarModal: React.FC<Props> = ({
         }
       },
       {
+        id: 'cmd-dns',
+        label: 'DNS Provider (Secure DNS / DoH)',
+        subtitle: 'Choose Cloudflare, Google, Quad9, NextDNS, AdGuard, or custom DoH provider',
+        keywords: 'dns doh cloudflare quad9 google opendns nextdns adguard secure dns provider privacy',
+        icon: <Globe className="w-4 h-4 text-sky-300" />,
+        action: () => void window.velvy.showOverlay({ type: 'settings', initialTab: 'privacy' })
+      },
+      {
         id: 'cmd-settings',
         label: 'Settings & Preferences',
-        subtitle: 'Search engine, shortcuts, Space routing, permissions, certificates & updates',
-        keywords: 'settings cert tls ssl preferences permissions routing search updates privacy',
+        subtitle: 'Search engine, shortcuts, Space routing, DNS, permissions, certificates & updates',
+        keywords: 'settings cert tls ssl preferences permissions routing search updates privacy dns doh',
         icon: <Settings className="w-4 h-4 text-white/75" />,
         action: () => void window.velvy.showOverlay({ type: 'settings' })
       },

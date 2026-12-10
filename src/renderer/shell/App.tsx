@@ -39,7 +39,14 @@ import {
   Wrench,
   X
 } from 'lucide-react';
-import type { BookmarkEntry, FavoriteApp, PinnedItem, SpaceConfig, TabInfo } from '@shared/types';
+import type {
+  BookmarkEntry,
+  FavoriteApp,
+  PinnedItem,
+  PinnedTabEntry,
+  SpaceConfig,
+  TabInfo
+} from '@shared/types';
 import { getWindowFrameInsets } from '@shared/layout';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
 import {
@@ -476,8 +483,8 @@ export const ShellApp: React.FC = () => {
     );
   };
 
-  const renderPinnedItem = (item: PinnedItem, depth = 0): React.ReactNode => {
-    const canDragTopLevel = depth === 0;
+  const renderPinnedItem = (item: PinnedItem, depth = 0, allowDrag = true): React.ReactNode => {
+    const canDragTopLevel = depth === 0 && allowDrag;
     const isDragOver =
       canDragTopLevel && dragItem?.kind === 'pinned' && dragOverId === item.id && dragItem.id !== item.id;
 
@@ -1657,28 +1664,78 @@ export const ShellApp: React.FC = () => {
                 )}
 
                 {/* Pinned Tabs & Folders (Normal windows only) */}
-                {!isPrivateWindow && (
-                  <div>
-                    <div className="flex items-center justify-between px-1 mb-1">
-                      <span className="text-[10px] uppercase tracking-wider font-semibold text-white/40">
-                        Pinned
-                      </span>
-                      <button
-                        onClick={() => {
-                          const name = `Folder ${activeSpace.pinned.length + 1}`;
-                          void window.velvy.createPinnedFolder(activeSpace.id, name);
-                        }}
-                        title="New Pinned Folder"
-                        className="p-0.5 rounded hover:bg-white/10 text-white/40 hover:text-white"
-                      >
-                        <FolderPlus className="w-3 h-3" />
-                      </button>
-                    </div>
-                    <div className="space-y-0.5">
-                      {activeSpace.pinned.map((item) => renderPinnedItem(item))}
-                    </div>
-                  </div>
-                )}
+                {!isPrivateWindow &&
+                  (() => {
+                    const pinnedCollapsed = Boolean(activeSpace.pinnedCollapsed);
+                    const allPinnedTabs: PinnedTabEntry[] = [];
+                    for (const item of activeSpace.pinned) {
+                      if (item.type === 'tab') {
+                        allPinnedTabs.push(item);
+                      } else {
+                        allPinnedTabs.push(...item.children);
+                      }
+                    }
+                    const awakePinnedTabs = pinnedCollapsed
+                      ? allPinnedTabs.filter((entry) => {
+                          const rt = findRuntimeTabForPinned(entry.id);
+                          const isAwake = Boolean(rt && !rt.isSleeping);
+                          const isRenamingThis =
+                            renaming?.targetType === 'pinned' && renaming.id === entry.id;
+                          return isAwake || isRenamingThis;
+                        })
+                      : allPinnedTabs;
+                    const hiddenPinnedCount = pinnedCollapsed
+                      ? Math.max(0, allPinnedTabs.length - awakePinnedTabs.length)
+                      : 0;
+
+                    return (
+                      <div>
+                        <div className="flex items-center justify-between px-1 mb-1">
+                          <button
+                            type="button"
+                            onClick={() => void window.velvy.togglePinnedSection(activeSpace.id)}
+                            title={
+                              pinnedCollapsed
+                                ? `Expand Pinned tabs${hiddenPinnedCount > 0 ? ` (${hiddenPinnedCount} hidden)` : ''}`
+                                : 'Collapse Pinned tabs (show active pages only)'
+                            }
+                            aria-expanded={!pinnedCollapsed}
+                            aria-label={
+                              pinnedCollapsed ? 'Expand Pinned tabs' : 'Collapse Pinned tabs'
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] uppercase tracking-wider font-semibold text-white/40 hover:text-white/80 transition-colors rounded px-0.5 -ml-0.5 py-0.5"
+                          >
+                            {pinnedCollapsed ? (
+                              <ChevronRight className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>Pinned</span>
+                            {pinnedCollapsed && hiddenPinnedCount > 0 && (
+                              <span className="normal-case font-mono text-[9px] px-1 rounded bg-white/[0.06] text-white/45 leading-tight tabular-nums">
+                                +{hiddenPinnedCount}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            onClick={() => {
+                              const name = `Folder ${activeSpace.pinned.length + 1}`;
+                              void window.velvy.createPinnedFolder(activeSpace.id, name);
+                            }}
+                            title="New Pinned Folder"
+                            className="p-0.5 rounded hover:bg-white/10 text-white/40 hover:text-white"
+                          >
+                            <FolderPlus className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <div className="space-y-0.5">
+                          {pinnedCollapsed
+                            ? awakePinnedTabs.map((entry) => renderPinnedItem(entry, 0, false))
+                            : activeSpace.pinned.map((item) => renderPinnedItem(item))}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                 {/* Divider + New Tab + Today Tabs */}
                 <div className={isPrivateWindow ? 'pt-0.5' : 'pt-1 border-t border-white/10'}>

@@ -49,6 +49,7 @@ export interface SpaceConfig {
   isolatedSession: boolean;
   favorites: FavoriteApp[];
   pinned: PinnedItem[];
+  pinnedCollapsed?: boolean;
   bookmarks: BookmarkEntry[];
 }
 

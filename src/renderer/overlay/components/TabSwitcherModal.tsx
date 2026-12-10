@@ -107,7 +107,7 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
             <div>
               <h2 className="text-xs font-semibold text-white">{activeSpace.name} — Switch Page</h2>
               <p className="text-[10px] text-white/45">
-                Open Favorites, Pinned &amp; Today pages (sidebar order)
+                Active Favorites, Pinned &amp; Today pages (sidebar order)
               </p>
             </div>
           </div>
@@ -130,7 +130,7 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
         <div className="max-h-[58vh] overflow-y-auto velvy-scroll p-2 space-y-1">
           {entries.length === 0 ? (
             <div className="py-10 text-center text-xs text-white/45">
-              No active or pinned pages in <strong>{activeSpace.name}</strong> yet. Press{' '}
+              No active open pages in <strong>{activeSpace.name}</strong> right now. Press{' '}
               <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-white/75">⌘T</kbd> to open one.
             </div>
           ) : (

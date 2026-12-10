@@ -174,6 +174,8 @@ const api = {
     ipcRenderer.invoke(IPC.CREATE_PINNED_FOLDER, spaceId, title),
   togglePinnedFolder: (spaceId: string, folderId: string): Promise<void> =>
     ipcRenderer.invoke(IPC.TOGGLE_PINNED_FOLDER, spaceId, folderId),
+  togglePinnedSection: (spaceId: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.TOGGLE_PINNED_SECTION, spaceId),
 
   // Bookmarks
   addBookmark: (

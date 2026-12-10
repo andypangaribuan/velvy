@@ -79,6 +79,7 @@ export const IPC = {
   REORDER_PINNED_ITEMS: 'velvy:reorder-pinned-items',
   CREATE_PINNED_FOLDER: 'velvy:create-pinned-folder',
   TOGGLE_PINNED_FOLDER: 'velvy:toggle-pinned-folder',
+  TOGGLE_PINNED_SECTION: 'velvy:toggle-pinned-section',
 
   // Bookmarks
   ADD_BOOKMARK: 'velvy:add-bookmark',

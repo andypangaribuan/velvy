@@ -201,6 +201,7 @@ export class ConfigStore {
             isolatedSession: typeof s.isolatedSession === 'boolean' ? s.isolatedSession : true,
             favorites: Array.isArray(s.favorites) ? s.favorites : [],
             pinned: Array.isArray(s.pinned) ? s.pinned : [],
+            pinnedCollapsed: Boolean(s.pinnedCollapsed),
             bookmarks: Array.isArray(s.bookmarks) ? s.bookmarks : []
           };
         });

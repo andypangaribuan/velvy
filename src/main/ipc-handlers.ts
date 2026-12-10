@@ -295,6 +295,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       controller.togglePinnedFolder(spaceId, folderId);
     }
   });
+  handleUi(IPC.TOGGLE_PINNED_SECTION, (controller, _e, spaceId: string) => {
+    if (isNonEmptyString(spaceId)) {
+      controller.togglePinnedSection(spaceId);
+    }
+  });
 
   // Bookmarks
   handleUi(

@@ -12,6 +12,7 @@ export interface ShortcutActions {
   onModifierState?: (meta: boolean, shift: boolean) => void;
   isAppModeActive: (wc: WebContents) => boolean;
   isOverlayOpen: () => boolean;
+  hasDomOverlayOpen?: () => boolean;
   isBlockingModalOpen: () => boolean;
   isTransientBarOpen?: () => boolean;
   isDraggingResize?: () => boolean;
@@ -79,7 +80,8 @@ function getNormalizedShortcuts(shortcuts: ShortcutMap): Record<keyof ShortcutMa
 export function attachShortcutHandler(
   wc: WebContents,
   actions: ShortcutActions,
-  isShellOrOverlay = false
+  isShellOrOverlay = false,
+  isOverlayView = false
 ): void {
   wc.on('before-input-event', (event, input: Input) => {
     // Allow every keystroke straight into the Settings shortcut recorder while recording
@@ -131,14 +133,24 @@ export function attachShortcutHandler(
 
     if (input.type !== 'keyDown') return;
 
-    // Escape closes active Resize Drag, Tab Switcher (including Ctrl+Esc), or Overlay/Glance
+    // Escape closes active Resize Drag, Tab Switcher (including Ctrl+Esc), or Overlay/Glance.
+    // When overlayView itself has focus and a DOM overlay is active, let Escape reach the DOM so
+    // nested dialogs & inline confirmation banners dismiss one layer at a time before closing the modal.
     if (key === 'escape' && !cmd && !alt) {
       if (!ctrl && actions.isDraggingResize?.()) {
         event.preventDefault();
         actions.endResizeDrag?.();
         return;
       }
-      if (actions.isTabSwitcherOpen() || (!ctrl && actions.isOverlayOpen())) {
+      if (actions.isTabSwitcherOpen()) {
+        event.preventDefault();
+        actions.hideOverlay();
+        return;
+      }
+      if (!ctrl && actions.isOverlayOpen()) {
+        if (isOverlayView && actions.hasDomOverlayOpen?.()) {
+          return;
+        }
         event.preventDefault();
         actions.hideOverlay();
         return;

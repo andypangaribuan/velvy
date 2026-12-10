@@ -56,8 +56,7 @@ const BOOTSTRAP_LINK_PREVIEW_SCRIPT = `(() => {
     host.style.cssText = HOST_CSS;
 
     const shadow = host.attachShadow({ mode: 'closed' });
-    const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-    style.textContent = \`
+    const cssText = \`
       .pill {
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
         font-size: 11px;
@@ -97,12 +96,26 @@ const BOOTSTRAP_LINK_PREVIEW_SCRIPT = `(() => {
       }
     \`;
 
+    let adopted = false;
+    try {
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(cssText);
+        shadow.adoptedStyleSheets = [sheet];
+        adopted = true;
+      }
+    } catch {}
+    if (!adopted) {
+      const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
+      style.textContent = cssText;
+      shadow.appendChild(style);
+    }
+
     const pill = createHostEl();
     pill.className = 'pill';
     pill.setAttribute('data-theme', theme);
     pill.setAttribute('data-visible', '0');
 
-    shadow.appendChild(style);
     shadow.appendChild(pill);
     try {
       rootEl.appendChild(host);

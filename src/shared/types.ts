@@ -299,6 +299,7 @@ export interface VelvyConfig {
   spaceRoutingRules: SpaceRoutingRule[];
   trustedCerts: TrustedCertRule[];
   sitePermissions: SitePermissionRule[];
+  ignoredPasswordHosts: string[];
   adBlocker: AdBlockerConfig;
   secureDns: SecureDnsConfig;
   pageModifications: PageModificationRule[];
@@ -482,6 +483,17 @@ export type OverlayState =
       initialUrl?: string;
       initialUsername?: string;
       initialPassword?: string;
+      returnToSettingsTab?: SettingsTab;
+    }
+  | {
+      type: 'password-save-prompt';
+      requestId: string;
+      host: string;
+      origin: string;
+      username: string;
+      passwordLength: number;
+      isUpdate: boolean;
+      existingId?: string;
     }
   | { type: 'space-editor'; spaceId?: string };
 
@@ -571,6 +583,7 @@ export interface BrowserSnapshot {
   savedPasswords: SavedPasswordSummary[];
   passwordVaultAvailable: boolean;
   passwordVaultLocked: boolean;
+  passwordVaultTouchIdAvailable: boolean;
   adBlockerStatus: AdBlockerStatus;
   secureDnsApplyError?: string | null;
   appUpdate: AppUpdateState;

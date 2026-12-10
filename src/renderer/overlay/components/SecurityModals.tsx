@@ -28,6 +28,7 @@ type ExtensionPermissionPromptState = Extract<
   { type: 'extension-permission-prompt' }
 >;
 type PasswordEditorState = Extract<NonNullable<OverlayState>, { type: 'password-editor' }>;
+type PasswordSavePromptState = Extract<NonNullable<OverlayState>, { type: 'password-save-prompt' }>;
 
 export function describePermission(
   permission: SitePermissionType,
@@ -515,7 +516,10 @@ function generateStrongPassword(length = 20): string {
 export const PasswordEditorModal: React.FC<{
   snapshot: BrowserSnapshot;
   state: PasswordEditorState;
-}> = ({ snapshot, state }) => {
+  nested?: boolean;
+  onClose?: () => void;
+  onChanged?: (passwordId?: string) => void;
+}> = ({ snapshot, state, nested = false, onClose, onChanged }) => {
   const passwordId = state.passwordId;
   const existing = passwordId
     ? snapshot.savedPasswords.find((p) => p.id === passwordId)
@@ -530,8 +534,31 @@ export const PasswordEditorModal: React.FC<{
   const [decryptFailed, setDecryptFailed] = useState(false);
   const [decryptAttempt, setDecryptAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+
+  const handleClose = (): void => {
+    if (onClose) {
+      onClose();
+    } else {
+      void window.velvy.hideOverlay();
+    }
+  };
+
+  useEffect(() => {
+    if (!nested) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nested, onClose]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -587,7 +614,7 @@ export const PasswordEditorModal: React.FC<{
 
   const onSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
-    if (loadingExisting || saving || blockedByFailedDecrypt) return;
+    if (loadingExisting || saving || deleting || blockedByFailedDecrypt) return;
     setSaving(true);
     setError(null);
     try {
@@ -601,6 +628,9 @@ export const PasswordEditorModal: React.FC<{
       if (!mountedRef.current) return;
       if (!res.ok) {
         setError(res.error || 'Could not save password');
+      } else {
+        onChanged?.(passwordId);
+        if (onClose) onClose();
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -610,12 +640,33 @@ export const PasswordEditorModal: React.FC<{
     }
   };
 
+  const handleDelete = async (): Promise<void> => {
+    if (!existing || saving || deleting) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await window.velvy.deletePassword(existing.id);
+      if (!mountedRef.current) return;
+      onChanged?.(existing.id);
+      handleClose();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : 'Could not delete password');
+    } finally {
+      if (mountedRef.current) setDeleting(false);
+    }
+  };
+
   return (
     <div
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) void window.velvy.hideOverlay();
+        if (e.target === e.currentTarget) handleClose();
       }}
-      className="h-full w-full flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
+      className={
+        nested
+          ? 'fixed inset-0 z-50 flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]'
+          : 'h-full w-full flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]'
+      }
     >
       <form
         onSubmit={(e) => void onSubmit(e)}
@@ -637,7 +688,7 @@ export const PasswordEditorModal: React.FC<{
           </div>
           <button
             type="button"
-            onClick={() => void window.velvy.hideOverlay()}
+            onClick={handleClose}
             className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white"
           >
             <X className="w-4 h-4" />
@@ -678,12 +729,14 @@ export const PasswordEditorModal: React.FC<{
           </div>
 
           <div>
-            <label className="block text-[11px] text-white/60 mb-1">Username / Email</label>
+            <label className="block text-[11px] text-white/60 mb-1">
+              Username / Email (optional)
+            </label>
             <input
               autoFocus={!existing}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="admin or user@example.com"
+              placeholder="Optional (leave blank for password-only apps)"
               className="w-full px-3 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white outline-none focus:border-indigo-400 select-text"
             />
           </div>
@@ -738,13 +791,11 @@ export const PasswordEditorModal: React.FC<{
             {existing ? (
               <button
                 type="button"
-                onClick={() => {
-                  void window.velvy.deletePassword(existing.id);
-                  void window.velvy.hideOverlay();
-                }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300"
+                disabled={saving || deleting}
+                onClick={() => void handleDelete()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 disabled:opacity-40 text-rose-300"
               >
-                <Trash2 className="w-3.5 h-3.5" /> Delete
+                <Trash2 className="w-3.5 h-3.5" /> {deleting ? 'Deleting…' : 'Delete'}
               </button>
             ) : (
               <span />
@@ -753,8 +804,9 @@ export const PasswordEditorModal: React.FC<{
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void window.velvy.hideOverlay()}
-                className="px-3.5 py-2 rounded-lg bg-white/8 hover:bg-white/14 text-white/80"
+                disabled={saving || deleting}
+                onClick={handleClose}
+                className="px-3.5 py-2 rounded-lg bg-white/8 hover:bg-white/14 disabled:opacity-40 text-white/80"
               >
                 Cancel
               </button>
@@ -764,11 +816,179 @@ export const PasswordEditorModal: React.FC<{
                   !snapshot.passwordVaultAvailable ||
                   loadingExisting ||
                   saving ||
+                  deleting ||
                   blockedByFailedDecrypt
                 }
                 className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium"
               >
                 {saving ? 'Saving…' : existing ? 'Update Password' : 'Save Password'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+};
+
+export const PasswordSavePromptModal: React.FC<{
+  prompt: PasswordSavePromptState;
+}> = ({ prompt }) => {
+  const [username, setUsername] = useState(prompt.username);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timer = setTimeout(() => {
+      saveButtonRef.current?.focus();
+    }, 10);
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(timer);
+    };
+  }, [prompt.requestId]);
+
+  const handleDismiss = (action: 'not-now' | 'never'): void => {
+    if (saving) return;
+    void window.velvy.respondPasswordSavePrompt(prompt.requestId, { action });
+  };
+
+  const handleSave = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await window.velvy.respondPasswordSavePrompt(prompt.requestId, {
+        action: 'save',
+        username
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setError(res.error || 'Could not save password to macOS Keychain.');
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : 'Could not save password to macOS Keychain.');
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
+  const maskedDots = '•'.repeat(Math.min(18, Math.max(8, prompt.passwordLength)));
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) handleDismiss('not-now');
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleDismiss('not-now');
+        }
+      }}
+      className="h-full w-full flex items-start justify-end p-5 pointer-events-auto"
+    >
+      <form
+        onSubmit={(e) => void handleSave(e)}
+        className="w-full max-w-[344px] rounded-2xl border border-white/[0.12] bg-[var(--velvy-surface-glass)] shadow-[0_16px_48px_rgba(0,0,0,0.8)] overflow-hidden"
+      >
+        <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-emerald-500/18 border border-emerald-400/30 flex items-center justify-center shrink-0">
+              <KeyRound className="w-4 h-4 text-emerald-300" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-[13px] font-semibold text-white leading-tight">
+                {prompt.isUpdate ? 'Update password?' : 'Save password?'}
+              </h2>
+              <p
+                className="text-[11px] text-white/55 font-mono truncate mt-0.5"
+                title={prompt.origin}
+              >
+                {prompt.host}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleDismiss('not-now')}
+            title="Not now (Esc)"
+            className="p-1 rounded-lg hover:bg-white/10 text-white/45 hover:text-white shrink-0 transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="p-4 space-y-3 text-xs">
+          {error && (
+            <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-400/30 text-rose-200 text-[11px]">
+              {error}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider font-medium text-white/45 mb-1">
+              Username (optional)
+            </label>
+            <input
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              disabled={saving}
+              placeholder="Password-only site"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-white text-xs placeholder-white/35 outline-none focus:border-indigo-400 select-text"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[10px] uppercase tracking-wider font-medium text-white/45">
+                Password
+              </span>
+              <span className="text-[10px] text-white/40 tabular-nums">
+                {prompt.passwordLength} {prompt.passwordLength === 1 ? 'char' : 'chars'}
+              </span>
+            </div>
+            <div className="px-2.5 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] text-white/80 font-mono text-xs tracking-wider truncate">
+              {maskedDots}
+            </div>
+          </div>
+
+          <p className="text-[10px] text-white/45">
+            Stored locally and encrypted via macOS Keychain.
+          </p>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => handleDismiss('never')}
+              title={`Never ask to save passwords for ${prompt.host}`}
+              className="px-2.5 py-1.5 rounded-lg text-[11px] text-white/55 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-40 transition-colors"
+            >
+              Never
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleDismiss('not-now')}
+                className="px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/14 text-white/80 text-[11px] disabled:opacity-40 transition-colors"
+              >
+                Not Now
+              </button>
+              <button
+                ref={saveButtonRef}
+                type="submit"
+                disabled={saving}
+                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70 transition-colors"
+              >
+                {saving ? 'Saving…' : prompt.isUpdate ? 'Update' : 'Save'}
               </button>
             </div>
           </div>

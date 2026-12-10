@@ -133,6 +133,8 @@ export const IPC = {
   SHOW_PASSWORD_MENU: 'velvy:show-password-menu',
   UNLOCK_PASSWORD_VAULT: 'velvy:unlock-password-vault',
   LOCK_PASSWORD_VAULT: 'velvy:lock-password-vault',
+  RESPOND_PASSWORD_SAVE_PROMPT: 'velvy:respond-password-save-prompt',
+  REMOVE_IGNORED_PASSWORD_HOST: 'velvy:remove-ignored-password-host',
 
   // Downloads
   OPEN_DOWNLOAD: 'velvy:open-download',

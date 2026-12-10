@@ -287,8 +287,8 @@ export const FavoriteEditorModal: React.FC<{
             {existing ? (
               <button
                 type="button"
-                onClick={() => {
-                  void window.velvy.deleteFavorite(state.spaceId, existing.id);
+                onClick={async () => {
+                  await window.velvy.deleteFavorite(state.spaceId, existing.id);
                   void window.velvy.hideOverlay();
                 }}
                 className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300"
@@ -309,7 +309,8 @@ export const FavoriteEditorModal: React.FC<{
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+                disabled={!url.trim()}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium"
               >
                 Save Favorite
               </button>
@@ -398,8 +399,8 @@ export const BookmarkEditorModal: React.FC<{
           <div className="flex items-center justify-between pt-3">
             <button
               type="button"
-              onClick={() => {
-                void window.velvy.deleteBookmark(state.spaceId, existing.id);
+              onClick={async () => {
+                await window.velvy.deleteBookmark(state.spaceId, existing.id);
                 void window.velvy.hideOverlay();
               }}
               className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300"
@@ -417,7 +418,8 @@ export const BookmarkEditorModal: React.FC<{
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
+                disabled={!url.trim()}
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium"
               >
                 Save Bookmark
               </button>
@@ -441,6 +443,20 @@ export const SpaceEditorModal: React.FC<{
   const [icon, setIcon] = useState(existing?.icon || '⚡');
   const [accentColor, setAccentColor] = useState(existing?.accentColor || ACCENT_SWATCHES[0].hex);
   const [isolatedSession, setIsolatedSession] = useState(existing?.isolatedSession ?? true);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmDelete(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [confirmDelete]);
 
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
@@ -546,14 +562,38 @@ export const SpaceEditorModal: React.FC<{
             </span>
           </label>
 
+          {confirmDelete && existing && (
+            <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/30 flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-rose-200">
+                Delete <strong>{existing.name}</strong> and its tabs, favorites, and bookmarks?
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-white/80"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await window.velvy.deleteSpace(existing.id);
+                    void window.velvy.hideOverlay();
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                >
+                  Confirm Delete
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between pt-3">
             {existing && snapshot.config.spaces.length > 1 ? (
               <button
                 type="button"
-                onClick={() => {
-                  void window.velvy.deleteSpace(existing.id);
-                  void window.velvy.hideOverlay();
-                }}
+                onClick={() => setConfirmDelete(true)}
                 className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300"
               >
                 <Trash2 className="w-3.5 h-3.5" /> Delete Space

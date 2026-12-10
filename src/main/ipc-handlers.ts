@@ -342,7 +342,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
 
   // Overlay & Glance
   handleUi(IPC.SHOW_OVERLAY, (controller, _e, state: OverlayState) => controller.setOverlay(state));
-  handleUi(IPC.HIDE_OVERLAY, (controller) => controller.setOverlay(null));
+  handleUi(IPC.HIDE_OVERLAY, (controller) => controller.dismissOverlay());
   handleUi(IPC.SET_TAB_SWITCHER_INDEX, (controller, _e, index: number) => {
     if (typeof index === 'number' && Number.isFinite(index)) {
       controller.setTabSwitcherIndex(index);
@@ -486,6 +486,31 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.SHOW_PASSWORD_MENU, (controller) => controller.showPasswordMenuForActivePage());
   handleUi(IPC.UNLOCK_PASSWORD_VAULT, (controller) => controller.unlockPasswordVault());
   handleUi(IPC.LOCK_PASSWORD_VAULT, (controller) => controller.lockPasswordVault());
+  handleUi(
+    IPC.RESPOND_PASSWORD_SAVE_PROMPT,
+    (
+      controller,
+      _e,
+      requestId: string,
+      payload: { action: 'save' | 'not-now' | 'never'; username?: string }
+    ) => {
+      if (
+        !isNonEmptyString(requestId) ||
+        !payload ||
+        typeof payload !== 'object' ||
+        (payload.action !== 'save' && payload.action !== 'not-now' && payload.action !== 'never')
+      ) {
+        return Promise.resolve({ ok: false, error: 'Invalid response payload.' });
+      }
+      return controller.respondPasswordSavePrompt(requestId, {
+        action: payload.action,
+        username: typeof payload.username === 'string' ? payload.username : undefined
+      });
+    }
+  );
+  handleUi(IPC.REMOVE_IGNORED_PASSWORD_HOST, (controller, _e, host: string) => {
+    if (isNonEmptyString(host)) controller.removeIgnoredPasswordHost(host);
+  });
 
   // Downloads
   handleUi(IPC.OPEN_DOWNLOAD, (controller, _e, id: string) => {

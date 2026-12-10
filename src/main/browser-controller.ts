@@ -112,9 +112,12 @@ import {
 } from './link-preview';
 import {
   buildAutofillLoginScript,
+  buildAutofillPopoverScript,
   HAS_PASSWORD_FIELD_SCRIPT,
+  HIDE_AUTOFILL_POPOVER_SCRIPT,
   PASSWORD_ISOLATED_WORLD_ID,
-  READ_LOGIN_FORM_SCRIPT
+  READ_LOGIN_FORM_SCRIPT,
+  WAIT_FOR_LOGIN_SUBMIT_SCRIPT
 } from './password-autofill';
 import { isCredentialCompatibleWithPage, PasswordStore } from './password-store';
 import { fetchSearchSuggestions } from './search-suggestions';
@@ -173,11 +176,38 @@ export interface WindowInitOptions {
   };
 }
 
+interface PendingPasswordCapture {
+  host: string;
+  origin: string;
+  url: string;
+  username: string;
+  password: string;
+  trigger: 'submit' | 'enter' | 'click' | 'pagehide';
+  capturedAt: number;
+  navigatedSinceCapture: boolean;
+}
+
+interface PendingPasswordSave {
+  requestId: string;
+  host: string;
+  origin: string;
+  username: string;
+  password: string;
+  isUpdate: boolean;
+  existingId?: string;
+}
+
 interface RuntimeTab {
   info: TabInfo;
   view: WebContentsView | null;
   partition: string;
   lastActivatedAt: number;
+  navigationEpoch: number;
+  passwordWatcherUrl?: string;
+  autofillPopoverKey?: string;
+  pendingPasswordCapture?: PendingPasswordCapture;
+  pendingPasswordTimer?: NodeJS.Timeout;
+  latePasswordCheckTimer?: NodeJS.Timeout;
 }
 
 interface ClosedTabEntry {
@@ -282,6 +312,7 @@ export class BrowserController {
   private clipboardClearTimer: NodeJS.Timeout | null = null;
   private suggestAbortController: AbortController | null = null;
   private lastCopiedSecret: string | null = null;
+  private pendingPasswordSave: PendingPasswordSave | null = null;
   private contextMenuOpen = false;
   private recordingShortcut = false;
   private suppressExtensionSelectTab = false;
@@ -703,6 +734,7 @@ export class BrowserController {
 
     // Resolve all pending prompts cleanly so destroyed WebContents never trigger setOverlay()
     this.certManager.cancelAllPending();
+    this.pendingPasswordSave = null;
 
     // Close all child OAuth/SSO popup BrowserWindows owned by this window
     for (const popup of Array.from(this.childPopups)) {
@@ -722,6 +754,7 @@ export class BrowserController {
 
     // Explicitly close every tab WebContents so BaseWindow teardown never leaks zombie renderers
     for (const tab of this.tabs.values()) {
+      this.clearTabPasswordCaptureState(tab);
       if (!tab.view) continue;
       const wc = tab.view.webContents;
       const wcId = tab.info.webContentsId ?? (!wc.isDestroyed() ? wc.id : null);
@@ -860,6 +893,7 @@ export class BrowserController {
     });
     this.onNativeThemeUpdated = () => {
       if (this.isClosing || this.win.isDestroyed()) return;
+      this.refreshAutofillPopoversForOpenTabs();
       this.broadcastSnapshot();
     };
     nativeTheme.on('updated', this.onNativeThemeUpdated);
@@ -1139,7 +1173,8 @@ export class BrowserController {
         info,
         view: null,
         partition: this.getPartitionForSpace(space),
-        lastActivatedAt: Date.now()
+        lastActivatedAt: Date.now(),
+        navigationEpoch: 0
       };
 
       this.tabs.set(id, runtimeTab);
@@ -1276,6 +1311,7 @@ export class BrowserController {
         return Boolean(this.tabs.get(tabId)?.info.appMode);
       },
       isOverlayOpen: () => this.overlay !== null || this.glance !== null,
+      hasDomOverlayOpen: () => this.overlay !== null && this.overlay.type !== 'tab-switcher',
       isBlockingModalOpen: () =>
         this.overlay !== null &&
         this.overlay.type !== 'command-bar' &&
@@ -1290,7 +1326,7 @@ export class BrowserController {
       commitTabSwitcher: (inSplit) => void this.commitTabSwitcher(undefined, Boolean(inSplit)),
       hideOverlay: () => {
         if (this.overlay !== null) {
-          this.setOverlay(null);
+          this.dismissOverlay();
         } else if (this.glance !== null) {
           this.closeGlance();
         }
@@ -1446,8 +1482,8 @@ export class BrowserController {
   }
 
   private wireShellAndOverlayShortcuts(): void {
-    attachShortcutHandler(this.shellView.webContents, this.shortcutActions, true);
-    attachShortcutHandler(this.overlayView.webContents, this.shortcutActions, true);
+    attachShortcutHandler(this.shellView.webContents, this.shortcutActions, true, false);
+    attachShortcutHandler(this.overlayView.webContents, this.shortcutActions, true, true);
   }
 
   private async prepareSpaceSession(space: SpaceConfig): Promise<Session> {
@@ -1620,7 +1656,8 @@ export class BrowserController {
       info,
       view: null,
       partition,
-      lastActivatedAt: Date.now()
+      lastActivatedAt: Date.now(),
+      navigationEpoch: 0
     };
     this.tabs.set(id, runtimeTab);
     this.mountTabView(runtimeTab, url);
@@ -1764,6 +1801,7 @@ export class BrowserController {
         this.htmlFullScreenView = null;
       }
       if (tab.view === view) {
+        this.clearTabPasswordCaptureState(tab);
         this.layoutManager.unmount(view);
         tab.view = null;
         tab.info.webContentsId = null;
@@ -1872,6 +1910,7 @@ export class BrowserController {
           spaceId: tab.info.spaceId
         });
       }
+      void this.detectPasswordForm(wc, tab, { scheduleLateRecheck: true });
     });
 
     wc.on('render-process-gone', (_e, details) => {
@@ -1929,6 +1968,16 @@ export class BrowserController {
     });
 
     wc.on('did-navigate', () => {
+      tab.navigationEpoch += 1;
+      tab.passwordWatcherUrl = undefined;
+      tab.autofillPopoverKey = undefined;
+      if (tab.latePasswordCheckTimer) {
+        clearTimeout(tab.latePasswordCheckTimer);
+        tab.latePasswordCheckTimer = undefined;
+      }
+      if (tab.pendingPasswordCapture) {
+        tab.pendingPasswordCapture.navigatedSinceCapture = true;
+      }
       tab.info.hasPasswordForm = false;
       this.clearLinkPreviewStateForWc(wcId);
       syncNavState();
@@ -2158,7 +2207,7 @@ export class BrowserController {
         template.push({
           label: `Autofill Password (${matchingPasswords.length})`,
           submenu: matchingPasswords.map((p) => ({
-            label: p.username,
+            label: p.username || '(Password only)',
             click: () => void this.autofillPasswordById(p.id)
           }))
         });
@@ -2369,6 +2418,7 @@ export class BrowserController {
     if (target === 'current-tab') {
       const focused = this.getFocusedTab();
       if (focused) {
+        this.clearTabPasswordCaptureState(focused);
         if (focused.info.isSleeping || !focused.view || focused.view.webContents.isDestroyed()) {
           if (focused.view) {
             const staleWc = focused.view.webContents;
@@ -2499,6 +2549,7 @@ export class BrowserController {
     }
 
     // Destroy view
+    this.clearTabPasswordCaptureState(tab);
     if (tab.view) {
       if (this.htmlFullScreenView === tab.view) {
         this.htmlFullScreenView = null;
@@ -2893,6 +2944,7 @@ export class BrowserController {
     if (this.htmlFullScreenView === tab.view) {
       this.htmlFullScreenView = null;
     }
+    this.clearTabPasswordCaptureState(tab);
     const wc = tab.view.webContents;
     const wcId = tab.info.webContentsId ?? (!wc.isDestroyed() ? wc.id : null);
     this.wcToTabIdWeak.delete(wc);
@@ -2987,7 +3039,8 @@ export class BrowserController {
   goBack(tabId?: string): void {
     const tab = tabId ? this.tabs.get(tabId) : this.getFocusedTab();
     const wc = tab?.view?.webContents;
-    if (wc && !wc.isDestroyed() && wc.navigationHistory.canGoBack()) {
+    if (tab && wc && !wc.isDestroyed() && wc.navigationHistory.canGoBack()) {
+      this.clearTabPasswordCaptureState(tab);
       wc.navigationHistory.goBack();
     }
   }
@@ -2995,7 +3048,8 @@ export class BrowserController {
   goForward(tabId?: string): void {
     const tab = tabId ? this.tabs.get(tabId) : this.getFocusedTab();
     const wc = tab?.view?.webContents;
-    if (wc && !wc.isDestroyed() && wc.navigationHistory.canGoForward()) {
+    if (tab && wc && !wc.isDestroyed() && wc.navigationHistory.canGoForward()) {
+      this.clearTabPasswordCaptureState(tab);
       wc.navigationHistory.goForward();
     }
   }
@@ -3091,6 +3145,7 @@ export class BrowserController {
   resetPinnedTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab || !tab.info.pinnedUrl) return;
+    this.clearTabPasswordCaptureState(tab);
     tab.info.url = tab.info.pinnedUrl;
     if (tab.view && !tab.info.isSleeping && !tab.view.webContents.isDestroyed()) {
       void tab.view.webContents.loadURL(tab.info.pinnedUrl).catch(() => {});
@@ -4353,6 +4408,14 @@ export class BrowserController {
   // Overlay, Find-in-Page, Settings, Extensions
   // ---------------------------------------------------------------------------
 
+  dismissOverlay(): void {
+    if (this.overlay?.type === 'password-editor' && this.overlay.returnToSettingsTab) {
+      this.setOverlay({ type: 'settings', initialTab: this.overlay.returnToSettingsTab });
+      return;
+    }
+    this.setOverlay(null);
+  }
+
   setOverlay(state: OverlayState): void {
     if (this.win.isDestroyed() || this.isClosing) return;
     if (this.isPrivateWindow && state?.type === 'extensions') return;
@@ -4368,10 +4431,19 @@ export class BrowserController {
     }
     if (state?.type === 'settings') {
       this.services.refreshDefaultBrowserStatus();
+      this.passwordStore.isTouchIdAvailable(true);
     }
     this.overlay = state;
     if (state?.type !== 'settings') {
       this.recordingShortcut = false;
+    }
+
+    // Wipe any pending in-memory captured password immediately if save-password prompt is dismissed
+    if (
+      prev?.type === 'password-save-prompt' &&
+      !(state?.type === 'password-save-prompt' && state.requestId === prev.requestId)
+    ) {
+      this.pendingPasswordSave = null;
     }
 
     // Ensure pending cert/auth/permission/extension Chromium callbacks never leak if overlay is dismissed via Escape
@@ -4865,7 +4937,7 @@ export class BrowserController {
         template.push({
           label: `Autofill Password (${matchingPasswords.length})`,
           submenu: matchingPasswords.map((p) => ({
-            label: p.username,
+            label: p.username || '(Password only)',
             click: () => void this.autofillPasswordById(p.id)
           }))
         });
@@ -5776,6 +5848,15 @@ export class BrowserController {
       if (parsed.error) {
         return { ok: false, error: parsed.error };
       }
+      const unlockRes = await this.passwordStore.ensureUnlocked();
+      this.services.scheduleBroadcastAll();
+      if (!unlockRes.ok) {
+        return {
+          ok: false,
+          cancelled: Boolean(unlockRes.cancelled),
+          error: unlockRes.error || 'Failed to unlock password vault.'
+        };
+      }
       const result = await this.passwordStore.upsertMany(parsed.items);
       this.services.scheduleBroadcastAll();
       return {
@@ -5797,7 +5878,11 @@ export class BrowserController {
     const unlockRes = await this.passwordStore.ensureUnlocked();
     this.services.scheduleBroadcastAll();
     if (!unlockRes.ok) {
-      return { ok: false, error: unlockRes.error || 'Failed to unlock password vault.' };
+      return {
+        ok: false,
+        cancelled: Boolean(unlockRes.cancelled),
+        error: unlockRes.error || 'Failed to unlock password vault.'
+      };
     }
     if (this.win.isDestroyed() || this.isClosing) return { ok: false, cancelled: true };
 
@@ -6165,13 +6250,42 @@ export class BrowserController {
     return null;
   }
 
-  private async detectPasswordForm(wc: WebContents, tab: RuntimeTab): Promise<void> {
-    if (wc.isDestroyed()) return;
-    const host = this.extractHost(wc.getURL() || tab.info.url);
+  private clearTabPasswordCaptureState(tab: RuntimeTab): void {
+    tab.passwordWatcherUrl = undefined;
+    tab.autofillPopoverKey = undefined;
+    tab.pendingPasswordCapture = undefined;
+    if (tab.pendingPasswordTimer) {
+      clearTimeout(tab.pendingPasswordTimer);
+      tab.pendingPasswordTimer = undefined;
+    }
+    if (tab.latePasswordCheckTimer) {
+      clearTimeout(tab.latePasswordCheckTimer);
+      tab.latePasswordCheckTimer = undefined;
+    }
+  }
+
+  private isPasswordHostIgnored(host: string): boolean {
+    const clean = host.trim().toLowerCase();
+    if (!clean) return true;
+    const ignored = this.configStore.get().ignoredPasswordHosts ?? [];
+    return ignored.includes(clean);
+  }
+
+  private async detectPasswordForm(
+    wc: WebContents,
+    tab: RuntimeTab,
+    opts?: { scheduleLateRecheck?: boolean }
+  ): Promise<void> {
+    if (wc.isDestroyed() || this.isClosing || this.win.isDestroyed()) return;
+    const currentUrl = wc.getURL() || tab.info.url;
+    const host = this.extractHost(currentUrl);
     if (!host) {
       if (tab.info.hasPasswordForm) {
         tab.info.hasPasswordForm = false;
         this.scheduleBroadcast();
+      }
+      if (tab.pendingPasswordCapture) {
+        this.clearTabPasswordCaptureState(tab);
       }
       return;
     }
@@ -6183,23 +6297,512 @@ export class BrowserController {
           false
         )
       );
-      if (!wc.isDestroyed() && tab.info.hasPasswordForm !== hasForm) {
+      if (wc.isDestroyed() || this.isClosing || this.win.isDestroyed()) return;
+      if (tab.info.hasPasswordForm !== hasForm) {
         tab.info.hasPasswordForm = hasForm;
         this.scheduleBroadcast();
+      }
+
+      if (tab.pendingPasswordCapture) {
+        this.evaluatePendingPasswordCapture(wc, tab, hasForm, currentUrl);
+        if (hasForm) {
+          this.syncAutofillPopoverForTab(wc, tab, currentUrl);
+        } else if (tab.autofillPopoverKey) {
+          this.hideAutofillPopoverForTab(wc, tab);
+        }
+        return;
+      }
+
+      if (hasForm) {
+        this.syncAutofillPopoverForTab(wc, tab, currentUrl);
+      } else if (tab.autofillPopoverKey) {
+        this.hideAutofillPopoverForTab(wc, tab);
+      }
+
+      if (
+        hasForm &&
+        !this.isPrivateWindow &&
+        this.passwordStore.isAvailable() &&
+        !this.isPasswordHostIgnored(host)
+      ) {
+        this.armPasswordSubmitWatcher(wc, tab, currentUrl);
+      } else if (
+        !hasForm &&
+        opts?.scheduleLateRecheck &&
+        !this.isPrivateWindow &&
+        !tab.latePasswordCheckTimer &&
+        !this.isPasswordHostIgnored(host)
+      ) {
+        // Single lightweight delayed check for async SPA login modals (e.g. 401 -> render form)
+        const expectedEpoch = tab.navigationEpoch;
+        tab.latePasswordCheckTimer = setTimeout(() => {
+          tab.latePasswordCheckTimer = undefined;
+          if (
+            wc.isDestroyed() ||
+            this.isClosing ||
+            this.win.isDestroyed() ||
+            tab.navigationEpoch !== expectedEpoch ||
+            tab.info.hasPasswordForm ||
+            tab.pendingPasswordCapture
+          ) {
+            return;
+          }
+          void this.detectPasswordForm(wc, tab);
+        }, 1000);
       }
     } catch {
       // ignore if frame navigated away
     }
   }
 
-  async unlockPasswordVault(): Promise<{ ok: boolean; error?: string }> {
+  private armPasswordSubmitWatcher(wc: WebContents, tab: RuntimeTab, docUrl: string): void {
+    if (
+      wc.isDestroyed() ||
+      this.isPrivateWindow ||
+      this.isClosing ||
+      this.win.isDestroyed() ||
+      tab.passwordWatcherUrl === docUrl
+    ) {
+      return;
+    }
+    tab.passwordWatcherUrl = docUrl;
+    const armedEpoch = tab.navigationEpoch;
+    const expectedHost = this.extractHost(docUrl);
+
+    void wc
+      .executeJavaScriptInIsolatedWorld(
+        PASSWORD_ISOLATED_WORLD_ID,
+        [{ code: WAIT_FOR_LOGIN_SUBMIT_SCRIPT }],
+        false
+      )
+      .then((res: unknown) => {
+        if (tab.passwordWatcherUrl === docUrl) {
+          tab.passwordWatcherUrl = undefined;
+        }
+        if (wc.isDestroyed() || this.isPrivateWindow || this.isClosing || this.win.isDestroyed()) {
+          return;
+        }
+        if (!res || typeof res !== 'object') return;
+        const raw = res as {
+          username?: unknown;
+          password?: unknown;
+          host?: unknown;
+          origin?: unknown;
+          url?: unknown;
+          trigger?: unknown;
+        };
+        const password = typeof raw.password === 'string' ? raw.password : '';
+        if (!password || password.length > 4096) return;
+        const host = typeof raw.host === 'string' ? raw.host.trim().toLowerCase() : '';
+        const origin = typeof raw.origin === 'string' ? raw.origin.trim().toLowerCase() : '';
+        const url = typeof raw.url === 'string' ? raw.url : docUrl;
+        if (!host || !/^https?:\/\//.test(origin)) return;
+        if (expectedHost && host !== expectedHost) return;
+        if (this.isPasswordHostIgnored(host)) return;
+
+        const username = typeof raw.username === 'string' ? raw.username.trim().slice(0, 512) : '';
+        const trigger: PendingPasswordCapture['trigger'] =
+          raw.trigger === 'submit' ||
+          raw.trigger === 'enter' ||
+          raw.trigger === 'click' ||
+          raw.trigger === 'pagehide'
+            ? raw.trigger
+            : 'submit';
+
+        const navigatedAlready = tab.navigationEpoch !== armedEpoch;
+        tab.pendingPasswordCapture = {
+          host,
+          origin,
+          url,
+          username,
+          password,
+          trigger,
+          capturedAt: Date.now(),
+          navigatedSinceCapture: navigatedAlready
+        };
+
+        if (tab.pendingPasswordTimer) {
+          clearTimeout(tab.pendingPasswordTimer);
+          tab.pendingPasswordTimer = undefined;
+        }
+
+        // Fast localhost redirect may have already completed before the IPC promise resolved
+        if (navigatedAlready && !tab.info.isLoading) {
+          void this.detectPasswordForm(wc, tab);
+          return;
+        }
+
+        // Fallback check for SPA logins that unmount the password form without a full navigation
+        tab.pendingPasswordTimer = setTimeout(() => {
+          tab.pendingPasswordTimer = undefined;
+          if (
+            wc.isDestroyed() ||
+            this.isClosing ||
+            this.win.isDestroyed() ||
+            !tab.pendingPasswordCapture ||
+            tab.info.isLoading
+          ) {
+            return;
+          }
+          void this.detectPasswordForm(wc, tab);
+        }, 900);
+      })
+      .catch(() => {
+        if (tab.passwordWatcherUrl === docUrl) {
+          tab.passwordWatcherUrl = undefined;
+        }
+      });
+  }
+
+  private evaluatePendingPasswordCapture(
+    wc: WebContents,
+    tab: RuntimeTab,
+    hasForm: boolean,
+    currentUrl: string
+  ): void {
+    const capture = tab.pendingPasswordCapture;
+    if (!capture) return;
+
+    const ageMs = Date.now() - capture.capturedAt;
+    if (ageMs > 20_000 || tab.info.loadError || currentUrl.startsWith('chrome-error://')) {
+      this.clearTabPasswordCaptureState(tab);
+      if (hasForm && !this.isPrivateWindow) {
+        this.armPasswordSubmitWatcher(wc, tab, currentUrl);
+      }
+      return;
+    }
+
+    if (!hasForm) {
+      const currentHost = this.extractHost(currentUrl);
+      // Avoid false prompts if user typed a password without submitting and navigated cross-host
+      if (capture.trigger === 'pagehide' && currentHost !== capture.host) {
+        this.clearTabPasswordCaptureState(tab);
+        return;
+      }
+      this.clearTabPasswordCaptureState(tab);
+      this.presentPasswordSavePrompt(capture, tab);
+      return;
+    }
+
+    // Password form is still present:
+    // If a full page navigation completed (e.g. code-server POST /login rejected wrong password),
+    // discard immediately and re-arm watcher for the next attempt.
+    if (capture.navigatedSinceCapture) {
+      this.clearTabPasswordCaptureState(tab);
+      if (!this.isPrivateWindow && !this.isPasswordHostIgnored(capture.host)) {
+        this.armPasswordSubmitWatcher(wc, tab, currentUrl);
+      }
+      return;
+    }
+
+    // Same-document SPA still showing the login form: keep alive briefly for slow XHR logins,
+    // while re-arming the watcher so a quick wrong-password retry replaces the capture.
+    if (ageMs >= 3000) {
+      this.clearTabPasswordCaptureState(tab);
+      if (!this.isPrivateWindow && !this.isPasswordHostIgnored(capture.host)) {
+        this.armPasswordSubmitWatcher(wc, tab, currentUrl);
+      }
+      return;
+    }
+
+    if (!this.isPrivateWindow && !this.isPasswordHostIgnored(capture.host)) {
+      this.armPasswordSubmitWatcher(wc, tab, currentUrl);
+    }
+    if (!tab.pendingPasswordTimer) {
+      tab.pendingPasswordTimer = setTimeout(() => {
+        tab.pendingPasswordTimer = undefined;
+        if (
+          wc.isDestroyed() ||
+          this.isClosing ||
+          this.win.isDestroyed() ||
+          !tab.pendingPasswordCapture ||
+          tab.info.isLoading
+        ) {
+          return;
+        }
+        void this.detectPasswordForm(wc, tab);
+      }, 1500);
+    }
+  }
+
+  private presentPasswordSavePrompt(capture: PendingPasswordCapture, tab: RuntimeTab): void {
+    if (this.isPrivateWindow || this.win.isDestroyed() || this.isClosing) return;
+    if (!this.tabs.has(tab.info.id)) return;
+    if (!this.passwordStore.isAvailable()) return;
+    if (this.isPasswordHostIgnored(capture.host)) return;
+
+    // Only present if this tab is currently visible in the active Space
+    const rt = this.getSpaceRuntime(this.activeSpaceId);
+    const isVisibleTab =
+      tab.info.spaceId === this.activeSpaceId &&
+      (rt.activeTabId === tab.info.id || rt.splitRightTabId === tab.info.id);
+    if (!isVisibleTab) return;
+
+    // Never clobber an active modal, Command Bar, or security prompt
+    if (this.overlay !== null) return;
+
+    // Check unlocked vault in-memory (never unlocks macOS Keychain silently!)
+    const existing = this.passwordStore.findExactMatch(capture.host, capture.username);
+    if (existing && existing.password === capture.password) {
+      return;
+    }
+
+    const requestId = `pwsave-${crypto.randomUUID().slice(0, 10)}`;
+    this.pendingPasswordSave = {
+      requestId,
+      host: capture.host,
+      origin: capture.origin,
+      username: capture.username,
+      password: capture.password,
+      isUpdate: Boolean(existing),
+      existingId: existing?.id
+    };
+
+    this.setOverlay({
+      type: 'password-save-prompt',
+      requestId,
+      host: capture.host,
+      origin: capture.origin,
+      username: capture.username,
+      passwordLength: capture.password.length,
+      isUpdate: Boolean(existing),
+      existingId: existing?.id
+    });
+  }
+
+  async respondPasswordSavePrompt(
+    requestId: string,
+    payload: { action: 'save' | 'not-now' | 'never'; username?: string }
+  ): Promise<{ ok: boolean; error?: string }> {
+    const pending = this.pendingPasswordSave;
+    if (!pending || pending.requestId !== requestId) {
+      if (this.overlay?.type === 'password-save-prompt' && this.overlay.requestId === requestId) {
+        this.setOverlay(null);
+      }
+      return { ok: false, error: 'Prompt has expired.' };
+    }
+
+    if (payload.action === 'not-now') {
+      this.pendingPasswordSave = null;
+      if (this.overlay?.type === 'password-save-prompt' && this.overlay.requestId === requestId) {
+        this.setOverlay(null);
+      }
+      return { ok: true };
+    }
+
+    if (payload.action === 'never') {
+      const host = pending.host.trim().toLowerCase();
+      this.pendingPasswordSave = null;
+      if (host) {
+        this.configStore.update((draft) => {
+          const list = Array.isArray(draft.ignoredPasswordHosts) ? draft.ignoredPasswordHosts : [];
+          if (!list.includes(host)) {
+            draft.ignoredPasswordHosts = [...list, host].sort();
+          }
+        });
+      }
+      if (this.overlay?.type === 'password-save-prompt' && this.overlay.requestId === requestId) {
+        this.setOverlay(null);
+      }
+      this.refreshAutofillPopoversForOpenTabs();
+      this.services.scheduleBroadcastAll();
+      return { ok: true };
+    }
+
+    // action === 'save'
+    const finalUsername =
+      typeof payload.username === 'string' ? payload.username.trim().slice(0, 512) : pending.username;
+    const keepExistingId =
+      pending.existingId && finalUsername.toLowerCase() === pending.username.toLowerCase()
+        ? pending.existingId
+        : undefined;
+
+    try {
+      await this.passwordStore.upsert({
+        id: keepExistingId,
+        urlOrHost: pending.origin,
+        username: finalUsername,
+        password: pending.password
+      });
+      if (this.pendingPasswordSave?.requestId === requestId) {
+        this.pendingPasswordSave = null;
+      }
+      if (this.overlay?.type === 'password-save-prompt' && this.overlay.requestId === requestId) {
+        this.setOverlay(null);
+      }
+      this.refreshAutofillPopoversForOpenTabs();
+      this.services.scheduleBroadcastAll();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to save password' };
+    }
+  }
+
+  removeIgnoredPasswordHost(host: string): void {
+    const clean = host.trim().toLowerCase();
+    if (!clean) return;
+    let changed = false;
+    this.configStore.update((draft) => {
+      const list = Array.isArray(draft.ignoredPasswordHosts) ? draft.ignoredPasswordHosts : [];
+      const next = list.filter((h) => h !== clean);
+      if (next.length !== list.length) {
+        draft.ignoredPasswordHosts = next;
+        changed = true;
+      }
+    });
+    if (changed) {
+      for (const tab of this.tabs.values()) {
+        const wc = tab.view?.webContents;
+        if (!wc || wc.isDestroyed()) continue;
+        if (this.extractHost(wc.getURL() || tab.info.url) === clean) {
+          void this.detectPasswordForm(wc, tab);
+        }
+      }
+      this.services.scheduleBroadcastAll();
+    }
+  }
+
+  private hideAutofillPopoverForTab(wc: WebContents, tab: RuntimeTab): void {
+    tab.autofillPopoverKey = undefined;
+    if (wc.isDestroyed()) return;
+    void wc
+      .executeJavaScriptInIsolatedWorld(
+        PASSWORD_ISOLATED_WORLD_ID,
+        [{ code: HIDE_AUTOFILL_POPOVER_SCRIPT }],
+        false
+      )
+      .catch(() => {});
+  }
+
+  private refreshAutofillPopoversForOpenTabs(): void {
+    if (this.isClosing || this.win.isDestroyed()) return;
+    for (const tab of this.tabs.values()) {
+      const wc = tab.view?.webContents;
+      if (!wc || wc.isDestroyed()) continue;
+      if (!tab.info.hasPasswordForm && !tab.autofillPopoverKey) continue;
+      const currentUrl = wc.getURL() || tab.info.url;
+      if (tab.info.hasPasswordForm) {
+        this.syncAutofillPopoverForTab(wc, tab, currentUrl);
+      } else {
+        this.hideAutofillPopoverForTab(wc, tab);
+      }
+    }
+  }
+
+  private syncAutofillPopoverForTab(
+    wc: WebContents,
+    tab: RuntimeTab,
+    docUrl: string,
+    opts?: { autoOpen?: boolean; force?: boolean }
+  ): void {
+    if (wc.isDestroyed() || this.isClosing || this.win.isDestroyed()) return;
+    const host = this.extractHost(docUrl);
+    if (!host || !this.passwordStore.isAvailable()) {
+      if (tab.autofillPopoverKey) this.hideAutofillPopoverForTab(wc, tab);
+      return;
+    }
+
+    const vaultLocked = this.passwordStore.isLocked();
+    const matches = vaultLocked ? [] : this.passwordStore.findForPageUrl(docUrl);
+    const showLockedPrompt = vaultLocked && this.passwordStore.hasVaultFile();
+
+    if (!showLockedPrompt && matches.length === 0) {
+      if (tab.autofillPopoverKey) this.hideAutofillPopoverForTab(wc, tab);
+      return;
+    }
+
+    const theme = this.getResolvedTheme();
+    const touchIdAvailable = showLockedPrompt ? this.passwordStore.isTouchIdAvailable() : false;
+    const itemsKey = showLockedPrompt
+      ? `locked:${touchIdAvailable ? '1' : '0'}`
+      : matches.map((m) => `${m.id}:${m.username}`).join('|');
+    const popoverKey = `${docUrl}\0${theme}\0${itemsKey}`;
+    if (!opts?.force && !opts?.autoOpen && tab.autofillPopoverKey === popoverKey) {
+      return;
+    }
+
+    tab.autofillPopoverKey = popoverKey;
+    const armedEpoch = tab.navigationEpoch;
+    const code = buildAutofillPopoverScript({
+      host,
+      theme,
+      locked: showLockedPrompt,
+      touchIdAvailable,
+      items: matches.map((m) => ({ id: m.id, username: m.username })),
+      autoOpen: Boolean(opts?.autoOpen)
+    });
+
+    void wc
+      .executeJavaScriptInIsolatedWorld(PASSWORD_ISOLATED_WORLD_ID, [{ code }], false)
+      .then(async (res: unknown) => {
+        if (tab.autofillPopoverKey === popoverKey) {
+          tab.autofillPopoverKey = undefined;
+        }
+        if (
+          wc.isDestroyed() ||
+          this.isClosing ||
+          this.win.isDestroyed() ||
+          tab.navigationEpoch !== armedEpoch
+        ) {
+          return;
+        }
+        if (!res || typeof res !== 'object') return;
+        const choice = res as { action?: unknown; id?: unknown };
+        const freshUrl = wc.getURL() || docUrl;
+
+        if (choice.action === 'autofill' && typeof choice.id === 'string' && choice.id) {
+          await this.autofillPasswordById(choice.id, { wc, url: freshUrl });
+          if (!wc.isDestroyed() && !this.isClosing && !this.win.isDestroyed()) {
+            // Re-arm silently so if the user later clears the input, the popover reappears on focus
+            this.syncAutofillPopoverForTab(wc, tab, freshUrl, { force: true });
+          }
+          return;
+        }
+
+        if (choice.action === 'unlock') {
+          const unlockRes = await this.passwordStore.ensureUnlocked();
+          this.services.scheduleBroadcastAll();
+          if (wc.isDestroyed() || this.isClosing || this.win.isDestroyed()) return;
+          if (!unlockRes.ok) {
+            if (unlockRes.cancelled) {
+              this.syncAutofillPopoverForTab(wc, tab, freshUrl, { force: true });
+            } else {
+              this.setOverlay({ type: 'settings', initialTab: 'passwords' });
+            }
+            return;
+          }
+          const latestUrl = wc.getURL() || freshUrl;
+          const unlockedMatches = this.passwordStore.findForPageUrl(latestUrl);
+          if (unlockedMatches.length === 1) {
+            await this.autofillPasswordById(unlockedMatches[0].id, { wc, url: latestUrl });
+            if (!wc.isDestroyed() && !this.isClosing && !this.win.isDestroyed()) {
+              this.syncAutofillPopoverForTab(wc, tab, latestUrl, { force: true });
+            }
+          } else if (unlockedMatches.length > 1) {
+            this.syncAutofillPopoverForTab(wc, tab, latestUrl, { autoOpen: true, force: true });
+          } else {
+            this.hideAutofillPopoverForTab(wc, tab);
+          }
+        }
+      })
+      .catch(() => {
+        if (tab.autofillPopoverKey === popoverKey) {
+          tab.autofillPopoverKey = undefined;
+        }
+      });
+  }
+
+  async unlockPasswordVault(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
     const res = await this.passwordStore.ensureUnlocked();
+    if (res.ok) this.refreshAutofillPopoversForOpenTabs();
     this.services.scheduleBroadcastAll();
     return res;
   }
 
   lockPasswordVault(): void {
     this.passwordStore.lock();
+    this.passwordStore.isTouchIdAvailable(true);
+    this.refreshAutofillPopoversForOpenTabs();
     this.services.scheduleBroadcastAll();
   }
 
@@ -6207,8 +6810,9 @@ export class BrowserController {
     try {
       await this.passwordStore.upsert(input);
       if (this.overlay?.type === 'password-editor') {
-        this.setOverlay(null);
+        this.dismissOverlay();
       }
+      this.refreshAutofillPopoversForOpenTabs();
       this.services.scheduleBroadcastAll();
       return { ok: true };
     } catch (err) {
@@ -6218,6 +6822,7 @@ export class BrowserController {
 
   async deletePassword(id: string): Promise<void> {
     if (await this.passwordStore.delete(id)) {
+      this.refreshAutofillPopoversForOpenTabs();
       this.services.scheduleBroadcastAll();
     }
   }
@@ -6282,12 +6887,15 @@ export class BrowserController {
     return true;
   }
 
-  async autofillPasswordById(id: string): Promise<boolean> {
+  async autofillPasswordById(
+    id: string,
+    explicitTarget?: { wc: WebContents; url: string }
+  ): Promise<boolean> {
     const unlockRes = await this.passwordStore.ensureUnlocked();
     if (!unlockRes.ok) return false;
     const entry = this.passwordStore.getEntry(id);
-    const target = this.getActivePageTarget();
-    if (!entry || !target) return false;
+    const target = explicitTarget ?? this.getActivePageTarget();
+    if (!entry || !target || target.wc.isDestroyed()) return false;
     // Strict exact host[:port] match + block HTTPS -> HTTP credential downgrade
     if (!isCredentialCompatibleWithPage(entry, target.url)) return false;
 
@@ -6344,9 +6952,12 @@ export class BrowserController {
       const res = await this.passwordStore.ensureUnlocked();
       this.scheduleBroadcast();
       if (!res.ok) {
-        this.setOverlay({ type: 'settings', initialTab: 'passwords' });
+        if (!res.cancelled) {
+          this.setOverlay({ type: 'settings', initialTab: 'passwords' });
+        }
         return;
       }
+      this.refreshAutofillPopoversForOpenTabs();
     }
     const matches = this.passwordStore.findForPageUrl(target.url);
     if (matches.length === 1) {
@@ -6370,7 +6981,7 @@ export class BrowserController {
       template.push(
         { label: `Saved Logins for ${target!.host}`, enabled: false },
         ...matches.map((item) => ({
-          label: `Autofill: ${item.username}`,
+          label: `Autofill: ${item.username || '(Password only)'}`,
           click: () => void this.autofillPasswordById(item.id)
         })),
         { type: 'separator' }
@@ -6802,6 +7413,7 @@ export class BrowserController {
       savedPasswords: this.passwordStore.listSummaries(),
       passwordVaultAvailable: this.passwordStore.isAvailable(),
       passwordVaultLocked: this.passwordStore.isLocked(),
+      passwordVaultTouchIdAvailable: this.passwordStore.isTouchIdAvailable(),
       adBlockerStatus: this.adBlocker.getStatus(),
       secureDnsApplyError: this.services.getSecureDnsApplyError(),
       appUpdate: this.services.appUpdater.getState()

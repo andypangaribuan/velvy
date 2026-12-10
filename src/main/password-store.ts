@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { safeStorage } from 'electron';
+import { safeStorage, systemPreferences } from 'electron';
 import type { SavedPasswordSummary, SavePasswordInput } from '@shared/types';
 import { VELVY_CONFIG_DIR } from './config-store';
 
@@ -91,11 +91,12 @@ export class PasswordStore {
   private entries: StoredPasswordEntry[] = [];
   private unlocked = false;
   private lockGeneration = 0;
-  private unlockInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
+  private unlockInFlight: Promise<{ ok: boolean; cancelled?: boolean; error?: string }> | null = null;
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private lastKnownAvailable = true;
   private vaultFileExistsCache: boolean;
   private summariesCache: SavedPasswordSummary[] | null = null;
+  private touchIdCache: { value: boolean; checkedAt: number } | null = null;
 
   constructor() {
     this.vaultFileExistsCache = fs.existsSync(VELVY_PASSWORDS_PATH);
@@ -121,6 +122,28 @@ export class PasswordStore {
     return this.lastKnownAvailable;
   }
 
+  /**
+   * Returns true on macOS when Touch ID biometric authentication is currently available
+   * (cached for 15s so hot snapshot broadcasts never pay the ~7ms LAContext ObjC check).
+   */
+  isTouchIdAvailable(forceRefresh = false): boolean {
+    if (process.platform !== 'darwin') return false;
+    const now = Date.now();
+    if (!forceRefresh && this.touchIdCache && now - this.touchIdCache.checkedAt < 15_000) {
+      return this.touchIdCache.value;
+    }
+    let available = false;
+    try {
+      available =
+        typeof systemPreferences.canPromptTouchID === 'function' &&
+        systemPreferences.canPromptTouchID();
+    } catch {
+      available = false;
+    }
+    this.touchIdCache = { value: available, checkedAt: now };
+    return available;
+  }
+
   lock(): void {
     this.lockGeneration += 1;
     this.unlockInFlight = null;
@@ -138,7 +161,7 @@ export class PasswordStore {
     return run;
   }
 
-  async ensureUnlocked(): Promise<{ ok: boolean; error?: string }> {
+  async ensureUnlocked(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
     if (this.unlocked) return { ok: true };
     this.vaultFileExistsCache = fs.existsSync(VELVY_PASSWORDS_PATH);
     if (!this.vaultFileExistsCache) {
@@ -172,7 +195,9 @@ export class PasswordStore {
     }
   }
 
-  private async unlockFromDisk(gen: number): Promise<{ ok: boolean; error?: string }> {
+  private async unlockFromDisk(
+    gen: number
+  ): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
     try {
       const available = await safeStorage.isAsyncEncryptionAvailable();
       this.lastKnownAvailable = available;
@@ -192,6 +217,25 @@ export class PasswordStore {
         this.entries = [];
         this.unlocked = true;
         return { ok: true };
+      }
+
+      // Require native macOS Touch ID verification before decrypting an existing locked vault
+      if (this.isTouchIdAvailable(true)) {
+        try {
+          await systemPreferences.promptTouchID('unlock your saved passwords');
+        } catch (touchErr) {
+          const msg = touchErr instanceof Error ? touchErr.message : '';
+          if (/cancel|user/i.test(msg)) {
+            return { ok: false, cancelled: true, error: 'Touch ID authentication was cancelled.' };
+          }
+          return {
+            ok: false,
+            error: msg || 'Touch ID authentication failed.'
+          };
+        }
+        if (this.lockGeneration !== gen) {
+          return { ok: false, error: 'Vault was locked while unlocking.' };
+        }
       }
 
       const raw = JSON.parse(
@@ -338,6 +382,22 @@ export class PasswordStore {
     return found ? { ...found } : null;
   }
 
+  /**
+   * Finds an existing saved entry matching exact `host[:port]` and case-insensitive `username`
+   * (including empty `username === ''` for password-only apps such as `code-server`).
+   * Only reads in-memory entries when the vault is already unlocked (never prompts Keychain).
+   */
+  findExactMatch(host: string, username: string): StoredPasswordEntry | null {
+    if (this.isLocked()) return null;
+    const cleanHost = host.trim().toLowerCase();
+    const cleanUser = username.trim().toLowerCase();
+    if (!cleanHost) return null;
+    const found = this.entries.find(
+      (e) => e.host === cleanHost && e.username.toLowerCase() === cleanUser
+    );
+    return found ? { ...found } : null;
+  }
+
   listAllDecrypted(): StoredPasswordEntry[] {
     if (this.isLocked()) return [];
     return [...this.entries]
@@ -371,7 +431,7 @@ export class PasswordStore {
         const target = normalizeCredentialTarget(input.urlOrHost);
         const username = input.username?.trim() ?? '';
         const password = input.password ?? '';
-        if (!target || !username || !password) {
+        if (!target || !password) {
           skipped += 1;
           continue;
         }
@@ -430,10 +490,10 @@ export class PasswordStore {
       if (!target) {
         throw new Error('Enter a valid http:// or https:// URL or hostname.');
       }
-      const username = input.username.trim();
+      const username = (input.username ?? '').trim();
       const password = input.password;
-      if (!username || !password) {
-        throw new Error('Both username and password are required.');
+      if (!password) {
+        throw new Error('Password is required.');
       }
       const note = input.note?.trim() || undefined;
       const now = new Date().toISOString();

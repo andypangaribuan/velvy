@@ -269,9 +269,16 @@ const api = {
   autofillPassword: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.AUTOFILL_PASSWORD, id),
   capturePageLogin: (): Promise<void> => ipcRenderer.invoke(IPC.CAPTURE_PAGE_LOGIN),
   showPasswordMenu: (): Promise<void> => ipcRenderer.invoke(IPC.SHOW_PASSWORD_MENU),
-  unlockPasswordVault: (): Promise<{ ok: boolean; error?: string }> =>
+  unlockPasswordVault: (): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> =>
     ipcRenderer.invoke(IPC.UNLOCK_PASSWORD_VAULT),
   lockPasswordVault: (): Promise<void> => ipcRenderer.invoke(IPC.LOCK_PASSWORD_VAULT),
+  respondPasswordSavePrompt: (
+    requestId: string,
+    payload: { action: 'save' | 'not-now' | 'never'; username?: string }
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IPC.RESPOND_PASSWORD_SAVE_PROMPT, requestId, payload),
+  removeIgnoredPasswordHost: (host: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.REMOVE_IGNORED_PASSWORD_HOST, host),
 
   // Downloads
   openDownload: (id: string): Promise<void> => ipcRenderer.invoke(IPC.OPEN_DOWNLOAD, id),

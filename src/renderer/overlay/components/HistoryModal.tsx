@@ -125,8 +125,9 @@ export const HistoryModal: React.FC<Props> = React.memo(({ spaces }) => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
+        e.stopPropagation();
         if (confirmClearAll) {
           setConfirmClearAll(false);
         } else {
@@ -134,8 +135,8 @@ export const HistoryModal: React.FC<Props> = React.memo(({ spaces }) => {
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [confirmClearAll]);
 
   const spaceById = useMemo(() => {

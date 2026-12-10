@@ -69,7 +69,9 @@ Managed by [`src/main/ad-blocker.ts`](../src/main/ad-blocker.ts):
 
 Managed by [`src/main/password-store.ts`](../src/main/password-store.ts) and [`src/main/password-autofill.ts`](../src/main/password-autofill.ts):
 - Stored locally at `~/.config/velvy/passwords.enc.json` (`0o600`, atomic temp+rename) encrypted via Electron's async `safeStorage` (macOS Keychain). Never synced to any cloud.
-- **Lazy On-Demand Unlock**: Never accesses macOS Keychain during startup; unlocks only when the user unlocks the vault, autofills, reveals, copies, or saves a login (and can be re-locked anytime).
+- **Automatic Save / Update Password Prompt**: Watches visible login forms inside isolated V8 world `991` (supporting both password-only apps like `code-server` and standard username+password / SPA forms). After successful login (skipped on wrong-password reloads, identical already-saved passwords, Private windows, and ignored hosts), displays a floating top-right **Save password?** / **Update password?** card with **Save** (or **Update**), **Not Now**, and **Never** (persisted in `ignoredPasswordHosts` and removable anytime under **Settings → Passwords → Never Saved Sites**). Plaintext passwords stay strictly in Main Process memory until saved or dismissed and are never included in snapshot broadcasts.
+- **Inline Autofill Popover**: When focusing or opening a login form (including autofocused fields like `code-server`'s `/login`), Velvy anchors a non-intrusive Closed Shadow DOM (`world 991`) popover directly under the input offering 1-click **Fill** for matching saved logins (or 1-click **Unlock Vault & Autofill** when the encrypted vault on disk is still locked) without ever exposing plaintext passwords to the page DOM. Supports mouse click, `↓`/`↑` + `Enter`, `Esc`, and auto-hides the moment you start typing manually; manual triggers (`⌘⇧\`, URL bar Key icon, and right-click → **Autofill Password**) also remain available.
+- **Lazy On-Demand Touch ID Unlock**: Never accesses macOS Keychain or Touch ID during startup or page load; unlocks only when the user unlocks the vault, autofills, reveals, copies, or explicitly clicks **Save** — prompting native macOS Touch ID (`systemPreferences.promptTouchID('unlock your saved passwords')`) whenever Touch ID hardware is available (falling back cleanly to macOS Keychain on Macs without Touch ID or in clamshell mode). Can be re-locked anytime from **Settings → Passwords**.
 - **Strict Matching & Anti-Downgrade**: Enforces exact `host[:port]` equality and blocks HTTPS → HTTP credential downgrade. Isolated-world (`991`) autofill re-verifies `window.location.host` and `window.location.protocol === 'https:'` right before filling, supports open Shadow DOM forms, and skips navbar search inputs.
 - **Concealed Clipboard Copy**: Copies passwords atomically using Electron 45's `clipboard.write([new ClipboardItem(...)])` with macOS `org.nspasteboard.ConcealedType` + `org.nspasteboard.TransientType` markers and auto-clears the clipboard after 30 seconds (or window close) if unchanged.
 - **CSV Import & Export** ([`src/main/data-transfer.ts`](../src/main/data-transfer.ts)): RFC 4180 CSV parser supporting Chrome, Safari, Firefox, Edge, Brave, Arc, Bitwarden, and 1Password exports (imported in a single atomic encrypted `upsertMany` write) and Chrome-compatible CSV export (`0o600`) gated behind an explicit unencrypted-export warning dialog.
@@ -150,6 +152,7 @@ All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../sr
     "customTemplates": ""
   },
   "pageModifications": [],
+  "ignoredPasswordHosts": [],
   "unpackedExtensions": [],
   "disabledExtensionIds": [],
   "recentUrls": []

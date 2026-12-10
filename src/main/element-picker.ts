@@ -21,9 +21,7 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     host.id = HOST_ID;
     host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
     const shadow = host.attachShadow({ mode: 'closed' });
-
-    const style = document.createElement('style');
-    style.textContent = \`
+    const cssText = \`
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
       .box {
         position: fixed;
@@ -92,6 +90,21 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       .cancel:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
     \`;
 
+    let adopted = false;
+    try {
+      if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(cssText);
+        shadow.adoptedStyleSheets = [sheet];
+        adopted = true;
+      }
+    } catch {}
+    if (!adopted) {
+      const style = document.createElement('style');
+      style.textContent = cssText;
+      shadow.appendChild(style);
+    }
+
     const box = document.createElement('div');
     box.className = 'box';
 
@@ -106,7 +119,6 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       '<span class="hint">Click to hide &bull; ↑/↓ parent/child &bull; Esc cancel</span>' +
       '<button class="cancel" type="button">Cancel</button>';
 
-    shadow.appendChild(style);
     shadow.appendChild(box);
     shadow.appendChild(tag);
     shadow.appendChild(hud);

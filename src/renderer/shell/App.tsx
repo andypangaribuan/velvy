@@ -1009,7 +1009,9 @@ export const ShellApp: React.FC = () => {
                           title={
                             matchCount > 0
                               ? `${matchCount} saved ${matchCount === 1 ? 'login' : 'logins'} for ${host} (⌘⇧\\ to autofill)`
-                              : `Save login for ${host}`
+                              : snapshot.passwordVaultLocked
+                                ? `Unlock password vault & autofill for ${host} (⌘⇧\\)`
+                                : `Save login for ${host}`
                           }
                           className={`p-1 rounded-md hover:bg-white/15 shrink-0 transition-colors ${
                             matchCount > 0

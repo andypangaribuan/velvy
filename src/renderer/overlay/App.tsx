@@ -11,6 +11,7 @@ import {
   CertPromptModal,
   ExtensionPermissionPromptModal,
   PasswordEditorModal,
+  PasswordSavePromptModal,
   PermissionPromptModal
 } from './components/SecurityModals';
 import { SettingsModal } from './components/SettingsModal';
@@ -46,6 +47,29 @@ export const OverlayApp: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [snapshot?.draggingResize]);
+
+  const activeOverlay = snapshot?.overlay ?? null;
+
+  // Bubble-phase Escape fallback for overlayView: lets nested sub-dialogs & inline confirmations
+  // consume Escape first via e.preventDefault(), and closes the outer modal when unhandled.
+  useEffect(() => {
+    if (!activeOverlay || activeOverlay.type === 'tab-switcher') return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      if (activeOverlay.type === 'find') {
+        void window.velvy.stopFind();
+      } else if (activeOverlay.type === 'password-save-prompt') {
+        void window.velvy.respondPasswordSavePrompt(activeOverlay.requestId, {
+          action: 'not-now'
+        });
+      } else {
+        void window.velvy.hideOverlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeOverlay]);
 
   if (!snapshot) return null;
 
@@ -150,6 +174,8 @@ export const OverlayApp: React.FC = () => {
           state={ov}
         />
       );
+    case 'password-save-prompt':
+      return <PasswordSavePromptModal key={ov.requestId} prompt={ov} />;
     case 'extensions':
       return <ExtensionsModal snapshot={snapshot} />;
     case 'history':

@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   FileJson,
+  FingerprintPattern,
   FolderOpen,
   Globe,
   Keyboard,
@@ -79,6 +80,7 @@ import {
   type ShortcutMap,
   type ShortcutOverrides
 } from '@shared/shortcuts';
+import { PasswordEditorModal } from './SecurityModals';
 
 const THEME_OPTIONS: ReadonlyArray<{
   id: ThemeMode;
@@ -258,7 +260,6 @@ export const SettingsModal: React.FC<{
   initialTab?: SettingsTab;
 }> = ({ snapshot, initialTab }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
-  const [hoverPeek, setHoverPeek] = useState(snapshot.config.hoverPeekEnabled);
   const [autoSleepMinutes, setAutoSleepMinutes] = useState(
     String(snapshot.config.autoSleepMinutes ?? 10)
   );
@@ -320,6 +321,9 @@ export const SettingsModal: React.FC<{
   const [copiedUpdates, setCopiedUpdates] = useState(false);
   const [showHiddenEngineTools, setShowHiddenEngineTools] = useState(false);
   const [confirmReplaceApp, setConfirmReplaceApp] = useState(false);
+  const [passwordEditorState, setPasswordEditorState] = useState<{ passwordId?: string } | null>(
+    null
+  );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyPwdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyUpdatesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -369,6 +373,27 @@ export const SettingsModal: React.FC<{
   useEffect(() => {
     setCustomDnsDraft(persistedSecureDns.customTemplates);
   }, [persistedSecureDns.customTemplates]);
+
+  useEffect(() => {
+    setAutoSleepMinutes(String(snapshot.config.autoSleepMinutes ?? 10));
+  }, [snapshot.config.autoSleepMinutes]);
+
+  useEffect(() => {
+    setSearchEngine(snapshot.config.searchEngine ?? 'google');
+  }, [snapshot.config.searchEngine]);
+
+  useEffect(() => {
+    if (!confirmReplaceApp) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmReplaceApp(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [confirmReplaceApp]);
 
   useEffect(() => {
     if (persistedSecureDns.mode === 'automatic' || persistedSecureDns.mode === 'secure') {
@@ -489,7 +514,6 @@ export const SettingsModal: React.FC<{
   }, [autoSleepMinutes]);
 
   const isDirty = useMemo(() => {
-    if (hoverPeek !== snapshot.config.hoverPeekEnabled) return true;
     if (normalizedSleepMinutes !== (snapshot.config.autoSleepMinutes ?? 10)) return true;
     if (searchEngine !== (snapshot.config.searchEngine ?? 'google')) return true;
     if (customSearchUrl.trim() !== (snapshot.config.customSearchUrl ?? '').trim()) return true;
@@ -506,7 +530,6 @@ export const SettingsModal: React.FC<{
     }
     return false;
   }, [
-    hoverPeek,
     normalizedSleepMinutes,
     searchEngine,
     customSearchUrl,
@@ -759,7 +782,6 @@ export const SettingsModal: React.FC<{
 
   const handleDiscard = (): void => {
     setRecordingId(null);
-    setHoverPeek(snapshot.config.hoverPeekEnabled);
     setAutoSleepMinutes(String(snapshot.config.autoSleepMinutes ?? 10));
     setSearchEngine(snapshot.config.searchEngine ?? 'google');
     setCustomSearchUrl(snapshot.config.customSearchUrl ?? '');
@@ -788,7 +810,6 @@ export const SettingsModal: React.FC<{
       ? customSearchUrl.trim()
       : '';
     await window.velvy.updateSettings({
-      hoverPeekEnabled: hoverPeek,
       autoSleepMinutes: normalizedSleepMinutes,
       searchEngine,
       customSearchUrl: cleanedCustomUrl,
@@ -894,7 +915,16 @@ export const SettingsModal: React.FC<{
   return (
     <div
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) void window.velvy.hideOverlay();
+        if (e.target !== e.currentTarget) return;
+        if (recordingId !== null) {
+          setRecordingId(null);
+          return;
+        }
+        if (passwordEditorState !== null) {
+          setPasswordEditorState(null);
+          return;
+        }
+        void window.velvy.hideOverlay();
       }}
       className="h-full w-full flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
     >
@@ -1544,7 +1574,17 @@ export const SettingsModal: React.FC<{
                         <button
                           key={eng.id}
                           type="button"
-                          onClick={() => setSearchEngine(eng.id)}
+                          onClick={() => {
+                            setSearchEngine(eng.id);
+                            if (eng.id !== 'custom') {
+                              void window.velvy.updateSettings({ searchEngine: eng.id });
+                            } else if (/^https?:\/\//i.test(customSearchUrl.trim())) {
+                              void window.velvy.updateSettings({
+                                searchEngine: 'custom',
+                                customSearchUrl: customSearchUrl.trim()
+                              });
+                            }
+                          }}
                           className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
                             selected
                               ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
@@ -1799,15 +1839,22 @@ export const SettingsModal: React.FC<{
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={hoverPeek}
-                    onClick={() => setHoverPeek((prev) => !prev)}
+                    aria-checked={snapshot.config.hoverPeekEnabled}
+                    aria-label="Hover-to-Peek Sidebar"
+                    onClick={() =>
+                      void window.velvy.updateSettings({
+                        hoverPeekEnabled: !snapshot.config.hoverPeekEnabled
+                      })
+                    }
                     className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
-                      hoverPeek ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                      snapshot.config.hoverPeekEnabled
+                        ? 'bg-indigo-600'
+                        : 'bg-[var(--velvy-switch-off)]'
                     }`}
                   >
                     <span
                       className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-                        hoverPeek ? 'translate-x-4' : 'translate-x-0'
+                        snapshot.config.hoverPeekEnabled ? 'translate-x-4' : 'translate-x-0'
                       }`}
                     />
                   </button>
@@ -1850,7 +1897,12 @@ export const SettingsModal: React.FC<{
                             <button
                               key={preset.label}
                               type="button"
-                              onClick={() => setAutoSleepMinutes(String(preset.minutes))}
+                              onClick={() => {
+                                setAutoSleepMinutes(String(preset.minutes));
+                                void window.velvy.updateSettings({
+                                  autoSleepMinutes: preset.minutes
+                                });
+                              }}
                               className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
                                 selected
                                   ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/40'
@@ -2294,7 +2346,7 @@ export const SettingsModal: React.FC<{
                     <button
                       type="button"
                       disabled={!snapshot.passwordVaultAvailable}
-                      onClick={() => void window.velvy.showOverlay({ type: 'password-editor' })}
+                      onClick={() => setPasswordEditorState({})}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium transition-colors"
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -2339,15 +2391,20 @@ export const SettingsModal: React.FC<{
                 )}
 
                 {snapshot.passwordVaultLocked ? (
-                  <div className="p-6 rounded-xl border border-white/[0.1] bg-white/[0.02] text-center space-y-3">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center mx-auto">
-                      <Lock className="w-5 h-5 text-emerald-300" />
+                  <div className="p-6 rounded-xl border border-white/[0.1] bg-white/[0.02] text-center space-y-3.5">
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center mx-auto">
+                      {snapshot.passwordVaultTouchIdAvailable ? (
+                        <FingerprintPattern className="w-5 h-5 text-emerald-300" />
+                      ) : (
+                        <Lock className="w-5 h-5 text-emerald-300" />
+                      )}
                     </div>
                     <div className="space-y-1">
                       <div className="text-white/90 font-medium">Local Password Vault is Locked</div>
                       <p className="text-[11px] text-white/50 max-w-sm mx-auto">
-                        Velvy only unlocks your encrypted vault on demand so macOS Keychain is
-                        never prompted during startup.
+                        {snapshot.passwordVaultTouchIdAvailable
+                          ? 'Use Touch ID to unlock your encrypted macOS Keychain vault. Velvy never prompts during startup.'
+                          : 'Velvy only unlocks your encrypted vault on demand so macOS Keychain is never prompted during startup.'}
                       </p>
                     </div>
                     <button
@@ -2371,10 +2428,20 @@ export const SettingsModal: React.FC<{
                           if (isMountedRef.current) setVaultUnlocking(false);
                         }
                       }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-medium transition-colors"
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-medium transition-colors"
                     >
-                      <Unlock className="w-3.5 h-3.5" />
-                      {vaultUnlocking ? 'Unlocking…' : 'Unlock Vault with macOS Keychain'}
+                      {snapshot.passwordVaultTouchIdAvailable ? (
+                        <FingerprintPattern className="w-4 h-4" />
+                      ) : (
+                        <Unlock className="w-3.5 h-3.5" />
+                      )}
+                      {vaultUnlocking
+                        ? snapshot.passwordVaultTouchIdAvailable
+                          ? 'Waiting for Touch ID…'
+                          : 'Unlocking…'
+                        : snapshot.passwordVaultTouchIdAvailable
+                          ? 'Unlock with Touch ID'
+                          : 'Unlock Vault with macOS Keychain'}
                     </button>
                   </div>
                 ) : filteredPasswords.length === 0 ? (
@@ -2386,11 +2453,25 @@ export const SettingsModal: React.FC<{
                         : 'No saved passwords match your filter'}
                     </div>
                     <p className="text-[11px] text-white/45 max-w-sm mx-auto">
-                      Click <strong className="text-white/75">Add Password</strong> above, or
-                      right-click any login form and choose{' '}
-                      <strong className="text-white/75">Save Login from Page…</strong> (or click the
-                      key icon in the URL bar).
+                      {snapshot.savedPasswords.length === 0 ? (
+                        <>
+                          Velvy automatically offers to save logins when you sign in. You can also
+                          click <strong className="text-white/75">Add Password</strong> above,
+                          right-click any login form, or click the key icon in the URL bar.
+                        </>
+                      ) : (
+                        <>No saved passwords match &ldquo;{passwordQuery.trim()}&rdquo;.</>
+                      )}
                     </p>
+                    {snapshot.savedPasswords.length > 0 && passwordQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setPasswordQuery('')}
+                        className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white/80"
+                      >
+                        Clear filter
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
@@ -2413,7 +2494,13 @@ export const SettingsModal: React.FC<{
                               )}
                             </div>
                             <div className="flex items-center gap-2 text-[11px] text-white/60 font-mono">
-                              <span className="truncate">{item.username}</span>
+                              <span
+                                className={
+                                  item.username ? 'truncate' : 'truncate italic text-white/40 font-sans'
+                                }
+                              >
+                                {item.username || '(Password only)'}
+                              </span>
                               <span className="text-white/25">•</span>
                               <span className="truncate text-white/75 select-text">
                                 {revealed ? revealed : '••••••••••••'}
@@ -2454,12 +2541,7 @@ export const SettingsModal: React.FC<{
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                void window.velvy.showOverlay({
-                                  type: 'password-editor',
-                                  passwordId: item.id
-                                })
-                              }
+                              onClick={() => setPasswordEditorState({ passwordId: item.id })}
                               title="Edit password"
                               className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors"
                             >
@@ -2490,6 +2572,42 @@ export const SettingsModal: React.FC<{
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {(snapshot.config.ignoredPasswordHosts?.length ?? 0) > 0 && (
+                  <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] font-medium text-white/85">
+                          Never Saved Sites
+                        </div>
+                        <div className="text-[10px] text-white/45">
+                          Velvy will not prompt to save passwords on these hosts.
+                        </div>
+                      </div>
+                      <span className="text-[10px] text-white/45 tabular-nums">
+                        {snapshot.config.ignoredPasswordHosts.length}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-white/[0.06]">
+                      {snapshot.config.ignoredPasswordHosts.map((host) => (
+                        <div
+                          key={host}
+                          className="px-3.5 py-2 flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span className="font-mono text-white/75 truncate">{host}</span>
+                          <button
+                            type="button"
+                            onClick={() => void window.velvy.removeIgnoredPasswordHost(host)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-rose-500/20 text-[10px] text-white/70 hover:text-rose-200 transition-colors shrink-0"
+                          >
+                            <X className="w-3 h-3" />
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
@@ -4073,6 +4191,33 @@ export const SettingsModal: React.FC<{
           </div>
         </div>
       </div>
+
+      {passwordEditorState !== null && (
+        <PasswordEditorModal
+          key={passwordEditorState.passwordId ?? 'settings-new-password'}
+          snapshot={snapshot}
+          state={{
+            type: 'password-editor',
+            passwordId: passwordEditorState.passwordId
+          }}
+          nested
+          onClose={() => setPasswordEditorState(null)}
+          onChanged={(changedId) => {
+            if (!changedId) return;
+            const t = revealTimersRef.current.get(changedId);
+            if (t) {
+              clearTimeout(t);
+              revealTimersRef.current.delete(changedId);
+            }
+            setRevealedPasswords((prev) => {
+              if (!(changedId in prev)) return prev;
+              const next = { ...prev };
+              delete next[changedId];
+              return next;
+            });
+          }}
+        />
+      )}
     </div>
   );
 };

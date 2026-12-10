@@ -121,6 +121,7 @@ export function createDefaultConfig(): VelvyConfig {
     spaceRoutingRules: [],
     trustedCerts: [],
     sitePermissions: [],
+    ignoredPasswordHosts: [],
     adBlocker: {
       enabled: true,
       mode: 'ads-and-trackers',
@@ -310,6 +311,16 @@ export class ConfigStore {
                     (r.decision === 'allow' || r.decision === 'deny')
                 )
             )
+          : [],
+        ignoredPasswordHosts: Array.isArray(parsed.ignoredPasswordHosts)
+          ? Array.from(
+              new Set(
+                parsed.ignoredPasswordHosts
+                  .filter((h): h is string => typeof h === 'string')
+                  .map((h) => h.trim().toLowerCase())
+                  .filter(Boolean)
+              )
+            ).sort()
           : [],
         adBlocker: normalizeAdBlockerConfig(parsed.adBlocker, defaults.adBlocker),
         secureDns: normalizeSecureDnsConfig(parsed.secureDns, defaults.secureDns),

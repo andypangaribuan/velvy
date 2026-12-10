@@ -39,11 +39,9 @@ export const OverlayApp: React.FC = () => {
       }
     };
     window.addEventListener('mouseup', onUp);
-    window.addEventListener('blur', onUp);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('mouseup', onUp);
-      window.removeEventListener('blur', onUp);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [snapshot?.draggingResize]);
@@ -80,11 +78,9 @@ export const OverlayApp: React.FC = () => {
       <div
         className="h-full w-full cursor-col-resize bg-transparent"
         onMouseMove={(e) => {
-          // If primary mouse button was released outside the window, end drag immediately
-          if ((e.buttons & 1) === 0) {
-            void window.velvy.endResizeDrag();
-            return;
-          }
+          // Ignore Chromium's synthetic initial mousemove (buttons === 0) when overlayView becomes
+          // visible over the pointer right after mousedown started in shellView.
+          if ((e.buttons & 1) === 0) return;
           const insets = getWindowFrameInsets(
             snapshot.config.windowBezel ?? true,
             snapshot.windowOuterCornerRadius,
@@ -100,6 +96,7 @@ export const OverlayApp: React.FC = () => {
             void window.velvy.setSplitRatio(ratio);
           }
         }}
+        onMouseDown={() => void window.velvy.endResizeDrag()}
         onMouseUp={() => void window.velvy.endResizeDrag()}
       />
     );

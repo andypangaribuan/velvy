@@ -54,7 +54,9 @@ const CLEAR_OPTIONS: Array<{ range: HistoryClearRange; label: string }> = [
 const HistoryFavicon: React.FC<{ src?: string }> = ({ src }) => {
   const [failed, setFailed] = useState(false);
   const safeInline =
-    typeof src === 'string' && src.length <= 2048 && /^data:image\/(png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon|gif);base64,/i.test(src)
+    typeof src === 'string' &&
+    src.length <= 65536 &&
+    /^data:image\/(png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon|gif|svg\+xml);base64,/i.test(src)
       ? src
       : undefined;
   useEffect(() => {

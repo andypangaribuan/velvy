@@ -104,6 +104,11 @@ import {
   sanitizeCssSelector
 } from './element-picker';
 import { ExtensionManager } from './extension-manager';
+import {
+  clearFaviconCacheForPartition,
+  discoverDocumentFaviconUrls,
+  resolveTabFaviconDataUri
+} from './favicon-fetcher';
 import { HistoryStore } from './history-store';
 import { LayoutManager, type LayoutState } from './layout-manager';
 import {
@@ -203,6 +208,7 @@ interface RuntimeTab {
   partition: string;
   lastActivatedAt: number;
   navigationEpoch: number;
+  faviconSeq: number;
   passwordWatcherUrl?: string;
   autofillPopoverKey?: string;
   pendingPasswordCapture?: PendingPasswordCapture;
@@ -234,6 +240,7 @@ interface RuntimeGlance {
   isAudible: boolean;
   isMuted: boolean;
   blockedCount: number;
+  faviconSeq: number;
 }
 
 interface SpaceRuntime {
@@ -814,6 +821,7 @@ export class BrowserController {
 
     // Detach listeners and scrub ephemeral Private storage strictly AFTER all Private views/popups closed
     if (this.isPrivateWindow && this.privatePartition) {
+      clearFaviconCacheForPartition(this.privatePartition);
       const privSes = session.fromPartition(this.privatePartition);
       this.services.teardownPrivateSession(privSes);
     }
@@ -1174,7 +1182,8 @@ export class BrowserController {
         view: null,
         partition: this.getPartitionForSpace(space),
         lastActivatedAt: Date.now(),
-        navigationEpoch: 0
+        navigationEpoch: 0,
+        faviconSeq: 0
       };
 
       this.tabs.set(id, runtimeTab);
@@ -1657,7 +1666,8 @@ export class BrowserController {
       view: null,
       partition,
       lastActivatedAt: Date.now(),
-      navigationEpoch: 0
+      navigationEpoch: 0,
+      faviconSeq: 0
     };
     this.tabs.set(id, runtimeTab);
     this.mountTabView(runtimeTab, url);
@@ -1713,19 +1723,45 @@ export class BrowserController {
     return runtimeTab;
   }
 
-  private sanitizeTabFavicon(rawFavicon: string): string | undefined {
-    const trimmed = (rawFavicon || '').trim();
-    if (!trimmed) return undefined;
-    if (this.isPrivateWindow) {
-      // Never pass external http(s): favicon URLs to shellView/overlayView (which share session.defaultSession)
-      return trimmed.startsWith('data:image/') && trimmed.length <= 4096 ? trimmed : undefined;
+  private async updateTabFaviconFromCandidates(
+    wc: WebContents,
+    tab: RuntimeTab,
+    ses: Session,
+    candidates: string[]
+  ): Promise<void> {
+    if (wc.isDestroyed() || this.isClosing || this.win.isDestroyed()) return;
+    if (candidates.length === 0) return;
+
+    const seq = ++tab.faviconSeq;
+    const expectedEpoch = tab.navigationEpoch;
+    const pageUrl = wc.getURL() || tab.info.url;
+    const resolved = await resolveTabFaviconDataUri({
+      ses,
+      partition: tab.partition,
+      wc,
+      pageUrl,
+      candidates
+    });
+
+    if (
+      !resolved ||
+      wc.isDestroyed() ||
+      this.isClosing ||
+      this.win.isDestroyed() ||
+      tab.faviconSeq !== seq ||
+      tab.navigationEpoch !== expectedEpoch
+    ) {
+      return;
     }
-    if (trimmed.startsWith('data:image/')) {
-      return trimmed.length <= 16384 ? trimmed : undefined;
+
+    if (resolved !== tab.info.favicon) {
+      tab.info.favicon = resolved;
+      if (!this.isPrivateWindow) {
+        this.historyStore.updateMetadata(tab.info.url, { favicon: resolved });
+        if (tab.info.kind !== 'favorite') this.schedulePersistSession();
+      }
+      this.scheduleBroadcast();
     }
-    return trimmed.length <= 2048 && (trimmed.startsWith('https://') || trimmed.startsWith('http://'))
-      ? trimmed
-      : undefined;
   }
 
   private clearLinkPreviewStateForWc(wcId: number): void {
@@ -1911,6 +1947,22 @@ export class BrowserController {
         });
       }
       void this.detectPasswordForm(wc, tab, { scheduleLateRecheck: true });
+      // Fallback discovery if page-favicon-updated never delivered a usable icon (e.g. cached/custom self-hosted apps)
+      if (!tab.info.favicon && !tab.info.loadError && /^https?:\/\//i.test(tab.info.url)) {
+        const expectedEpoch = tab.navigationEpoch;
+        const pageUrl = wc.getURL() || tab.info.url;
+        void discoverDocumentFaviconUrls(wc, pageUrl).then((discovered) => {
+          if (
+            discovered.length === 0 ||
+            wc.isDestroyed() ||
+            tab.navigationEpoch !== expectedEpoch ||
+            tab.info.favicon
+          ) {
+            return;
+          }
+          void this.updateTabFaviconFromCandidates(wc, tab, ses, discovered);
+        });
+      }
     });
 
     wc.on('render-process-gone', (_e, details) => {
@@ -1955,20 +2007,14 @@ export class BrowserController {
 
     wc.on('page-favicon-updated', (_e, favicons) => {
       if (favicons.length > 0) {
-        const safeFav = this.sanitizeTabFavicon(favicons[0]);
-        if (safeFav !== tab.info.favicon) {
-          tab.info.favicon = safeFav;
-          if (!this.isPrivateWindow && safeFav) {
-            this.historyStore.updateMetadata(tab.info.url, { favicon: safeFav });
-            if (tab.info.kind !== 'favorite') this.schedulePersistSession();
-          }
-          this.scheduleBroadcast();
-        }
+        void this.updateTabFaviconFromCandidates(wc, tab, ses, favicons);
       }
     });
 
     wc.on('did-navigate', () => {
+      const prevHost = this.extractHost(tab.info.url);
       tab.navigationEpoch += 1;
+      tab.faviconSeq += 1;
       tab.passwordWatcherUrl = undefined;
       tab.autofillPopoverKey = undefined;
       if (tab.latePasswordCheckTimer) {
@@ -1982,6 +2028,11 @@ export class BrowserController {
       this.clearLinkPreviewStateForWc(wcId);
       syncNavState();
       const targetUrl = wc.getURL() || tab.info.url;
+      const nextHost = this.extractHost(targetUrl);
+      if (prevHost && nextHost !== prevHost && tab.info.favicon) {
+        tab.info.favicon = undefined;
+        this.scheduleBroadcast();
+      }
       const freshTitle = wc.getTitle() || targetUrl;
       if (!this.isPrivateWindow && targetUrl && !targetUrl.startsWith('chrome-error://')) {
         this.historyStore.record({
@@ -4572,7 +4623,8 @@ export class BrowserController {
       canGoForward: false,
       isAudible: false,
       isMuted: false,
-      blockedCount: 0
+      blockedCount: 0,
+      faviconSeq: 0
     };
     this.glance = glance;
 
@@ -4652,17 +4704,28 @@ export class BrowserController {
 
     wc.on('page-favicon-updated', (_e, favicons) => {
       if (this.glance !== glance || favicons.length === 0) return;
-      const safeFav = this.sanitizeTabFavicon(favicons[0]);
-      if (safeFav !== glance.favicon) {
-        glance.favicon = safeFav;
-        if (!this.isPrivateWindow && safeFav) {
-          this.historyStore.updateMetadata(glance.url, { favicon: safeFav });
+      const seq = ++glance.faviconSeq;
+      const pageUrl = wc.getURL() || glance.url;
+      void resolveTabFaviconDataUri({
+        ses,
+        partition: glance.partition,
+        wc,
+        pageUrl,
+        candidates: favicons
+      }).then((resolved) => {
+        if (!resolved || this.glance !== glance || glance.faviconSeq !== seq) return;
+        if (resolved !== glance.favicon) {
+          glance.favicon = resolved;
+          if (!this.isPrivateWindow) {
+            this.historyStore.updateMetadata(glance.url, { favicon: resolved });
+          }
+          this.scheduleBroadcast();
         }
-        this.scheduleBroadcast();
-      }
+      });
     });
 
     wc.on('did-navigate', () => {
+      glance.faviconSeq += 1;
       this.clearLinkPreviewStateForWc(glanceWcId);
       syncGlanceNav();
       const targetUrl = wc.getURL() || glance.url;

@@ -93,6 +93,16 @@ export const ShellApp: React.FC = () => {
   const mountedRef = useRef(true);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const [localDragMode, setLocalDragMode] = useState<'sidebar' | 'split' | null>(null);
+  const prevSnapshotDragRef = useRef<'sidebar' | 'split' | null>(null);
+
+  useEffect(() => {
+    const cur = snapshot?.draggingResize ?? null;
+    if (prevSnapshotDragRef.current !== null && cur === null) {
+      setLocalDragMode(null);
+    }
+    prevSnapshotDragRef.current = cur;
+  }, [snapshot?.draggingResize]);
 
   const shortcuts = useMemo(
     () => resolveShortcuts(snapshot?.config.shortcuts),
@@ -171,18 +181,52 @@ export const ShellApp: React.FC = () => {
     setRenaming(null);
   };
 
+  const activeDragMode = localDragMode ?? snapshot?.draggingResize ?? null;
+
   useEffect(() => {
-    if (!snapshot?.draggingResize) return;
+    if (!activeDragMode) return;
+    const onMove = (e: MouseEvent): void => {
+      if ((e.buttons & 1) === 0) {
+        setLocalDragMode(null);
+        void window.velvy.endResizeDrag();
+        return;
+      }
+      const cur = snapshotRef.current;
+      if (!cur) return;
+      const insets = getWindowFrameInsets(
+        cur.config.windowBezel ?? true,
+        cur.windowOuterCornerRadius,
+        cur.config.windowBezelWidth
+      );
+      if (activeDragMode === 'sidebar') {
+        void window.velvy.setSidebarWidth(e.clientX - Math.round(insets.left / 2));
+      } else {
+        const leftEdge = (cur.sidebarCollapsed ? 0 : cur.sidebarWidth) + insets.left;
+        const contentWidth = Math.max(240, window.innerWidth - leftEdge - insets.right);
+        const ratio = (e.clientX - leftEdge) / contentWidth;
+        void window.velvy.setSplitRatio(ratio);
+      }
+    };
     const onEnd = (): void => {
+      setLocalDragMode(null);
       void window.velvy.endResizeDrag();
     };
-    window.addEventListener('mouseup', onEnd);
-    window.addEventListener('blur', onEnd);
-    return () => {
-      window.removeEventListener('mouseup', onEnd);
-      window.removeEventListener('blur', onEnd);
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setLocalDragMode(null);
+        void window.velvy.endResizeDrag();
+      }
     };
-  }, [snapshot?.draggingResize]);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [activeDragMode]);
 
   useEffect(() => {
     setBookmarkTransferMsg(null);
@@ -196,6 +240,7 @@ export const ShellApp: React.FC = () => {
   const startResizeDrag = (e: React.MouseEvent, mode: 'sidebar' | 'split'): void => {
     if (e.button !== 0) return;
     e.preventDefault();
+    setLocalDragMode(mode);
     void window.velvy.beginResizeDrag(mode);
   };
 
@@ -858,7 +903,7 @@ export const ShellApp: React.FC = () => {
             marginLeft: snapshot.sidebarCollapsed ? `-${snapshot.sidebarWidth}px` : '0px',
             opacity: snapshot.sidebarCollapsed ? 0 : 1,
             transition:
-              snapshot.draggingResize === 'sidebar'
+              activeDragMode === 'sidebar'
                 ? 'none'
                 : 'margin-left 190ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease-out',
             pointerEvents: snapshot.sidebarCollapsed ? 'none' : 'auto'
@@ -1665,11 +1710,16 @@ export const ShellApp: React.FC = () => {
                 </div>
               </div>
               {/* Draggable Sidebar Resize Handle (flush on right edge in Bezel-less mode) */}
-              {!windowBezel && (
+              {!windowBezel && !snapshot.sidebarCollapsed && (
                 <div
                   onMouseDown={(e) => startResizeDrag(e, 'sidebar')}
-                  title="Drag to resize sidebar"
-                  className="absolute top-0 right-0 bottom-0 w-1.5 cursor-col-resize hover:bg-indigo-400/50 transition-colors z-30"
+                  onDoubleClick={() => void window.velvy.setSidebarWidth(248)}
+                  title="Drag to resize sidebar (double-click to reset)"
+                  className={`app-no-drag absolute top-0 right-0 bottom-0 w-2 cursor-col-resize transition-colors z-30 ${
+                    activeDragMode === 'sidebar'
+                      ? 'bg-indigo-400/70'
+                      : 'hover:bg-indigo-400/50'
+                  }`}
                 />
               )}
         </aside>
@@ -1696,19 +1746,26 @@ export const ShellApp: React.FC = () => {
                 : undefined
             }
           >
-            {/* Sidebar Resize Handle centered inside the left bezel gutter when expanded (min 6px hit target) */}
+            {/* Generous 10px Sidebar Resize Handle spanning right edge of sidebar + left bezel gutter */}
             {windowBezel && !snapshot.sidebarCollapsed && (
               <div
                 onMouseDown={(e) => startResizeDrag(e, 'sidebar')}
-                title="Drag to resize sidebar"
+                onDoubleClick={() => void window.velvy.setSidebarWidth(248)}
+                title="Drag to resize sidebar (double-click to reset)"
                 style={{
-                  width: `${Math.max(6, frameInsets.left)}px`,
-                  left: `${frameInsets.left - Math.max(6, frameInsets.left)}px`,
+                  width: `${frameInsets.left + 6}px`,
+                  left: '-6px',
                   bottom: `${frameInsets.bottom}px`
                 }}
-                className="app-no-drag group absolute top-0 cursor-col-resize flex items-center justify-center z-30"
+                className="app-no-drag group absolute top-0 cursor-col-resize flex items-center justify-end pr-[2px] z-30"
               >
-                <div className="w-[2px] h-full rounded-full bg-transparent group-hover:bg-indigo-400/65 transition-colors" />
+                <div
+                  className={`w-[2px] h-full rounded-full transition-colors ${
+                    activeDragMode === 'sidebar'
+                      ? 'bg-indigo-400/85'
+                      : 'bg-transparent group-hover:bg-indigo-400/65'
+                  }`}
+                />
               </div>
             )}
 

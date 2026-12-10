@@ -405,6 +405,7 @@ export interface TabSwitcherEntry {
   isSplitRight: boolean;
   isSleeping: boolean;
   appMode: boolean;
+  memoryKb?: number;
 }
 
 export type SettingsTab =

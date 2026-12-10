@@ -5304,10 +5304,88 @@ export class BrowserController {
     this.setGlanceZoom(wc.getZoomFactor() + delta);
   }
 
+  private collectTabMemoryKb(tabs: RuntimeTab[]): Map<string, number> {
+    const result = new Map<string, number>();
+    const liveTabs = tabs.filter(
+      (t) => !t.info.isSleeping && t.view && !t.view.webContents.isDestroyed()
+    );
+    if (liveTabs.length === 0) return result;
+
+    let metrics: Electron.ProcessMetric[];
+    try {
+      metrics = app.getAppMetrics();
+    } catch {
+      return result;
+    }
+
+    const kbByPid = new Map<number, number>();
+    for (const m of metrics) {
+      const kb = m.memory?.workingSetSize;
+      if (typeof kb === 'number' && Number.isFinite(kb) && kb > 0) {
+        kbByPid.set(m.pid, kb);
+      }
+    }
+
+    const collectPidsForTab = (tab: RuntimeTab): Set<number> => {
+      const pids = new Set<number>();
+      const wc = tab.view?.webContents;
+      if (!wc || wc.isDestroyed()) return pids;
+      try {
+        const mainPid = wc.getOSProcessId();
+        if (mainPid > 0) pids.add(mainPid);
+      } catch {
+        // ignore destroyed/unready renderer
+      }
+      try {
+        const frames = wc.mainFrame?.framesInSubtree;
+        if (Array.isArray(frames)) {
+          for (const frame of frames) {
+            if (frame && typeof frame.osProcessId === 'number' && frame.osProcessId > 0) {
+              pids.add(frame.osProcessId);
+            }
+          }
+        }
+      } catch {
+        // ignore frame traversal errors during navigation
+      }
+      return pids;
+    };
+
+    // Track renderer PID sharing across all awake tabs in this window so totals never double-count
+    const pidsByTabId = new Map<string, Set<number>>();
+    const pidRefCount = new Map<number, number>();
+    for (const tab of this.tabs.values()) {
+      if (tab.info.isSleeping || !tab.view || tab.view.webContents.isDestroyed()) continue;
+      const pids = collectPidsForTab(tab);
+      pidsByTabId.set(tab.info.id, pids);
+      for (const pid of pids) {
+        pidRefCount.set(pid, (pidRefCount.get(pid) ?? 0) + 1);
+      }
+    }
+
+    for (const tab of liveTabs) {
+      const pids = pidsByTabId.get(tab.info.id);
+      if (!pids || pids.size === 0) continue;
+      let totalKb = 0;
+      for (const pid of pids) {
+        const kb = kbByPid.get(pid);
+        if (!kb) continue;
+        const refs = pidRefCount.get(pid) ?? 1;
+        totalKb += kb / refs;
+      }
+      if (totalKb > 0) {
+        result.set(tab.info.id, Math.round(totalKb));
+      }
+    }
+
+    return result;
+  }
+
   private buildSpaceSwitcherEntries(): TabSwitcherEntry[] {
     const space = this.getActiveSpace();
     const rt = this.getSpaceRuntime(space.id);
     const spaceTabs = this.getTabsForSpace(space.id);
+    const memoryByTabId = this.collectTabMemoryKb(spaceTabs);
 
     const tabByFavoriteId = new Map<string, RuntimeTab>();
     const tabByPinnedId = new Map<string, RuntimeTab>();
@@ -5337,7 +5415,8 @@ export class BrowserController {
         isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
         isSplitRight: t.info.id === rt.splitRightTabId,
         isSleeping: t.info.isSleeping,
-        appMode: t.info.appMode
+        appMode: t.info.appMode,
+        memoryKb: memoryByTabId.get(t.info.id)
       });
     }
 
@@ -5359,7 +5438,8 @@ export class BrowserController {
           isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
           isSplitRight: t.info.id === rt.splitRightTabId,
           isSleeping: t.info.isSleeping,
-          appMode: t.info.appMode
+          appMode: t.info.appMode,
+          memoryKb: memoryByTabId.get(t.info.id)
         });
       } else {
         entries.push({
@@ -5406,7 +5486,8 @@ export class BrowserController {
         isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
         isSplitRight: t.info.id === rt.splitRightTabId,
         isSleeping: t.info.isSleeping,
-        appMode: t.info.appMode
+        appMode: t.info.appMode,
+        memoryKb: memoryByTabId.get(t.info.id)
       });
     }
 

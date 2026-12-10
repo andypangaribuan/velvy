@@ -3,6 +3,21 @@ import { Columns2, Globe, Moon, Pin, Star, Terminal } from 'lucide-react';
 import type { BrowserSnapshot, TabSwitcherEntry } from '@shared/types';
 import { getDisplayHost } from '@shared/url';
 
+function formatMemoryKb(kb: number): string {
+  if (!Number.isFinite(kb) || kb <= 0) return '0 MB';
+  if (kb < 1024) return `${Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+function memoryBadgeTone(kb: number): string {
+  const mb = kb / 1024;
+  if (mb >= 600) return 'bg-rose-500/15 text-rose-300 border-rose-400/30';
+  if (mb >= 250) return 'bg-amber-500/15 text-amber-300 border-amber-400/30';
+  return 'bg-white/[0.05] text-white/60 border-white/[0.09]';
+}
+
 const SwitcherFavicon: React.FC<{
   src?: string;
   customIcon?: string;
@@ -47,6 +62,8 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
   }, [selectedIndex]);
 
   if (!activeSpace) return null;
+
+  const totalMemoryKb = entries.reduce((sum, entry) => sum + (entry.memoryKb ?? 0), 0);
 
   const kindMeta = (entry: TabSwitcherEntry): { label: string; color: string; icon: React.ReactNode } => {
     if (entry.kind === 'favorite') {
@@ -94,9 +111,19 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
               </p>
             </div>
           </div>
-          <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/[0.06] text-white/55 tabular-nums">
-            {entries.length} {entries.length === 1 ? 'page' : 'pages'}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {totalMemoryKb > 0 && (
+              <span
+                title="Total RAM used by open pages in this Space"
+                className="text-[10px] px-2 py-0.5 rounded-md bg-white/[0.06] text-white/60 font-mono tabular-nums"
+              >
+                {formatMemoryKb(totalMemoryKb)}
+              </span>
+            )}
+            <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/[0.06] text-white/55 tabular-nums">
+              {entries.length} {entries.length === 1 ? 'page' : 'pages'}
+            </span>
+          </div>
         </div>
 
         {/* Page List */}
@@ -171,6 +198,14 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
 
                   {/* Badges */}
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {entry.isOpen && typeof entry.memoryKb === 'number' && entry.memoryKb > 0 && (
+                      <span
+                        title={`RAM used by this page: ${formatMemoryKb(entry.memoryKb)}`}
+                        className={`text-[10px] px-1.5 py-0.5 rounded border font-mono tabular-nums ${memoryBadgeTone(entry.memoryKb)}`}
+                      >
+                        {formatMemoryKb(entry.memoryKb)}
+                      </span>
+                    )}
                     {entry.appMode && (
                       <span
                         title="IDE Shortcut Passthrough Mode"

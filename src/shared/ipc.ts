@@ -123,6 +123,12 @@ export const IPC = {
   ADBLOCKER_UPDATE_LISTS: 'velvy:adblocker-update-lists',
   SHOW_ADBLOCKER_MENU: 'velvy:show-adblocker-menu',
 
+  // Prevent automatic new tabs / popups per host
+  TOGGLE_BLOCK_NEW_TABS_HOST: 'velvy:toggle-block-new-tabs-host',
+  REMOVE_BLOCK_NEW_TABS_HOST: 'velvy:remove-block-new-tabs-host',
+  CLEAR_BLOCK_NEW_TABS_HOSTS: 'velvy:clear-block-new-tabs-hosts',
+  SHOW_BLOCK_NEW_TABS_MENU: 'velvy:show-block-new-tabs-menu',
+
   // Local Password Vault (macOS Keychain via safeStorage)
   SAVE_PASSWORD: 'velvy:save-password',
   DELETE_PASSWORD: 'velvy:delete-password',

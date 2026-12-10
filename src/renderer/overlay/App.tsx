@@ -105,7 +105,15 @@ export const OverlayApp: React.FC = () => {
   const ov = snapshot.overlay;
   if (!ov) {
     if (snapshot.glance) {
-      return <GlanceOverlay glance={snapshot.glance} adBlocker={snapshot.config.adBlocker} />;
+      return (
+        <GlanceOverlay
+          glance={snapshot.glance}
+          adBlocker={snapshot.config.adBlocker}
+          blockNewTabsGlobal={snapshot.config.blockNewTabsGlobal ?? false}
+          blockNewTabsHosts={snapshot.blockNewTabsHosts}
+          blockNewTabsAllowedHosts={snapshot.blockNewTabsAllowedHosts}
+        />
+      );
     }
     return null;
   }

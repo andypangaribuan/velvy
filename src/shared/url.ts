@@ -241,6 +241,56 @@ export function normalizeBlockerHost(urlOrHost: string): string | null {
   }
 }
 
+/**
+ * Extracts a normalized lowercase `host` (`hostname` + optional non-default `:port`,
+ * without trailing dot) from an HTTP(S) URL or bare host[:port] string.
+ * Returns `null` for non-HTTP(S) schemes (`about:`, `file:`, `chrome-extension:`, `javascript:`, etc.).
+ */
+export function normalizeSiteHost(urlOrHost: string): string | null {
+  const input = urlOrHost.trim();
+  if (!input) return null;
+  try {
+    let withScheme: string;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input)) {
+      withScheme = input;
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && !/^[^:/]+:\d+(?:[/?#]|$)/.test(input)) {
+      if (input.includes(':') && !input.startsWith('[') && /^[0-9a-fA-F:]+$/.test(input)) {
+        withScheme = `https://[${input}]`;
+      } else {
+        return null;
+      }
+    } else if (input.includes(':') && !input.startsWith('[') && /^[0-9a-fA-F:]+$/.test(input)) {
+      withScheme = `https://[${input}]`;
+    } else {
+      withScheme = `https://${input}`;
+    }
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!hostname) return null;
+    return parsed.port ? `${hostname}:${parsed.port}` : hostname;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shared truth table for whether automatic new tabs / popups are blocked on `host`.
+ * When `globalEnabled` is true, all HTTP(S) hosts are blocked except those in `allowedHosts`.
+ * When `globalEnabled` is false, only hosts in `blockedHosts` are blocked.
+ */
+export function isHostBlockedForNewTabs(
+  host: string | null,
+  globalEnabled: boolean,
+  blockedHosts: readonly string[],
+  allowedHosts: readonly string[]
+): boolean {
+  if (!host) return false;
+  return globalEnabled ? !allowedHosts.includes(host) : blockedHosts.includes(host);
+}
+
 function isPrivateIpv4Octets(a: number, b: number): boolean {
   if (a === 127 || a === 10 || a === 0) return true;
   if (a === 192 && b === 168) return true;

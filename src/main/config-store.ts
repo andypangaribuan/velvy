@@ -8,6 +8,7 @@ import {
   DEFAULT_APP_ICON,
   DEFAULT_ASK_WHERE_TO_SAVE,
   DEFAULT_AUTO_CHECK_UPDATES,
+  DEFAULT_BLOCK_NEW_TABS_GLOBAL,
   DEFAULT_DOWNLOAD_DIR,
   DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
   DEFAULT_SECURE_DNS_CONFIG,
@@ -31,7 +32,7 @@ import {
 } from '@shared/types';
 import { clampWindowBezelWidth } from '@shared/layout';
 import { normalizeSecureDnsConfig } from '@shared/dns';
-import { normalizeBlockerHost } from '@shared/url';
+import { normalizeBlockerHost, normalizeSiteHost } from '@shared/url';
 import { sanitizeCssSelector } from './element-picker';
 
 export const VELVY_CONFIG_DIR = path.join(os.homedir(), '.config', 'velvy');
@@ -122,6 +123,9 @@ export function createDefaultConfig(): VelvyConfig {
     trustedCerts: [],
     sitePermissions: [],
     ignoredPasswordHosts: [],
+    blockNewTabsGlobal: DEFAULT_BLOCK_NEW_TABS_GLOBAL,
+    blockNewTabsHosts: [],
+    blockNewTabsAllowedHosts: [],
     adBlocker: {
       enabled: true,
       mode: 'ads-and-trackers',
@@ -319,6 +323,30 @@ export class ConfigStore {
                   .filter((h): h is string => typeof h === 'string')
                   .map((h) => h.trim().toLowerCase())
                   .filter(Boolean)
+              )
+            ).sort()
+          : [],
+        blockNewTabsGlobal:
+          typeof parsed.blockNewTabsGlobal === 'boolean'
+            ? parsed.blockNewTabsGlobal
+            : defaults.blockNewTabsGlobal,
+        blockNewTabsHosts: Array.isArray(parsed.blockNewTabsHosts)
+          ? Array.from(
+              new Set(
+                parsed.blockNewTabsHosts
+                  .filter((h): h is string => typeof h === 'string')
+                  .map((h) => normalizeSiteHost(h))
+                  .filter((h): h is string => Boolean(h))
+              )
+            ).sort()
+          : [],
+        blockNewTabsAllowedHosts: Array.isArray(parsed.blockNewTabsAllowedHosts)
+          ? Array.from(
+              new Set(
+                parsed.blockNewTabsAllowedHosts
+                  .filter((h): h is string => typeof h === 'string')
+                  .map((h) => normalizeSiteHost(h))
+                  .filter((h): h is string => Boolean(h))
               )
             ).sort()
           : [],

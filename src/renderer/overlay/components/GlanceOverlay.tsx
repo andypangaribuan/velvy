@@ -5,6 +5,7 @@ import {
   Check,
   Columns2,
   Copy,
+  CopyX,
   Globe,
   Maximize2,
   RotateCw,
@@ -16,14 +17,29 @@ import {
 } from 'lucide-react';
 import { computeGlanceFrame } from '@shared/layout';
 import type { AdBlockerConfig, GlanceInfo } from '@shared/types';
-import { getDisplayHost, isInternalOrLocalHostname, normalizeBlockerHost } from '@shared/url';
+import {
+  getDisplayHost,
+  isHostBlockedForNewTabs,
+  isInternalOrLocalHostname,
+  normalizeBlockerHost,
+  normalizeSiteHost
+} from '@shared/url';
 
 interface Props {
   glance: GlanceInfo;
   adBlocker: AdBlockerConfig;
+  blockNewTabsGlobal: boolean;
+  blockNewTabsHosts: string[];
+  blockNewTabsAllowedHosts: string[];
 }
 
-export const GlanceOverlay: React.FC<Props> = ({ glance, adBlocker }) => {
+export const GlanceOverlay: React.FC<Props> = ({
+  glance,
+  adBlocker,
+  blockNewTabsGlobal,
+  blockNewTabsHosts,
+  blockNewTabsAllowedHosts
+}) => {
   const [copied, setCopied] = useState(false);
   const [faviconFailed, setFaviconFailed] = useState(false);
   const [frame, setFrame] = useState(() => glance.bounds);
@@ -211,6 +227,53 @@ export const GlanceOverlay: React.FC<Props> = ({ glance, adBlocker }) => {
                     {!isOff && blocked > 0 && (
                       <span className="text-[10px] font-mono leading-none">
                         {blocked > 99 ? '99+' : blocked}
+                      </span>
+                    )}
+                  </button>
+                );
+              })()}
+            {(glance.url.startsWith('http://') || glance.url.startsWith('https://')) &&
+              (() => {
+                const siteHost = normalizeSiteHost(glance.url);
+                if (!siteHost) return null;
+                const isBlocked = isHostBlockedForNewTabs(
+                  siteHost,
+                  blockNewTabsGlobal,
+                  blockNewTabsHosts,
+                  blockNewTabsAllowedHosts
+                );
+                if (!isBlocked && !blockNewTabsGlobal) return null;
+                const blockedPopups = glance.blockedPopupsCount ?? 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => void window.velvy.showBlockNewTabsMenu()}
+                    title={
+                      !isBlocked
+                        ? `Auto new tabs allowed on ${siteHost} (exception) — Click to block again`
+                        : blockedPopups > 0
+                          ? `Auto new tabs blocked on ${siteHost} (${blockedPopups} blocked) — Click to manage`
+                          : blockNewTabsGlobal
+                            ? `Auto new tabs blocked on all sites — Click to manage ${siteHost}`
+                            : `Auto new tabs blocked on ${siteHost} — Click to manage`
+                    }
+                    aria-label={
+                      isBlocked
+                        ? `Auto new tabs blocked on ${siteHost}`
+                        : `Auto new tabs allowed on ${siteHost}`
+                    }
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-white/10 transition-colors ${
+                      !isBlocked
+                        ? 'text-white/30 hover:text-white/70'
+                        : blockedPopups > 0 || !blockNewTabsGlobal
+                          ? 'text-amber-300 hover:text-amber-200'
+                          : 'text-white/55 hover:text-white'
+                    }`}
+                  >
+                    <CopyX className="w-3.5 h-3.5" />
+                    {isBlocked && blockedPopups > 0 && (
+                      <span className="text-[10px] font-mono leading-none">
+                        {blockedPopups > 99 ? '99+' : blockedPopups}
                       </span>
                     )}
                   </button>

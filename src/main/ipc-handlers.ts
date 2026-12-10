@@ -464,6 +464,25 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.ADBLOCKER_UPDATE_LISTS, (controller) => controller.adBlocker.updateFilterLists(true));
   handleUi(IPC.SHOW_ADBLOCKER_MENU, (controller) => controller.showAdBlockerMenuForActivePage());
 
+  // Prevent automatic new tabs / popups per host
+  handleUi(IPC.TOGGLE_BLOCK_NEW_TABS_HOST, (controller, _e, urlOrHost: string) => {
+    if (isNonEmptyString(urlOrHost)) controller.toggleBlockNewTabsForHost(urlOrHost);
+  });
+  handleUi(
+    IPC.REMOVE_BLOCK_NEW_TABS_HOST,
+    (controller, _e, host: string, list?: 'blocked' | 'allowed') => {
+      if (isNonEmptyString(host)) {
+        controller.removeBlockNewTabsHost(host, list === 'allowed' ? 'allowed' : 'blocked');
+      }
+    }
+  );
+  handleUi(IPC.CLEAR_BLOCK_NEW_TABS_HOSTS, (controller, _e, list?: 'blocked' | 'allowed') =>
+    controller.clearBlockNewTabsHosts(list === 'allowed' ? 'allowed' : 'blocked')
+  );
+  handleUi(IPC.SHOW_BLOCK_NEW_TABS_MENU, (controller) =>
+    controller.showBlockNewTabsMenuForActivePage()
+  );
+
   // Local Password Vault
   handleUi(IPC.SAVE_PASSWORD, (controller, _e, input: SavePasswordInput) =>
     input && typeof input === 'object'
@@ -606,6 +625,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         downloadDir?: string;
         askWhereToSave?: boolean;
         autoCheckUpdates?: boolean;
+        blockNewTabsGlobal?: boolean;
         secureDns?: Partial<SecureDnsConfig>;
         defaultAppModePatterns?: string[];
         spaceRoutingRules?: SpaceRoutingRule[];

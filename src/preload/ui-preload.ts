@@ -257,6 +257,15 @@ const api = {
   updateAdBlockerLists: (): Promise<void> => ipcRenderer.invoke(IPC.ADBLOCKER_UPDATE_LISTS),
   showAdBlockerMenu: (): Promise<void> => ipcRenderer.invoke(IPC.SHOW_ADBLOCKER_MENU),
 
+  // Prevent automatic new tabs / popups per host
+  toggleBlockNewTabsForHost: (urlOrHost: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.TOGGLE_BLOCK_NEW_TABS_HOST, urlOrHost),
+  removeBlockNewTabsHost: (host: string, list?: 'blocked' | 'allowed'): Promise<void> =>
+    ipcRenderer.invoke(IPC.REMOVE_BLOCK_NEW_TABS_HOST, host, list),
+  clearBlockNewTabsHosts: (list?: 'blocked' | 'allowed'): Promise<void> =>
+    ipcRenderer.invoke(IPC.CLEAR_BLOCK_NEW_TABS_HOSTS, list),
+  showBlockNewTabsMenu: (): Promise<void> => ipcRenderer.invoke(IPC.SHOW_BLOCK_NEW_TABS_MENU),
+
   // Local Password Vault
   savePassword: (input: SavePasswordInput): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke(IPC.SAVE_PASSWORD, input),
@@ -325,6 +334,7 @@ const api = {
     downloadDir?: string;
     askWhereToSave?: boolean;
     autoCheckUpdates?: boolean;
+    blockNewTabsGlobal?: boolean;
     secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];

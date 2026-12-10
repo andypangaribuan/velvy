@@ -201,6 +201,7 @@ export const DEFAULT_DOWNLOAD_DIR = '';
 export const DEFAULT_ASK_WHERE_TO_SAVE = false;
 export const DEFAULT_SEARCH_SUGGESTIONS_ENABLED = true;
 export const DEFAULT_AUTO_CHECK_UPDATES = true;
+export const DEFAULT_BLOCK_NEW_TABS_GLOBAL = false;
 
 export type AppUpdateStatus =
   | 'idle'
@@ -300,6 +301,9 @@ export interface VelvyConfig {
   trustedCerts: TrustedCertRule[];
   sitePermissions: SitePermissionRule[];
   ignoredPasswordHosts: string[];
+  blockNewTabsGlobal: boolean;
+  blockNewTabsHosts: string[];
+  blockNewTabsAllowedHosts: string[];
   adBlocker: AdBlockerConfig;
   secureDns: SecureDnsConfig;
   pageModifications: PageModificationRule[];
@@ -341,6 +345,7 @@ export interface TabInfo {
   zoomFactor: number;
   hasPasswordForm?: boolean;
   blockedCount?: number;
+  blockedPopupsCount?: number;
   loadError?: string;
 }
 
@@ -404,6 +409,8 @@ export interface TabSwitcherEntry {
 
 export type SettingsTab =
   | 'general'
+  | 'appearance'
+  | 'tabs'
   | 'shortcuts'
   | 'passwords'
   | 'routing'
@@ -547,6 +554,7 @@ export interface GlanceInfo {
   isAudible: boolean;
   isMuted: boolean;
   blockedCount?: number;
+  blockedPopupsCount?: number;
   bounds: GlanceBounds;
 }
 
@@ -585,6 +593,8 @@ export interface BrowserSnapshot {
   passwordVaultLocked: boolean;
   passwordVaultTouchIdAvailable: boolean;
   adBlockerStatus: AdBlockerStatus;
+  blockNewTabsHosts: string[];
+  blockNewTabsAllowedHosts: string[];
   secureDnsApplyError?: string | null;
   appUpdate: AppUpdateState;
 }

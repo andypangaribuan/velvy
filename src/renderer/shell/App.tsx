@@ -11,6 +11,7 @@ import {
   Clock,
   Columns2,
   Copy,
+  CopyX,
   Download,
   Edit3,
   EyeOff,
@@ -41,7 +42,12 @@ import {
 import type { BookmarkEntry, FavoriteApp, PinnedItem, SpaceConfig, TabInfo } from '@shared/types';
 import { getWindowFrameInsets } from '@shared/layout';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
-import { getDisplayHost, isInternalOrLocalHostname, normalizeBlockerHost } from '@shared/url';
+import {
+  getDisplayHost,
+  isInternalOrLocalHostname,
+  normalizeBlockerHost,
+  normalizeSiteHost
+} from '@shared/url';
 import { useSnapshot } from '../shared/useSnapshot';
 import { DownloadsDrawer } from './components/DownloadsDrawer';
 import { WelcomeCanvas } from './components/WelcomeCanvas';
@@ -108,6 +114,18 @@ export const ShellApp: React.FC = () => {
     () => resolveShortcuts(snapshot?.config.shortcuts),
     [snapshot?.config.shortcuts]
   );
+
+  const blockedNewTabHostSet = useMemo(
+    () => new Set(snapshot?.blockNewTabsHosts ?? []),
+    [snapshot?.blockNewTabsHosts]
+  );
+
+  const allowedNewTabHostSet = useMemo(
+    () => new Set(snapshot?.blockNewTabsAllowedHosts ?? []),
+    [snapshot?.blockNewTabsAllowedHosts]
+  );
+
+  const blockNewTabsGlobal = snapshot?.config.blockNewTabsGlobal ?? false;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -662,6 +680,35 @@ export const ShellApp: React.FC = () => {
           </button>
         )}
 
+        {!isRenaming &&
+          (() => {
+            const siteHost = normalizeSiteHost(rt?.url || item.url);
+            if (!siteHost) return null;
+            const blockedPopups = rt?.blockedPopupsCount ?? 0;
+            const isBlocked = blockNewTabsGlobal
+              ? !allowedNewTabHostSet.has(siteHost)
+              : blockedNewTabHostSet.has(siteHost);
+            // In global mode, keep sidebar rows clean unless popups were actually blocked on this tab
+            if (!isBlocked || (blockNewTabsGlobal && blockedPopups === 0)) return null;
+            return (
+              <span
+                title={
+                  blockedPopups > 0
+                    ? `Preventing automatic new tabs on ${siteHost} (${blockedPopups} blocked)`
+                    : `Preventing automatic new tabs on ${siteHost}`
+                }
+                className="inline-flex items-center gap-0.5 text-amber-300/90 shrink-0 group-hover:hidden"
+              >
+                <CopyX className="w-3 h-3" />
+                {blockedPopups > 0 && (
+                  <span className="text-[9px] font-mono leading-none">
+                    {blockedPopups > 99 ? '99+' : blockedPopups}
+                  </span>
+                )}
+              </span>
+            );
+          })()}
+
         {!isRenaming && (
           <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
             {rt && rt.url !== item.url && (
@@ -832,6 +879,34 @@ export const ShellApp: React.FC = () => {
             {tab.isMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
           </button>
         )}
+
+        {!isRenaming &&
+          (() => {
+            const siteHost = normalizeSiteHost(tab.url);
+            if (!siteHost) return null;
+            const blockedPopups = tab.blockedPopupsCount ?? 0;
+            const isBlocked = blockNewTabsGlobal
+              ? !allowedNewTabHostSet.has(siteHost)
+              : blockedNewTabHostSet.has(siteHost);
+            if (!isBlocked || (blockNewTabsGlobal && blockedPopups === 0)) return null;
+            return (
+              <span
+                title={
+                  blockedPopups > 0
+                    ? `Preventing automatic new tabs on ${siteHost} (${blockedPopups} blocked)`
+                    : `Preventing automatic new tabs on ${siteHost}`
+                }
+                className="inline-flex items-center gap-0.5 text-amber-300/90 shrink-0 group-hover:hidden"
+              >
+                <CopyX className="w-3 h-3" />
+                {blockedPopups > 0 && (
+                  <span className="text-[9px] font-mono leading-none">
+                    {blockedPopups > 99 ? '99+' : blockedPopups}
+                  </span>
+                )}
+              </span>
+            );
+          })()}
 
         {!isRenaming && tab.appMode && (
           <span className="text-[9px] px-1 rounded bg-amber-500/20 text-amber-300 shrink-0">
@@ -1033,6 +1108,54 @@ export const ShellApp: React.FC = () => {
                           {!isOff && blocked > 0 && (
                             <span className="text-[9px] font-mono leading-none">
                               {blocked > 99 ? '99+' : blocked}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })()}
+
+                  {focusedTab &&
+                    (focusedTab.url.startsWith('http://') ||
+                      focusedTab.url.startsWith('https://')) &&
+                    (() => {
+                      const siteHost = normalizeSiteHost(focusedTab.url);
+                      if (!siteHost) return null;
+                      const isBlocked = blockNewTabsGlobal
+                        ? !allowedNewTabHostSet.has(siteHost)
+                        : blockedNewTabHostSet.has(siteHost);
+                      // Show URL bar indicator whenever blocking is active on this host OR global blocking is on (so exceptions are toggleable in 1 click)
+                      if (!isBlocked && !blockNewTabsGlobal) return null;
+                      const blockedPopups = focusedTab.blockedPopupsCount ?? 0;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => void window.velvy.showBlockNewTabsMenu()}
+                          title={
+                            !isBlocked
+                              ? `Auto new tabs allowed on ${siteHost} (exception to All Sites block) — Click to block again`
+                              : blockedPopups > 0
+                                ? `Auto new tabs blocked on ${siteHost} (${blockedPopups} blocked) — Click to manage (⌘+Click still opens new tabs)`
+                                : blockNewTabsGlobal
+                                  ? `Auto new tabs blocked on all sites — Click to manage ${siteHost}`
+                                  : `Auto new tabs blocked on ${siteHost} — Click to manage (⌘+Click still opens new tabs)`
+                          }
+                          aria-label={
+                            isBlocked
+                              ? `Auto new tabs blocked on ${siteHost}`
+                              : `Auto new tabs allowed on ${siteHost}`
+                          }
+                          className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded-md hover:bg-white/15 shrink-0 transition-colors ${
+                            !isBlocked
+                              ? 'text-white/30 hover:text-white/70'
+                              : blockedPopups > 0 || !blockNewTabsGlobal
+                                ? 'text-amber-300 hover:text-amber-200'
+                                : 'text-white/50 hover:text-white'
+                          }`}
+                        >
+                          <CopyX className="w-3 h-3" />
+                          {isBlocked && blockedPopups > 0 && (
+                            <span className="text-[9px] font-mono leading-none">
+                              {blockedPopups > 99 ? '99+' : blockedPopups}
                             </span>
                           )}
                         </button>

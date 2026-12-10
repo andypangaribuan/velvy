@@ -6,7 +6,9 @@ import {
   ArrowUpDown,
   Bookmark,
   Check,
+  ChevronRight,
   Copy,
+  CopyX,
   Cpu,
   Database,
   Download,
@@ -24,6 +26,8 @@ import {
   Lock,
   Monitor,
   Moon,
+  Palette,
+  PanelLeft,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -166,8 +170,15 @@ type ShortcutFilter = 'all' | 'universal' | 'normal' | 'modified';
 const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   general: {
     title: 'General',
-    subtitle:
-      'Default browser, theme, window bezel, page scrollbars, app icon, search engine, sidebar, and auto-sleep.'
+    subtitle: 'Default macOS browser, search engine, downloads, and bookmarks import & export.'
+  },
+  appearance: {
+    title: 'Appearance',
+    subtitle: 'Theme, window bezel & thickness, page scrollbars, and macOS Dock icon.'
+  },
+  tabs: {
+    title: 'Tabs & Sidebar',
+    subtitle: 'Hover-to-peek sidebar, auto-sleep memory saver, and IDE shortcut passthrough patterns.'
   },
   shortcuts: {
     title: 'Keyboard Shortcuts',
@@ -188,13 +199,244 @@ const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   privacy: {
     title: 'Privacy & Security',
     subtitle:
-      'Ad blocker, Secure DNS (DoH) provider, site permissions, trusted self-signed certificates, and Space data.'
+      'Ad blocker, automatic new-tab blocker, Secure DNS (DoH), permissions, Space data, and TLS certificates.'
   },
   about: {
-    title: 'About & Engine',
+    title: 'About & Updates',
     subtitle: 'GitHub Releases updates, macOS Apple Silicon runtime stack, and local paths.'
   }
 };
+
+type QuickControlKind =
+  | 'block-new-tabs'
+  | 'ad-blocker'
+  | 'theme'
+  | 'window-bezel'
+  | 'scrollbars'
+  | 'hover-peek'
+  | 'search-suggestions'
+  | 'ask-save'
+  | 'auto-check-updates';
+
+interface SettingsCatalogItem {
+  id: string;
+  tab: SettingsTab;
+  title: string;
+  description: string;
+  keywords: string[];
+  quickControl?: QuickControlKind;
+}
+
+const SETTINGS_SEARCH_CATALOG: ReadonlyArray<SettingsCatalogItem> = [
+  {
+    id: 'default-browser',
+    tab: 'general',
+    title: 'Default macOS Browser',
+    description: 'Open http:// and https:// links from Slack, Mail, or Terminal in Velvy.',
+    keywords: ['default', 'browser', 'macos', 'links', 'http', 'https', 'protocol']
+  },
+  {
+    id: 'search-engine',
+    tab: 'general',
+    title: 'Default Search Engine',
+    description: 'Choose Google, DuckDuckGo, Brave, Bing, Kagi, Perplexity, or a custom search URL.',
+    keywords: ['search', 'engine', 'google', 'duckduckgo', 'brave', 'bing', 'kagi', 'perplexity', 'custom']
+  },
+  {
+    id: 'search-suggestions',
+    tab: 'general',
+    title: 'Command Bar Search Suggestions',
+    description: 'Live autocomplete queries in Command Bar (skips URLs, local hosts, Private windows).',
+    keywords: ['suggestions', 'autocomplete', 'command bar', 'search', 'cmd+t', 'cmd+l'],
+    quickControl: 'search-suggestions'
+  },
+  {
+    id: 'downloads',
+    tab: 'general',
+    title: 'Downloads & Save Location',
+    description: 'Default download folder for files, PDFs, SFTPGo, and Ask where to save prompt.',
+    keywords: ['download', 'downloads', 'folder', 'directory', 'save as', 'sftpgo', 'pdf'],
+    quickControl: 'ask-save'
+  },
+  {
+    id: 'bookmarks',
+    tab: 'general',
+    title: 'Bookmarks Import & Export',
+    description: 'Import or export standard Netscape HTML bookmarks for Chrome, Safari, Firefox, and Arc.',
+    keywords: ['bookmark', 'bookmarks', 'import', 'export', 'html', 'chrome', 'safari', 'arc']
+  },
+  {
+    id: 'theme',
+    tab: 'appearance',
+    title: 'Appearance & Theme',
+    description: 'Switch interface and website color scheme between Dark, Light, or macOS System.',
+    keywords: ['theme', 'appearance', 'dark', 'light', 'system', 'color', 'mode'],
+    quickControl: 'theme'
+  },
+  {
+    id: 'window-bezel',
+    tab: 'appearance',
+    title: 'Window Bezel & Thickness',
+    description: 'Toggle With Bezel vs Bezel-less viewport and adjust bezel thickness (2px–10px).',
+    keywords: ['bezel', 'border', 'frame', 'bezel-less', 'bezelless', 'thickness', 'slider', 'drag', 'corner'],
+    quickControl: 'window-bezel'
+  },
+  {
+    id: 'scrollbars',
+    tab: 'appearance',
+    title: 'Page Scrollbars',
+    description: 'Show or hide scrollbars on web pages while keeping trackpad & wheel scrolling.',
+    keywords: ['scrollbar', 'scrollbars', 'scroll', 'hide', 'show', 'bar'],
+    quickControl: 'scrollbars'
+  },
+  {
+    id: 'app-icon',
+    tab: 'appearance',
+    title: 'macOS App Icon',
+    description: 'Switch Dock and App Switcher icon between Warm Sunset, Velvet Ribbon, and Luminous Glass.',
+    keywords: ['icon', 'dock', 'logo', 'warm sunset', 'velvet ribbon', 'luminous glass']
+  },
+  {
+    id: 'hover-peek',
+    tab: 'tabs',
+    title: 'Hover-to-Peek Sidebar',
+    description: 'Move pointer to the left screen edge while collapsed to slide out the sidebar.',
+    keywords: ['sidebar', 'hover', 'peek', 'collapse', 'expand', 'slide'],
+    quickControl: 'hover-peek'
+  },
+  {
+    id: 'auto-sleep',
+    tab: 'tabs',
+    title: 'Auto-Sleep Idle Tabs',
+    description: 'Hibernate inactive background tabs to save RAM, with Favorite & Pinned sleep policies.',
+    keywords: ['sleep', 'auto-sleep', 'auto sleep', 'ram', 'memory', 'idle', 'favorite', 'pinned', 'prevent']
+  },
+  {
+    id: 'ide-patterns',
+    tab: 'tabs',
+    title: 'IDE Shortcut Passthrough Patterns',
+    description: 'URL substrings where Cmd+W, Cmd+P, Cmd+F, and Cmd+K pass straight to web IDEs.',
+    keywords: ['ide', 'code-server', 'vscode', 'passthrough', 'shortcuts', 'pattern', 'developer']
+  },
+  {
+    id: 'shortcuts',
+    tab: 'shortcuts',
+    title: 'Keyboard Shortcuts',
+    description: 'View, search, and rebind Velvy keyboard shortcuts for Normal & IDE Mode.',
+    keywords: ['shortcut', 'shortcuts', 'keybinding', 'hotkey', 'keyboard', 'cmd', 'chord']
+  },
+  {
+    id: 'passwords',
+    tab: 'passwords',
+    title: 'Local Password Vault',
+    description: 'macOS Keychain & Touch ID encrypted logins, autofill, CSV import/export, and never-saved sites.',
+    keywords: ['password', 'passwords', 'vault', 'keychain', 'touch id', 'fingerprint', 'autofill', 'login', 'csv', 'never']
+  },
+  {
+    id: 'space-routing',
+    tab: 'routing',
+    title: 'Space Auto-Routing Rules',
+    description: 'Automatically open matching URLs and external links inside their designated Space.',
+    keywords: ['space', 'routing', 'auto-route', 'route', 'rule', 'work', 'personal', 'wildcard']
+  },
+  {
+    id: 'modified-pages',
+    tab: 'pages',
+    title: 'Modified Pages (Element Zapper)',
+    description: 'Manage or restore page elements permanently hidden with Remove an Element.',
+    keywords: ['zapper', 'remove element', 'hidden', 'modified', 'selector', 'css', 'restore']
+  },
+  {
+    id: 'ad-blocker',
+    tab: 'privacy',
+    title: 'Built-in Ad & Tracker Blocker',
+    description: 'EasyList & EasyPrivacy network + cosmetic blocking, filter list updates, and paused sites.',
+    keywords: ['ad', 'ads', 'adblock', 'adblocker', 'tracker', 'trackers', 'easylist', 'ublock', 'shield', 'cosmetic'],
+    quickControl: 'ad-blocker'
+  },
+  {
+    id: 'block-new-tabs',
+    tab: 'privacy',
+    title: 'Prevent Automatic New Tabs',
+    description: 'Block websites from automatically opening ad tabs & popups on all pages or per site.',
+    keywords: [
+      'new tab',
+      'new tabs',
+      'prevent',
+      'popup',
+      'popups',
+      'popunder',
+      'manga',
+      'ads',
+      'automatic',
+      'window.open',
+      'target blank',
+      'all pages',
+      'all sites',
+      'global',
+      'exception'
+    ],
+    quickControl: 'block-new-tabs'
+  },
+  {
+    id: 'secure-dns',
+    tab: 'privacy',
+    title: 'DNS Provider (Secure DNS / DoH)',
+    description: 'Encrypted DNS-over-HTTPS via OS Default, Cloudflare, Google, Quad9, Mullvad, AdGuard, NextDNS, or Custom.',
+    keywords: ['dns', 'doh', 'cloudflare', 'google', 'quad9', 'mullvad', 'adguard', 'nextdns', 'provider', 'resolver', 'encrypted']
+  },
+  {
+    id: 'site-permissions',
+    tab: 'privacy',
+    title: 'Site Permissions',
+    description: 'Review or reset saved Camera, Microphone, Screen Share, Notifications, Clipboard, Location, and Local Network access.',
+    keywords: ['permission', 'permissions', 'camera', 'microphone', 'screen share', 'notifications', 'clipboard', 'location', 'local network', 'pna']
+  },
+  {
+    id: 'space-data',
+    tab: 'privacy',
+    title: 'Space Cookies & Cache',
+    description: 'Clear cached files or cookies & site storage independently for each Space.',
+    keywords: ['cookie', 'cookies', 'cache', 'storage', 'clear data', 'clear', 'session', 'space']
+  },
+  {
+    id: 'trusted-certs',
+    tab: 'privacy',
+    title: 'Trusted Self-Signed Certificates',
+    description: 'Inspect or revoke SHA-256 pinned internal HTTPS self-signed certificates.',
+    keywords: ['cert', 'certificate', 'certificates', 'tls', 'ssl', 'self-signed', 'https', 'fingerprint', 'revoke']
+  },
+  {
+    id: 'software-update',
+    tab: 'about',
+    title: 'Software Updates (GitHub Releases)',
+    description: 'Check for new Velvy releases on GitHub, download with SHA-256 verification, and auto-update.',
+    keywords: ['update', 'updates', 'version', 'github', 'release', 'upgrade', 'relaunch', 'auto-check'],
+    quickControl: 'auto-check-updates'
+  },
+  {
+    id: 'local-paths',
+    tab: 'about',
+    title: 'Configuration File & Local Paths',
+    description: 'Open ~/.config/velvy/config.json and inspect local extensions directory.',
+    keywords: ['config', 'config.json', 'json', 'path', 'extensions', 'directory', 'file']
+  }
+];
+
+const QUICK_SEARCH_SUGGESTIONS = [
+  'New tabs',
+  'DNS',
+  'Bezel',
+  'Scrollbars',
+  'Auto-sleep',
+  'Passwords'
+] as const;
+
+const SIDEBAR_NAV_GROUPS: ReadonlyArray<{ label: string; tabs: ReadonlyArray<SettingsTab> }> = [
+  { label: 'Browser', tabs: ['general', 'appearance', 'tabs', 'shortcuts'] },
+  { label: 'Privacy & Data', tabs: ['privacy', 'passwords', 'routing', 'pages'] },
+  { label: 'System', tabs: ['about'] }
+];
 
 const PERMISSION_LABELS: Record<SitePermissionType, string> = {
   media: 'Camera & Microphone',
@@ -260,6 +502,13 @@ export const SettingsModal: React.FC<{
   initialTab?: SettingsTab;
 }> = ({ snapshot, initialTab }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
+  const [settingsQuery, setSettingsQuery] = useState('');
+  const [selectedSearchIndex, setSelectedSearchIndex] = useState(0);
+  const [highlightedSettingId, setHighlightedSettingId] = useState<string | null>(null);
+  const settingsSearchInputRef = useRef<HTMLInputElement>(null);
+  const detailScrollRef = useRef<HTMLDivElement>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScrollTargetRef = useRef<string | null>(null);
   const [autoSleepMinutes, setAutoSleepMinutes] = useState(
     String(snapshot.config.autoSleepMinutes ?? 10)
   );
@@ -350,6 +599,7 @@ export const SettingsModal: React.FC<{
       clearAllRevealTimers();
       if (clearedTimerRef.current) clearTimeout(clearedTimerRef.current);
       if (settingsIconClickTimerRef.current) clearTimeout(settingsIconClickTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (bezelWidthTimerRef.current) {
         clearTimeout(bezelWidthTimerRef.current);
         if (pendingBezelWidthRef.current !== null) {
@@ -394,6 +644,55 @@ export const SettingsModal: React.FC<{
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [confirmReplaceApp]);
+
+  // Cmd+F (or '/' outside inputs) focuses global Settings search; Escape clears active search first
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (recordingId !== null || passwordEditorState !== null || confirmReplaceApp) return;
+      const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && key === 'f') {
+        e.preventDefault();
+        e.stopPropagation();
+        settingsSearchInputRef.current?.focus();
+        settingsSearchInputRef.current?.select();
+        return;
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === '/') {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !target?.isContentEditable) {
+          e.preventDefault();
+          e.stopPropagation();
+          settingsSearchInputRef.current?.focus();
+          settingsSearchInputRef.current?.select();
+          return;
+        }
+      }
+      if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey && settingsQuery.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSettingsQuery('');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingId, passwordEditorState, confirmReplaceApp, settingsQuery]);
+
+  // Scroll smoothly to target setting card after jumping from global search
+  useEffect(() => {
+    const targetId = pendingScrollTargetRef.current;
+    if (!targetId || settingsQuery.trim().length > 0) return;
+    pendingScrollTargetRef.current = null;
+    const raf = requestAnimationFrame(() => {
+      const container = detailScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(`[data-setting-id="${targetId}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeTab, settingsQuery]);
 
   useEffect(() => {
     if (persistedSecureDns.mode === 'automatic' || persistedSecureDns.mode === 'secure') {
@@ -473,15 +772,50 @@ export const SettingsModal: React.FC<{
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [recordingId]);
 
-  const selectTab = (tab: SettingsTab): void => {
+  const selectTab = (tab: SettingsTab, opts?: { keepSearch?: boolean; scrollTop?: boolean }): void => {
     setRecordingId(null);
+    if (!opts?.keepSearch) {
+      setSettingsQuery('');
+    }
     if (tab !== 'passwords') {
       vaultSessionRef.current += 1;
       clearAllRevealTimers();
       setRevealedPasswords({});
     }
     setActiveTab(tab);
+    if (opts?.scrollTop !== false) {
+      requestAnimationFrame(() => {
+        if (detailScrollRef.current && !pendingScrollTargetRef.current) {
+          detailScrollRef.current.scrollTop = 0;
+        }
+      });
+    }
   };
+
+  const jumpToSetting = (
+    tab: SettingsTab,
+    settingId?: string,
+    opts?: { shortcutFilterQuery?: string }
+  ): void => {
+    if (opts?.shortcutFilterQuery !== undefined) {
+      setShortcutQuery(opts.shortcutFilterQuery);
+      setShortcutFilter('all');
+    }
+    if (settingId) {
+      pendingScrollTargetRef.current = settingId;
+      setHighlightedSettingId(settingId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        if (isMountedRef.current) setHighlightedSettingId(null);
+      }, 1600);
+    }
+    selectTab(tab, { keepSearch: false, scrollTop: !settingId });
+  };
+
+  const sectionCardHighlight = (id: string): string =>
+    highlightedSettingId === id
+      ? 'ring-2 ring-indigo-400/80 shadow-[0_0_24px_rgba(99,102,241,0.2)] transition-shadow duration-300'
+      : 'transition-shadow duration-300';
 
   useEffect(() => {
     if (initialTab) {
@@ -839,22 +1173,242 @@ export const SettingsModal: React.FC<{
     }
   }, [appUpdate.status]);
 
-  const privacyBadgeCount =
-    snapshot.config.sitePermissions.length + snapshot.config.trustedCerts.length;
+  const blockNewTabsGlobal = snapshot.config.blockNewTabsGlobal ?? false;
+  const activeBlockNewTabsList = blockNewTabsGlobal
+    ? snapshot.config.blockNewTabsAllowedHosts
+    : snapshot.config.blockNewTabsHosts;
 
-  const navItems: Array<{
-    id: SettingsTab;
-    label: string;
-    icon: React.ReactNode;
-    badge?: string | number;
-    badgeTone?: 'neutral' | 'indigo' | 'amber';
-  }> = [
+  const privacyBadgeCount =
+    snapshot.config.sitePermissions.length +
+    snapshot.config.trustedCerts.length +
+    activeBlockNewTabsList.length;
+
+  const trimmedSettingsQuery = settingsQuery.trim();
+  const isSearchingSettings = trimmedSettingsQuery.length > 0;
+
+  const globalSearchResults = useMemo(() => {
+    const q = trimmedSettingsQuery.toLowerCase();
+    if (!q) {
+      return {
+        settings: [] as SettingsCatalogItem[],
+        shortcuts: [] as Array<{ id: ShortcutActionId; label: string; combo: string; display: string }>,
+        matchedRules: [] as Array<{
+          key: string;
+          label: string;
+          detail: string;
+          tab: SettingsTab;
+          settingId: string;
+        }>
+      };
+    }
+
+    const tokens = q.split(/\s+/).filter(Boolean);
+
+    const scoredSettings = SETTINGS_SEARCH_CATALOG.map((item) => {
+      const titleLower = item.title.toLowerCase();
+      const descLower = item.description.toLowerCase();
+      const tabLower = TAB_META[item.tab].title.toLowerCase();
+      const kwLower = item.keywords;
+
+      const allMatch = tokens.every(
+        (tok) =>
+          titleLower.includes(tok) ||
+          descLower.includes(tok) ||
+          tabLower.includes(tok) ||
+          kwLower.some((k) => k.includes(tok))
+      );
+      if (!allMatch) return null;
+
+      let score = 0;
+      if (titleLower.startsWith(q)) score += 120;
+      else if (titleLower.includes(q)) score += 75;
+      if (tokens.every((tok) => titleLower.includes(tok))) score += 45;
+      for (const tok of tokens) {
+        if (kwLower.includes(tok)) score += 35;
+        else if (kwLower.some((k) => k.startsWith(tok))) score += 20;
+        else if (descLower.includes(tok)) score += 12;
+      }
+      return { item, score };
+    })
+      .filter((x): x is { item: SettingsCatalogItem; score: number } => Boolean(x))
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.item);
+
+    const matchedShortcuts = SHORTCUT_DEFINITIONS.filter((def) => {
+      const combo = shortcutDraft[def.id] ?? '';
+      const display = formatShortcutDisplay(combo);
+      const hay = `${def.label} ${def.id} ${combo} ${display}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    })
+      .slice(0, 5)
+      .map((def) => {
+        const combo = shortcutDraft[def.id] ?? '';
+        return {
+          id: def.id,
+          label: def.label,
+          combo,
+          display: formatShortcutDisplay(combo)
+        };
+      });
+
+    const matchedRules: Array<{
+      key: string;
+      label: string;
+      detail: string;
+      tab: SettingsTab;
+      settingId: string;
+    }> = [];
+
+    for (const host of snapshot.config.blockNewTabsHosts) {
+      if (tokens.every((tok) => host.toLowerCase().includes(tok))) {
+        matchedRules.push({
+          key: `bnt:${host}`,
+          label: host,
+          detail: 'Prevent Automatic New Tabs (Blocked site)',
+          tab: 'privacy',
+          settingId: 'block-new-tabs'
+        });
+      }
+    }
+    for (const host of snapshot.config.blockNewTabsAllowedHosts) {
+      if (tokens.every((tok) => host.toLowerCase().includes(tok))) {
+        matchedRules.push({
+          key: `bnta:${host}`,
+          label: host,
+          detail: 'Prevent Automatic New Tabs (Allowed exception)',
+          tab: 'privacy',
+          settingId: 'block-new-tabs'
+        });
+      }
+    }
+    for (const host of snapshot.config.adBlocker.disabledHosts) {
+      if (tokens.every((tok) => host.toLowerCase().includes(tok))) {
+        matchedRules.push({
+          key: `adb:${host}`,
+          label: host,
+          detail: 'Ad Blocker paused site',
+          tab: 'privacy',
+          settingId: 'ad-blocker'
+        });
+      }
+    }
+    for (const rule of routingRulesDraft) {
+      if (tokens.every((tok) => rule.pattern.toLowerCase().includes(tok))) {
+        matchedRules.push({
+          key: `route:${rule.id}`,
+          label: rule.pattern,
+          detail: 'Space Auto-Routing rule',
+          tab: 'routing',
+          settingId: 'space-routing'
+        });
+      }
+    }
+    for (const mod of snapshot.config.pageModifications) {
+      if (tokens.every((tok) => mod.host.toLowerCase().includes(tok))) {
+        matchedRules.push({
+          key: `mod:${mod.host}`,
+          label: mod.host,
+          detail: `Modified Page (${mod.selectors.length} hidden)`,
+          tab: 'pages',
+          settingId: 'modified-pages'
+        });
+      }
+    }
+    if (!snapshot.passwordVaultLocked) {
+      for (const pwd of snapshot.savedPasswords) {
+        const hay = `${pwd.host} ${pwd.username}`.toLowerCase();
+        if (tokens.every((tok) => hay.includes(tok))) {
+          matchedRules.push({
+            key: `pwd:${pwd.id}`,
+            label: `${pwd.host}${pwd.username ? ` · ${pwd.username}` : ''}`,
+            detail: 'Saved login in Local Password Vault',
+            tab: 'passwords',
+            settingId: 'passwords'
+          });
+        }
+      }
+    }
+
+    return {
+      settings: scoredSettings,
+      shortcuts: matchedShortcuts,
+      matchedRules: matchedRules.slice(0, 6)
+    };
+  }, [
+    trimmedSettingsQuery,
+    shortcutDraft,
+    snapshot.config.blockNewTabsHosts,
+    snapshot.config.blockNewTabsAllowedHosts,
+    snapshot.config.adBlocker.disabledHosts,
+    snapshot.config.pageModifications,
+    snapshot.passwordVaultLocked,
+    snapshot.savedPasswords,
+    routingRulesDraft
+  ]);
+
+  const totalSearchMatches =
+    globalSearchResults.settings.length +
+    globalSearchResults.shortcuts.length +
+    globalSearchResults.matchedRules.length;
+
+  useEffect(() => {
+    setSelectedSearchIndex(0);
+  }, [trimmedSettingsQuery]);
+
+  const searchMatchCountByTab = useMemo(() => {
+    const counts = new Map<SettingsTab, number>();
+    for (const item of globalSearchResults.settings) {
+      counts.set(item.tab, (counts.get(item.tab) ?? 0) + 1);
+    }
+    if (globalSearchResults.shortcuts.length > 0) {
+      counts.set('shortcuts', (counts.get('shortcuts') ?? 0) + globalSearchResults.shortcuts.length);
+    }
+    for (const rule of globalSearchResults.matchedRules) {
+      counts.set(rule.tab, (counts.get(rule.tab) ?? 0) + 1);
+    }
+    return counts;
+  }, [globalSearchResults]);
+
+  const flatSearchActions = useMemo(() => {
+    const actions: Array<() => void> = [];
+    for (const item of globalSearchResults.settings) {
+      actions.push(() => jumpToSetting(item.tab, item.id));
+    }
+    for (const sc of globalSearchResults.shortcuts) {
+      actions.push(() => jumpToSetting('shortcuts', 'shortcuts', { shortcutFilterQuery: sc.label }));
+    }
+    for (const rule of globalSearchResults.matchedRules) {
+      actions.push(() => jumpToSetting(rule.tab, rule.settingId));
+    }
+    return actions;
+  }, [globalSearchResults]);
+
+  const navItemsMap: Record<
+    SettingsTab,
     {
+      id: SettingsTab;
+      label: string;
+      icon: React.ReactNode;
+      badge?: string | number;
+      badgeTone?: 'neutral' | 'indigo' | 'amber';
+    }
+  > = {
+    general: {
       id: 'general',
       label: 'General',
       icon: <SlidersHorizontal className="w-3.5 h-3.5" />
     },
-    {
+    appearance: {
+      id: 'appearance',
+      label: 'Appearance',
+      icon: <Palette className="w-3.5 h-3.5" />
+    },
+    tabs: {
+      id: 'tabs',
+      label: 'Tabs & Sidebar',
+      icon: <PanelLeft className="w-3.5 h-3.5" />
+    },
+    shortcuts: {
       id: 'shortcuts',
       label: 'Shortcuts',
       icon: <Keyboard className="w-3.5 h-3.5" />,
@@ -866,21 +1420,21 @@ export const SettingsModal: React.FC<{
             : undefined,
       badgeTone: duplicateCombos.size > 0 ? 'amber' : 'indigo'
     },
-    {
+    passwords: {
       id: 'passwords',
       label: 'Passwords',
       icon: <KeyRound className="w-3.5 h-3.5" />,
       badge: snapshot.savedPasswords.length > 0 ? snapshot.savedPasswords.length : undefined,
       badgeTone: 'neutral'
     },
-    {
+    routing: {
       id: 'routing',
       label: 'Space Routing',
       icon: <Route className="w-3.5 h-3.5" />,
       badge: routingRulesDraft.length > 0 ? routingRulesDraft.length : undefined,
       badgeTone: 'neutral'
     },
-    {
+    pages: {
       id: 'pages',
       label: 'Modified Pages',
       icon: <Eraser className="w-3.5 h-3.5" />,
@@ -890,16 +1444,16 @@ export const SettingsModal: React.FC<{
           : undefined,
       badgeTone: 'neutral'
     },
-    {
+    privacy: {
       id: 'privacy',
       label: 'Privacy & Security',
       icon: <ShieldCheck className="w-3.5 h-3.5" />,
       badge: privacyBadgeCount > 0 ? privacyBadgeCount : undefined,
       badgeTone: 'neutral'
     },
-    {
+    about: {
       id: 'about',
-      label: 'About & Engine',
+      label: 'About & Updates',
       icon: <Cpu className="w-3.5 h-3.5" />,
       badge: hasAppUpdateReadyOrAvailable
         ? 'New'
@@ -908,7 +1462,241 @@ export const SettingsModal: React.FC<{
           : undefined,
       badgeTone: hasAppUpdateReadyOrAvailable ? 'indigo' : 'amber'
     }
-  ];
+  };
+
+  const renderQuickControl = (kind?: QuickControlKind): React.ReactNode => {
+    if (!kind) return null;
+    if (kind === 'block-new-tabs') {
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center gap-2 shrink-0"
+        >
+          <span className="text-[10px] text-white/50">
+            {blockNewTabsGlobal ? 'All sites' : 'Per site'}
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={blockNewTabsGlobal}
+            aria-label="Prevent automatic new tabs on all sites"
+            onClick={() =>
+              void window.velvy.updateSettings({ blockNewTabsGlobal: !blockNewTabsGlobal })
+            }
+            className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+              blockNewTabsGlobal ? 'bg-amber-500' : 'bg-[var(--velvy-switch-off)]'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                blockNewTabsGlobal ? 'translate-x-4' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+      );
+    }
+    if (kind === 'ad-blocker') {
+      const on = snapshot.config.adBlocker.enabled;
+      return (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Enable Built-in Ad & Tracker Blocker"
+          onClick={(e) => {
+            e.stopPropagation();
+            void window.velvy.updateAdBlockerConfig({ enabled: !on });
+          }}
+          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+            on ? 'bg-emerald-600' : 'bg-[var(--velvy-switch-off)]'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+              on ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      );
+    }
+    if (kind === 'theme') {
+      const cur = snapshot.config.theme ?? 'dark';
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="inline-flex items-center p-0.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] shrink-0"
+        >
+          {(['dark', 'light', 'system'] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => void window.velvy.updateSettings({ theme: m })}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-medium capitalize transition-colors ${
+                cur === m
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-white/55 hover:text-white'
+              }`}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      );
+    }
+    if (kind === 'window-bezel') {
+      const on = snapshot.config.windowBezel ?? true;
+      return (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Window Bezel"
+          onClick={(e) => {
+            e.stopPropagation();
+            void window.velvy.updateSettings({ windowBezel: !on });
+          }}
+          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+            on ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+              on ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      );
+    }
+    if (kind === 'scrollbars') {
+      const on = snapshot.config.showScrollbars ?? true;
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="inline-flex items-center p-0.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.08] shrink-0"
+        >
+          <button
+            type="button"
+            onClick={() => void window.velvy.updateSettings({ showScrollbars: true })}
+            className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors ${
+              on ? 'bg-indigo-600 text-white shadow-sm' : 'text-white/55 hover:text-white'
+            }`}
+          >
+            Show
+          </button>
+          <button
+            type="button"
+            onClick={() => void window.velvy.updateSettings({ showScrollbars: false })}
+            className={`px-2 py-0.5 rounded-md text-[10px] font-medium transition-colors ${
+              !on ? 'bg-indigo-600 text-white shadow-sm' : 'text-white/55 hover:text-white'
+            }`}
+          >
+            Hide
+          </button>
+        </div>
+      );
+    }
+    if (kind === 'hover-peek') {
+      const on = snapshot.config.hoverPeekEnabled;
+      return (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Hover-to-Peek Sidebar"
+          onClick={(e) => {
+            e.stopPropagation();
+            void window.velvy.updateSettings({ hoverPeekEnabled: !on });
+          }}
+          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+            on ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+              on ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      );
+    }
+    if (kind === 'search-suggestions') {
+      const on = snapshot.config.searchSuggestionsEnabled ?? true;
+      return (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Command Bar Search Suggestions"
+          onClick={(e) => {
+            e.stopPropagation();
+            void window.velvy.updateSettings({ searchSuggestionsEnabled: !on });
+          }}
+          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+            on ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+              on ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      );
+    }
+    if (kind === 'ask-save') {
+      const on = snapshot.config.askWhereToSave ?? false;
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="flex items-center gap-2 shrink-0"
+        >
+          <span className="text-[10px] text-white/50">Ask before save</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={on}
+            aria-label="Ask where to save each file"
+            onClick={() => void window.velvy.updateSettings({ askWhereToSave: !on })}
+            className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+              on ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                on ? 'translate-x-4' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+      );
+    }
+    if (kind === 'auto-check-updates') {
+      const on = snapshot.config.autoCheckUpdates ?? true;
+      return (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Automatically check for updates"
+          onClick={(e) => {
+            e.stopPropagation();
+            void window.velvy.updateSettings({ autoCheckUpdates: !on });
+          }}
+          className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+            on ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+              on ? 'translate-x-4' : 'translate-x-0'
+            }`}
+          />
+        </button>
+      );
+    }
+    return null;
+  };
 
   const meta = TAB_META[activeTab];
 
@@ -926,12 +1714,12 @@ export const SettingsModal: React.FC<{
         }
         void window.velvy.hideOverlay();
       }}
-      className="h-full w-full flex items-center justify-center p-6 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
+      className="h-full w-full flex items-center justify-center p-5 bg-[var(--velvy-scrim)] backdrop-blur-[4px]"
     >
-      <div className="w-full max-w-3xl h-[76vh] max-h-[620px] min-h-[460px] flex rounded-2xl border border-white/[0.09] bg-[var(--velvy-surface-glass)] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden">
+      <div className="w-full max-w-[880px] h-[82vh] max-h-[680px] min-h-[500px] flex rounded-2xl border border-white/[0.09] bg-[var(--velvy-surface-glass)] shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden">
         {/* Left Navigation Sidebar */}
-        <aside className="w-48 sm:w-52 shrink-0 bg-[var(--velvy-sidebar-bar)] border-r border-white/[0.08] flex flex-col">
-          <div className="px-4 py-3.5 border-b border-white/[0.06] flex items-center gap-2.5">
+        <aside className="w-56 shrink-0 bg-[var(--velvy-sidebar-bar)] border-r border-white/[0.08] flex flex-col">
+          <div className="px-4 pt-3.5 pb-2.5 flex items-center gap-2.5">
             <div
               onClick={handleSettingsIconClick}
               className="w-7 h-7 rounded-lg bg-indigo-500/15 border border-indigo-400/25 flex items-center justify-center shrink-0 select-none"
@@ -946,42 +1734,124 @@ export const SettingsModal: React.FC<{
             </div>
           </div>
 
-          <nav className="flex-1 p-2 space-y-0.5 overflow-y-auto velvy-scroll">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
+          {/* Global Settings Search Input */}
+          <div className="px-3 pb-3 border-b border-white/[0.06]">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={settingsSearchInputRef}
+                type="text"
+                value={settingsQuery}
+                onChange={(e) => setSettingsQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (!isSearchingSettings) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    if (flatSearchActions.length > 0) {
+                      setSelectedSearchIndex((prev) => (prev + 1) % flatSearchActions.length);
+                    }
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    if (flatSearchActions.length > 0) {
+                      setSelectedSearchIndex(
+                        (prev) => (prev - 1 + flatSearchActions.length) % flatSearchActions.length
+                      );
+                    }
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    flatSearchActions[selectedSearchIndex]?.();
+                  }
+                }}
+                placeholder="Search settings…"
+                aria-label="Search settings"
+                className="w-full pl-8 pr-10 py-1.5 rounded-lg bg-[var(--velvy-input)] border border-white/[0.1] text-[11px] text-white placeholder:text-white/35 outline-none focus:border-indigo-400 select-text transition-colors"
+              />
+              {settingsQuery ? (
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => selectTab(item.id)}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs transition-colors ${
-                    active
-                      ? 'bg-indigo-500/18 text-white font-medium border border-indigo-400/25'
-                      : 'text-white/65 hover:text-white hover:bg-white/[0.05] border border-transparent'
-                  }`}
+                  onClick={() => {
+                    setSettingsQuery('');
+                    settingsSearchInputRef.current?.focus();
+                  }}
+                  aria-label="Clear settings search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-white/45 hover:text-white"
                 >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span className={active ? 'text-indigo-300' : 'text-white/45'}>
-                      {item.icon}
-                    </span>
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none shrink-0 ${
-                        item.badgeTone === 'amber'
-                          ? 'bg-amber-500/25 text-amber-200 border border-amber-400/35'
-                          : item.badgeTone === 'indigo'
-                            ? 'bg-indigo-500/25 text-indigo-200'
-                            : 'bg-white/[0.08] text-white/60'
+                  <X className="w-3 h-3" />
+                </button>
+              ) : (
+                <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1 py-0.5 rounded bg-white/[0.06] text-[9px] font-mono text-white/35">
+                  ⌘F
+                </span>
+              )}
+            </div>
+          </div>
+
+          <nav className="flex-1 px-2.5 py-2.5 space-y-3.5 overflow-y-auto velvy-scroll">
+            {SIDEBAR_NAV_GROUPS.map((group) => (
+              <div key={group.label} className="space-y-0.5">
+                <div className="px-2 pb-1 text-[9.5px] uppercase tracking-wider font-semibold text-white/35 select-none">
+                  {group.label}
+                </div>
+                {group.tabs.map((tabId) => {
+                  const item = navItemsMap[tabId];
+                  const active = !isSearchingSettings && activeTab === item.id;
+                  const matchCount = isSearchingSettings
+                    ? (searchMatchCountByTab.get(item.id) ?? 0)
+                    : 0;
+                  const dimmed = isSearchingSettings && matchCount === 0;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => selectTab(item.id)}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-colors ${
+                        active
+                          ? 'bg-indigo-500/18 text-white font-medium border border-indigo-400/25'
+                          : dimmed
+                            ? 'text-white/30 hover:text-white/70 hover:bg-white/[0.04] border border-transparent'
+                            : 'text-white/65 hover:text-white hover:bg-white/[0.05] border border-transparent'
                       }`}
                     >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+                      <span className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={
+                            active
+                              ? 'text-indigo-300'
+                              : isSearchingSettings && matchCount > 0
+                                ? 'text-indigo-300/85'
+                                : 'text-white/45'
+                          }
+                        >
+                          {item.icon}
+                        </span>
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {isSearchingSettings ? (
+                        matchCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none shrink-0 bg-indigo-500/25 text-indigo-200">
+                            {matchCount}
+                          </span>
+                        )
+                      ) : (
+                        item.badge !== undefined && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono leading-none shrink-0 ${
+                              item.badgeTone === 'amber'
+                                ? 'bg-amber-500/25 text-amber-200 border border-amber-400/35'
+                                : item.badgeTone === 'indigo'
+                                  ? 'bg-indigo-500/25 text-indigo-200'
+                                  : 'bg-white/[0.08] text-white/60'
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                        )
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
 
           <div className="p-2.5 border-t border-white/[0.06]">
@@ -1001,53 +1871,215 @@ export const SettingsModal: React.FC<{
           {/* Pane Header */}
           <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-white leading-tight">{meta.title}</h2>
-              <p className="text-[11px] text-white/45 truncate mt-0.5">{meta.subtitle}</p>
+              {isSearchingSettings ? (
+                <>
+                  <h2 className="text-sm font-semibold text-white leading-tight">
+                    Search Results
+                    <span className="ml-2 text-xs font-normal text-white/45">
+                      {totalSearchMatches} {totalSearchMatches === 1 ? 'match' : 'matches'}
+                    </span>
+                  </h2>
+                  <p className="text-[11px] text-white/45 truncate mt-0.5">
+                    Showing settings matching &ldquo;{trimmedSettingsQuery}&rdquo; — press ↵ to jump
+                    or toggle inline.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2 className="text-sm font-semibold text-white leading-tight">{meta.title}</h2>
+                  <p className="text-[11px] text-white/45 truncate mt-0.5">{meta.subtitle}</p>
+                </>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => void window.velvy.hideOverlay()}
-              title="Close Settings (Esc)"
-              className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isSearchingSettings && (
+                <button
+                  type="button"
+                  onClick={() => setSettingsQuery('')}
+                  className="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-white/75 hover:text-white transition-colors"
+                >
+                  Clear search
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void window.velvy.hideOverlay()}
+                title="Close Settings (Esc)"
+                className="p-1.5 rounded-lg hover:bg-white/10 text-white/50 hover:text-white transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
-          {/* Active Section Content */}
-          <div className="flex-1 overflow-y-auto velvy-scroll p-5 text-xs">
-            {activeTab === 'general' && (
+          {/* Active Section Content (or Global Search Results) */}
+          <div ref={detailScrollRef} className="flex-1 overflow-y-auto velvy-scroll p-5 text-xs">
+            {isSearchingSettings ? (
               <div className="space-y-4">
-                {/* Default Browser */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 font-medium text-white">
-                      <Globe className="w-3.5 h-3.5 text-sky-300" />
-                      Default macOS Browser
+                {totalSearchMatches === 0 ? (
+                  <div className="p-8 rounded-xl border border-dashed border-white/12 text-center space-y-3">
+                    <Search className="w-5 h-5 text-white/30 mx-auto" />
+                    <div className="space-y-1">
+                      <div className="text-white/85 font-medium">
+                        No settings match &ldquo;{trimmedSettingsQuery}&rdquo;
+                      </div>
+                      <p className="text-[11px] text-white/45">
+                        Try searching by feature name, shortcut, or domain — or pick a quick topic:
+                      </p>
                     </div>
-                    <div className="text-[11px] text-white/50 mt-0.5">
-                      Open <code>http://</code> and <code>https://</code> links clicked in Slack,
-                      Mail, or Terminal directly in Velvy.
+                    <div className="flex items-center justify-center gap-1.5 flex-wrap pt-1">
+                      {QUICK_SEARCH_SUGGESTIONS.map((term) => (
+                        <button
+                          key={term}
+                          type="button"
+                          onClick={() => setSettingsQuery(term)}
+                          className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-white/75 hover:text-white transition-colors"
+                        >
+                          {term}
+                        </button>
+                      ))}
                     </div>
                   </div>
-                  {snapshot.isDefaultBrowser ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 text-[11px] font-medium shrink-0">
-                      <Check className="w-3 h-3" />
-                      Default
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void window.velvy.setAsDefaultBrowser()}
-                      className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-indigo-100 text-[11px] font-medium shrink-0 transition-colors"
-                    >
-                      Set as Default
-                    </button>
-                  )}
-                </div>
+                ) : (
+                  <>
+                    {globalSearchResults.settings.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-white/40 font-semibold px-0.5">
+                          Settings ({globalSearchResults.settings.length})
+                        </div>
+                        <div className="space-y-1.5">
+                          {globalSearchResults.settings.map((item, idx) => {
+                            const selected = idx === selectedSearchIndex;
+                            const tabNav = navItemsMap[item.tab];
+                            return (
+                              <div
+                                key={item.id}
+                                role="button"
+                                tabIndex={0}
+                                onMouseEnter={() => setSelectedSearchIndex(idx)}
+                                onClick={() => jumpToSetting(item.tab, item.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    jumpToSetting(item.tab, item.id);
+                                  }
+                                }}
+                                className={`group flex items-center justify-between gap-3 px-3.5 py-3 rounded-xl border cursor-pointer transition-colors ${
+                                  selected
+                                    ? 'bg-indigo-500/14 border-indigo-400/40'
+                                    : 'bg-white/[0.03] hover:bg-white/[0.055] border-white/[0.08]'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-medium text-white">{item.title}</span>
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-white/55">
+                                      {tabNav.label}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-white/50 truncate">
+                                    {item.description}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  {renderQuickControl(item.quickControl)}
+                                  <ChevronRight className="w-3.5 h-3.5 text-white/35 group-hover:text-white/80 transition-colors" />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
+                    {globalSearchResults.shortcuts.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-white/40 font-semibold px-0.5">
+                          Keyboard Shortcuts ({globalSearchResults.shortcuts.length})
+                        </div>
+                        <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                          {globalSearchResults.shortcuts.map((sc, scIdx) => {
+                            const flatIdx = globalSearchResults.settings.length + scIdx;
+                            const selected = flatIdx === selectedSearchIndex;
+                            return (
+                              <button
+                                key={sc.id}
+                                type="button"
+                                onMouseEnter={() => setSelectedSearchIndex(flatIdx)}
+                                onClick={() =>
+                                  jumpToSetting('shortcuts', 'shortcuts', {
+                                    shortcutFilterQuery: sc.label
+                                  })
+                                }
+                                className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                                  selected ? 'bg-indigo-500/15' : 'hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                <span className="text-white/90 font-medium truncate">
+                                  {sc.label}
+                                </span>
+                                <span className="inline-flex items-center gap-2 shrink-0">
+                                  <kbd className="px-2 py-0.5 rounded bg-[var(--velvy-input)] border border-white/[0.1] font-mono text-[10px] text-white/75">
+                                    {sc.display || 'Unbound'}
+                                  </kbd>
+                                  <ChevronRight className="w-3.5 h-3.5 text-white/35" />
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {globalSearchResults.matchedRules.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-white/40 font-semibold px-0.5">
+                          Saved Sites &amp; Rules ({globalSearchResults.matchedRules.length})
+                        </div>
+                        <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                          {globalSearchResults.matchedRules.map((rule, rIdx) => {
+                            const flatIdx =
+                              globalSearchResults.settings.length +
+                              globalSearchResults.shortcuts.length +
+                              rIdx;
+                            const selected = flatIdx === selectedSearchIndex;
+                            return (
+                              <button
+                                key={rule.key}
+                                type="button"
+                                onMouseEnter={() => setSelectedSearchIndex(flatIdx)}
+                                onClick={() => jumpToSetting(rule.tab, rule.settingId)}
+                                className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                                  selected ? 'bg-indigo-500/15' : 'hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-mono text-[11px] text-white/90 truncate">
+                                    {rule.label}
+                                  </div>
+                                  <div className="text-[10px] text-white/45 truncate">
+                                    {rule.detail}
+                                  </div>
+                                </div>
+                                <ChevronRight className="w-3.5 h-3.5 text-white/35 shrink-0" />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            ) : (
+              <>
+            {activeTab === 'appearance' && (
+              <div className="space-y-4">
                 {/* Appearance / Theme */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                <div
+                  data-setting-id="theme"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('theme')}`}
+                >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 font-medium text-white">
                       {snapshot.resolvedTheme === 'light' ? (
@@ -1234,7 +2266,10 @@ export const SettingsModal: React.FC<{
                   const previewPad = Math.max(2, Math.round(activeBezelWidth * 0.65));
                   const previewInnerRadius = Math.max(2, 8 - previewPad);
                   return (
-                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div
+                      data-setting-id="window-bezel"
+                      className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('window-bezel')}`}
+                    >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 font-medium text-white">
                           <AppWindow className="w-3.5 h-3.5 text-cyan-300" />
@@ -1449,7 +2484,10 @@ export const SettingsModal: React.FC<{
                 {(() => {
                   const showScrollbars = snapshot.config.showScrollbars ?? true;
                   return (
-                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
+                    <div
+                      data-setting-id="scrollbars"
+                      className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4 ${sectionCardHighlight('scrollbars')}`}
+                    >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 font-medium text-white">
                           <ArrowUpDown className="w-3.5 h-3.5 text-sky-300" />
@@ -1499,7 +2537,10 @@ export const SettingsModal: React.FC<{
                 })()}
 
                 {/* App Icon */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                <div
+                  data-setting-id="app-icon"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('app-icon')}`}
+                >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-medium text-white">
@@ -1560,9 +2601,47 @@ export const SettingsModal: React.FC<{
                     })}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {activeTab === 'general' && (
+              <div className="space-y-4">
+                {/* Default Browser */}
+                <div
+                  data-setting-id="default-browser"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4 ${sectionCardHighlight('default-browser')}`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-white">
+                      <Globe className="w-3.5 h-3.5 text-sky-300" />
+                      Default macOS Browser
+                    </div>
+                    <div className="text-[11px] text-white/50 mt-0.5">
+                      Open <code>http://</code> and <code>https://</code> links clicked in Slack,
+                      Mail, or Terminal directly in Velvy.
+                    </div>
+                  </div>
+                  {snapshot.isDefaultBrowser ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/25 text-emerald-300 text-[11px] font-medium shrink-0">
+                      <Check className="w-3 h-3" />
+                      Default
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void window.velvy.setAsDefaultBrowser()}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-indigo-100 text-[11px] font-medium shrink-0 transition-colors"
+                    >
+                      Set as Default
+                    </button>
+                  )}
+                </div>
 
                 {/* Default Search Engine */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                <div
+                  data-setting-id="search-engine"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5 ${sectionCardHighlight('search-engine')}`}
+                >
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Search className="w-3.5 h-3.5 text-indigo-300" />
                     Default Search Engine
@@ -1622,7 +2701,10 @@ export const SettingsModal: React.FC<{
                   {(() => {
                     const suggestionsOn = snapshot.config.searchSuggestionsEnabled ?? true;
                     return (
-                      <div className="pt-2.5 border-t border-white/[0.07] flex items-center justify-between gap-4">
+                      <div
+                        data-setting-id="search-suggestions"
+                        className={`pt-2.5 border-t border-white/[0.07] flex items-center justify-between gap-4 rounded-lg ${sectionCardHighlight('search-suggestions')}`}
+                      >
                         <div className="min-w-0">
                           <div className="text-[11px] font-medium text-white/90">
                             Command Bar Search Suggestions
@@ -1663,7 +2745,10 @@ export const SettingsModal: React.FC<{
                   const effectiveDownloadDir = customDownloadDir || snapshot.defaultDownloadsDir;
                   const askWhereToSave = snapshot.config.askWhereToSave ?? false;
                   return (
-                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div
+                      data-setting-id="downloads"
+                      className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('downloads')}`}
+                    >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 font-medium text-white">
@@ -1732,7 +2817,10 @@ export const SettingsModal: React.FC<{
                 })()}
 
                 {/* Import & Export Bookmarks */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                <div
+                  data-setting-id="bookmarks"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5 ${sectionCardHighlight('bookmarks')}`}
+                >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-medium text-white">
@@ -1826,9 +2914,16 @@ export const SettingsModal: React.FC<{
                     </div>
                   )}
                 </div>
+              </div>
+            )}
 
+            {activeTab === 'tabs' && (
+              <div className="space-y-4">
                 {/* Sidebar Behavior */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4">
+                <div
+                  data-setting-id="hover-peek"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 flex items-center justify-between gap-4 ${sectionCardHighlight('hover-peek')}`}
+                >
                   <div className="min-w-0">
                     <div className="font-medium text-white">Hover-to-Peek Sidebar</div>
                     <div className="text-[11px] text-white/50 mt-0.5">
@@ -1866,7 +2961,10 @@ export const SettingsModal: React.FC<{
                   const autoSleepPinned = snapshot.config.autoSleepPinned ?? false;
                   const autoSleepEnabled = normalizedSleepMinutes > 0;
                   return (
-                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div
+                      data-setting-id="auto-sleep"
+                      className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('auto-sleep')}`}
+                    >
                       <div className="flex items-start justify-between gap-4">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 font-medium text-white">
@@ -2020,7 +3118,10 @@ export const SettingsModal: React.FC<{
                 })()}
 
                 {/* IDE Mode URL Patterns */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+                <div
+                  data-setting-id="ide-patterns"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5 ${sectionCardHighlight('ide-patterns')}`}
+                >
                   <div className="flex items-center gap-1.5 font-medium text-white">
                     <Terminal className="w-3.5 h-3.5 text-amber-300" />
                     IDE Shortcut Passthrough URL Patterns
@@ -2053,7 +3154,7 @@ export const SettingsModal: React.FC<{
             )}
 
             {activeTab === 'shortcuts' && (
-              <div className="space-y-3">
+              <div data-setting-id="shortcuts" className="space-y-3">
                 {/* Search + Filter Toolbar */}
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative flex-1 min-w-[180px]">
@@ -2241,7 +3342,7 @@ export const SettingsModal: React.FC<{
             )}
 
             {activeTab === 'passwords' && (
-              <div className="space-y-3.5">
+              <div data-setting-id="passwords" className="space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="relative flex-1 min-w-[180px]">
                     <Search className="w-3.5 h-3.5 text-white/40 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2614,7 +3715,7 @@ export const SettingsModal: React.FC<{
             )}
 
             {activeTab === 'routing' && (
-              <div className="space-y-3.5">
+              <div data-setting-id="space-routing" className="space-y-3.5">
                 <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
                   <div className="text-[11px] text-white/60">
                     When opening a URL in a new tab or clicking an external link, Velvy checks
@@ -2735,7 +3836,7 @@ export const SettingsModal: React.FC<{
             )}
 
             {activeTab === 'pages' && (
-              <div className="space-y-3">
+              <div data-setting-id="modified-pages" className="space-y-3">
                 {snapshot.config.pageModifications.length === 0 ? (
                   <div className="p-6 rounded-xl border border-dashed border-white/12 text-center space-y-2">
                     <Eraser className="w-5 h-5 text-rose-400/70 mx-auto" />
@@ -2845,7 +3946,10 @@ export const SettingsModal: React.FC<{
             {activeTab === 'privacy' && (
               <div className="space-y-5">
                 {/* Built-in Ad & Tracker Blocker */}
-                <div className="space-y-3">
+                <div
+                  data-setting-id="ad-blocker"
+                  className={`space-y-3 rounded-xl ${sectionCardHighlight('ad-blocker')}`}
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
                       {snapshot.config.adBlocker.enabled ? (
@@ -3009,6 +4113,147 @@ export const SettingsModal: React.FC<{
                   )}
                 </div>
 
+                {/* Prevent Automatic New Tabs & Popups */}
+                <div
+                  data-setting-id="block-new-tabs"
+                  className={`space-y-3 rounded-xl ${sectionCardHighlight('block-new-tabs')}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
+                      <CopyX className="w-3 h-3 text-amber-300" />
+                      Prevent Automatic New Tabs
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full border text-[10px] font-medium ${
+                        blockNewTabsGlobal
+                          ? 'bg-amber-500/18 border-amber-400/35 text-amber-200'
+                          : snapshot.config.blockNewTabsHosts.length > 0
+                            ? 'bg-indigo-500/15 border-indigo-400/30 text-indigo-200'
+                            : 'bg-white/[0.06] border-white/[0.08] text-white/55'
+                      }`}
+                    >
+                      {blockNewTabsGlobal
+                        ? 'All Sites'
+                        : snapshot.config.blockNewTabsHosts.length > 0
+                          ? `${snapshot.config.blockNewTabsHosts.length} ${
+                              snapshot.config.blockNewTabsHosts.length === 1 ? 'Site' : 'Sites'
+                            }`
+                          : 'Per-Site Only'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="font-medium text-white">
+                          Prevent automatic new tabs on all sites
+                        </div>
+                        <div className="text-[11px] text-white/50 mt-0.5">
+                          Stop websites and ad overlays from automatically opening new tabs or
+                          popup windows. Intentional <span className="font-mono text-white/70">⌘+Click</span>,{' '}
+                          <span className="font-mono text-white/70">⇧+Click</span>, and right-click{' '}
+                          <strong className="text-white/75">Open Link in New Tab</strong> always
+                          still work.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={blockNewTabsGlobal}
+                        aria-label="Prevent automatic new tabs on all sites"
+                        onClick={() =>
+                          void window.velvy.updateSettings({
+                            blockNewTabsGlobal: !blockNewTabsGlobal
+                          })
+                        }
+                        className={`relative w-10 h-5 rounded-full shrink-0 transition-colors ${
+                          blockNewTabsGlobal ? 'bg-amber-500' : 'bg-[var(--velvy-switch-off)]'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                            blockNewTabsGlobal ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="pt-2 border-t border-white/[0.06] text-[10px] text-white/45">
+                      {blockNewTabsGlobal
+                        ? 'Active on every website. Right-click any tab or click the URL bar icon to allow a trusted site as an exception.'
+                        : 'Right-click any tab in the sidebar (or anywhere on a page) to enable blocking for individual sites.'}
+                    </div>
+                  </div>
+
+                  {blockNewTabsGlobal
+                    ? snapshot.config.blockNewTabsAllowedHosts.length > 0 && (
+                        <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                          <div className="px-3.5 py-2 flex items-center justify-between text-[10px] uppercase tracking-wider text-white/45 bg-white/[0.02]">
+                            <span>
+                              Allowed Exceptions ({snapshot.config.blockNewTabsAllowedHosts.length})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.clearBlockNewTabsHosts('allowed')}
+                              className="normal-case text-[10px] text-white/55 hover:text-white transition-colors"
+                            >
+                              Clear all
+                            </button>
+                          </div>
+                          {snapshot.config.blockNewTabsAllowedHosts.map((host) => (
+                            <div
+                              key={host}
+                              className="px-3.5 py-2 flex items-center justify-between gap-3 text-[11px]"
+                            >
+                              <span className="font-mono text-white/85 truncate">{host}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void window.velvy.removeBlockNewTabsHost(host, 'allowed')
+                                }
+                                className="px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-[10px] transition-colors shrink-0"
+                              >
+                                Block Again
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    : snapshot.config.blockNewTabsHosts.length > 0 && (
+                        <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
+                          <div className="px-3.5 py-2 flex items-center justify-between text-[10px] uppercase tracking-wider text-white/45 bg-white/[0.02]">
+                            <span>
+                              Blocked Sites ({snapshot.config.blockNewTabsHosts.length})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.clearBlockNewTabsHosts('blocked')}
+                              className="normal-case text-[10px] text-white/55 hover:text-white transition-colors"
+                            >
+                              Clear all
+                            </button>
+                          </div>
+                          {snapshot.config.blockNewTabsHosts.map((host) => (
+                            <div
+                              key={host}
+                              className="px-3.5 py-2 flex items-center justify-between gap-3 text-[11px]"
+                            >
+                              <span className="font-mono text-white/85 truncate">{host}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void window.velvy.removeBlockNewTabsHost(host, 'blocked')
+                                }
+                                className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-white/70 hover:text-rose-200 text-[10px] transition-colors shrink-0"
+                              >
+                                Allow
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                </div>
+
                 {/* DNS Provider (Secure DNS / DNS-over-HTTPS) */}
                 {(() => {
                   const dnsEnabled = persistedSecureDns.mode !== 'off';
@@ -3085,7 +4330,10 @@ export const SettingsModal: React.FC<{
                           };
 
                   return (
-                    <div className="space-y-3">
+                    <div
+                      data-setting-id="secure-dns"
+                      className={`space-y-3 rounded-xl ${sectionCardHighlight('secure-dns')}`}
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
                           <Globe className="w-3 h-3 text-sky-300" />
@@ -3367,7 +4615,10 @@ export const SettingsModal: React.FC<{
                 })()}
 
                 {/* Site Permissions */}
-                <div className="space-y-2">
+                <div
+                  data-setting-id="site-permissions"
+                  className={`space-y-2 rounded-xl ${sectionCardHighlight('site-permissions')}`}
+                >
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
                       Site Permissions ({snapshot.config.sitePermissions.length})
@@ -3422,7 +4673,10 @@ export const SettingsModal: React.FC<{
                 </div>
 
                 {/* Space Cookies & Cache */}
-                <div className="space-y-2">
+                <div
+                  data-setting-id="space-data"
+                  className={`space-y-2 rounded-xl ${sectionCardHighlight('space-data')}`}
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-white/45 font-semibold">
                       <Database className="w-3 h-3 text-indigo-300" />
@@ -3470,7 +4724,10 @@ export const SettingsModal: React.FC<{
                 </div>
 
                 {/* Trusted Self-Signed TLS Certificates */}
-                <div className="space-y-2">
+                <div
+                  data-setting-id="trusted-certs"
+                  className={`space-y-2 rounded-xl ${sectionCardHighlight('trusted-certs')}`}
+                >
                   <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
                     Trusted Self-Signed Certificates ({snapshot.config.trustedCerts.length})
                   </span>
@@ -3533,7 +4790,10 @@ export const SettingsModal: React.FC<{
                     appUpdate.status === 'installing';
 
                   return (
-                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                    <div
+                      data-setting-id="software-update"
+                      className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('software-update')}`}
+                    >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
@@ -4090,7 +5350,10 @@ export const SettingsModal: React.FC<{
                 )}
 
                 {/* Local Paths */}
-                <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] divide-y divide-white/[0.06]">
+                <div
+                  data-setting-id="local-paths"
+                  className={`rounded-xl bg-white/[0.03] border border-white/[0.08] divide-y divide-white/[0.06] ${sectionCardHighlight('local-paths')}`}
+                >
                   <div className="p-3.5 flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-medium text-white">
@@ -4123,6 +5386,8 @@ export const SettingsModal: React.FC<{
                 </div>
               </div>
             )}
+              </>
+            )}
           </div>
 
           {/* Sticky Footer Bar */}
@@ -4143,11 +5408,13 @@ export const SettingsModal: React.FC<{
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                   Unsaved changes
                 </span>
-              ) : activeTab === 'pages' ||
+              ) : isSearchingSettings ||
+                activeTab === 'appearance' ||
+                activeTab === 'pages' ||
                 activeTab === 'privacy' ||
                 activeTab === 'passwords' ||
                 activeTab === 'about' ? (
-                <span className="text-white/40">Changes on this tab apply immediately</span>
+                <span className="text-white/40">Changes here apply immediately</span>
               ) : (
                 <span className="text-white/35">All changes saved</span>
               )}
@@ -4171,9 +5438,11 @@ export const SettingsModal: React.FC<{
                 Close
               </button>
               {(isDirty ||
-                activeTab === 'general' ||
-                activeTab === 'shortcuts' ||
-                activeTab === 'routing') && (
+                (!isSearchingSettings &&
+                  (activeTab === 'general' ||
+                    activeTab === 'tabs' ||
+                    activeTab === 'shortcuts' ||
+                    activeTab === 'routing'))) && (
                 <button
                   type="button"
                   disabled={!isDirty || hasInvalidCustomSearch}

@@ -153,6 +153,9 @@ All config is written atomically (`0o600`) by [`src/main/config-store.ts`](../sr
   },
   "pageModifications": [],
   "ignoredPasswordHosts": [],
+  "blockNewTabsGlobal": false,
+  "blockNewTabsHosts": [],
+  "blockNewTabsAllowedHosts": [],
   "unpackedExtensions": [],
   "disabledExtensionIds": [],
   "recentUrls": []

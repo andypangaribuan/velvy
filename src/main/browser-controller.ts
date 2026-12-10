@@ -73,6 +73,7 @@ import {
   findMatchingSpaceRoute,
   isAllowedWebOriginTarget,
   matchesAppModePattern,
+  normalizeSiteHost,
   normalizeUrlInput
 } from '@shared/url';
 import { normalizeSecureDnsConfig } from '@shared/dns';
@@ -240,6 +241,7 @@ interface RuntimeGlance {
   isAudible: boolean;
   isMuted: boolean;
   blockedCount: number;
+  blockedPopupsCount: number;
   faviconSeq: number;
 }
 
@@ -297,6 +299,7 @@ export class BrowserController {
   private lastLinkPreviewUrl = new Map<number, string>();
   private linkPreviewTimers = new Map<number, NodeJS.Timeout>();
   private openingShortcutTabs = new Map<string, Promise<void>>();
+  private privateBlockNewTabsOverrides = new Map<string, boolean>();
   private spaceRuntime = new Map<string, SpaceRuntime>();
 
   private activeSpaceId: string;
@@ -569,6 +572,9 @@ export class BrowserController {
           return { action: 'deny' };
         }
         if (details.url && details.url !== 'about:blank' && !isAllowedWebOriginTarget(details.url, openerUrl)) {
+          return { action: 'deny' };
+        }
+        if (this.isBlockNewTabsEnabledForUrl(openerUrl) && !this.metaKeyDown && !this.shiftKeyDown) {
           return { action: 'deny' };
         }
         return {
@@ -2033,6 +2039,13 @@ export class BrowserController {
         tab.info.favicon = undefined;
         this.scheduleBroadcast();
       }
+      if (
+        (tab.info.blockedPopupsCount ?? 0) > 0 &&
+        ((prevHost && nextHost !== prevHost) || !this.isBlockNewTabsEnabledForUrl(targetUrl))
+      ) {
+        tab.info.blockedPopupsCount = 0;
+        this.scheduleBroadcast();
+      }
       const freshTitle = wc.getTitle() || targetUrl;
       if (!this.isPrivateWindow && targetUrl && !targetUrl.startsWith('chrome-error://')) {
         this.historyStore.record({
@@ -2115,6 +2128,13 @@ export class BrowserController {
       const isOpenerScriptPopup = details.url === 'about:blank' || details.url === '';
 
       if (!isOpenerScriptPopup && !isAllowedWebOriginTarget(details.url, openerUrl)) {
+        return { action: 'deny' };
+      }
+
+      // Per-site prevention of automatic new tabs & ad popups (Cmd+Click / Shift+Click / right-click still allowed)
+      if (this.isBlockNewTabsEnabledForUrl(openerUrl) && !this.metaKeyDown && !this.shiftKeyDown) {
+        tab.info.blockedPopupsCount = (tab.info.blockedPopupsCount ?? 0) + 1;
+        this.scheduleBroadcast();
         return { action: 'deny' };
       }
 
@@ -2358,6 +2378,7 @@ export class BrowserController {
           ]
         : []),
       { type: 'separator' },
+      ...this.buildBlockNewTabsMenuItems(tab.info.url, tab.info.blockedPopupsCount),
       ...(!this.isPrivateWindow
         ? [
             ...this.buildAdBlockerMenuItems(tab.info.url, tab.info.blockedCount, () => {
@@ -3023,6 +3044,7 @@ export class BrowserController {
     tab.info.isSleeping = true;
     tab.info.isLoading = false;
     tab.info.isAudible = false;
+    tab.info.blockedPopupsCount = 0;
 
     const orderedSlots = this.getOrderedSidebarSlots(spaceId);
     const nextFallbackId =
@@ -3461,8 +3483,11 @@ export class BrowserController {
         click: () => clipboard.writeText(bm.url)
       },
       ...(() => {
-        const items = this.buildAdBlockerMenuItems(bm.url);
-        return items.length > 0 ? [{ type: 'separator' as const }, ...items] : [];
+        const siteItems = [
+          ...this.buildBlockNewTabsMenuItems(bm.url),
+          ...this.buildAdBlockerMenuItems(bm.url)
+        ];
+        return siteItems.length > 0 ? [{ type: 'separator' as const }, ...siteItems] : [];
       })(),
       { type: 'separator' },
       {
@@ -3587,10 +3612,13 @@ export class BrowserController {
           click: () => clipboard.writeText(tab.info.url)
         },
         ...(() => {
-          const items = this.buildAdBlockerMenuItems(tab.info.url, tab.info.blockedCount, () => {
-            if (!tab.info.isSleeping) this.reloadTab(tab.info.id);
-          });
-          return items.length > 0 ? [{ type: 'separator' as const }, ...items] : [];
+          const siteItems = [
+            ...this.buildBlockNewTabsMenuItems(tab.info.url, tab.info.blockedPopupsCount),
+            ...this.buildAdBlockerMenuItems(tab.info.url, tab.info.blockedCount, () => {
+              if (!tab.info.isSleeping) this.reloadTab(tab.info.id);
+            })
+          ];
+          return siteItems.length > 0 ? [{ type: 'separator' as const }, ...siteItems] : [];
         })(),
         { type: 'separator' },
         ...((this.closedTabsBySpace.get(tab.info.spaceId)?.length ?? 0) > 0
@@ -3715,10 +3743,13 @@ export class BrowserController {
         },
         ...(() => {
           const targetUrl = rt?.info.url || entry.url;
-          const items = this.buildAdBlockerMenuItems(targetUrl, rt?.info.blockedCount, () => {
-            if (rt && !rt.info.isSleeping) this.reloadTab(rt.info.id);
-          });
-          return items.length > 0 ? [{ type: 'separator' as const }, ...items] : [];
+          const siteItems = [
+            ...this.buildBlockNewTabsMenuItems(targetUrl, rt?.info.blockedPopupsCount),
+            ...this.buildAdBlockerMenuItems(targetUrl, rt?.info.blockedCount, () => {
+              if (rt && !rt.info.isSleeping) this.reloadTab(rt.info.id);
+            })
+          ];
+          return siteItems.length > 0 ? [{ type: 'separator' as const }, ...siteItems] : [];
         })()
       );
     } else if (payload.kind === 'favorite' && payload.favoriteId) {
@@ -3791,10 +3822,13 @@ export class BrowserController {
           click: () => clipboard.writeText(targetUrl)
         },
         ...(() => {
-          const items = this.buildAdBlockerMenuItems(targetUrl, rt?.info.blockedCount, () => {
-            if (rt && !rt.info.isSleeping) this.reloadTab(rt.info.id);
-          });
-          return items.length > 0 ? [{ type: 'separator' as const }, ...items] : [];
+          const siteItems = [
+            ...this.buildBlockNewTabsMenuItems(targetUrl, rt?.info.blockedPopupsCount),
+            ...this.buildAdBlockerMenuItems(targetUrl, rt?.info.blockedCount, () => {
+              if (rt && !rt.info.isSleeping) this.reloadTab(rt.info.id);
+            })
+          ];
+          return siteItems.length > 0 ? [{ type: 'separator' as const }, ...siteItems] : [];
         })(),
         { type: 'separator' },
         {
@@ -4624,6 +4658,7 @@ export class BrowserController {
       isAudible: false,
       isMuted: false,
       blockedCount: 0,
+      blockedPopupsCount: 0,
       faviconSeq: 0
     };
     this.glance = glance;
@@ -4725,10 +4760,19 @@ export class BrowserController {
     });
 
     wc.on('did-navigate', () => {
+      const prevHost = this.extractHost(glance.url);
       glance.faviconSeq += 1;
       this.clearLinkPreviewStateForWc(glanceWcId);
       syncGlanceNav();
       const targetUrl = wc.getURL() || glance.url;
+      const nextHost = this.extractHost(targetUrl);
+      if (
+        glance.blockedPopupsCount > 0 &&
+        ((prevHost && nextHost !== prevHost) || !this.isBlockNewTabsEnabledForUrl(targetUrl))
+      ) {
+        glance.blockedPopupsCount = 0;
+        this.scheduleBroadcast();
+      }
       void this.applyPageModificationsToWebContents(wc, targetUrl, true);
       void this.applyScrollbarPreferenceToWebContents(wc);
       void this.applyAdBlockerCosmeticsIfNeeded(wc, targetUrl, true);
@@ -4837,6 +4881,12 @@ export class BrowserController {
       const isOpenerScriptPopup = details.url === 'about:blank' || details.url === '';
 
       if (!isOpenerScriptPopup && !isAllowedWebOriginTarget(details.url, openerUrl)) {
+        return { action: 'deny' };
+      }
+
+      if (this.isBlockNewTabsEnabledForUrl(openerUrl) && !this.metaKeyDown && !this.shiftKeyDown) {
+        glance.blockedPopupsCount += 1;
+        this.scheduleBroadcast();
         return { action: 'deny' };
       }
 
@@ -5085,6 +5135,7 @@ export class BrowserController {
           ]
         : []),
       { type: 'separator' },
+      ...this.buildBlockNewTabsMenuItems(glance.url, glance.blockedPopupsCount),
       ...(!this.isPrivateWindow
         ? [
             ...this.buildAdBlockerMenuItems(glance.url, glance.blockedCount, () =>
@@ -5490,6 +5541,7 @@ export class BrowserController {
     downloadDir?: string;
     askWhereToSave?: boolean;
     autoCheckUpdates?: boolean;
+    blockNewTabsGlobal?: boolean;
     secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
@@ -5501,6 +5553,7 @@ export class BrowserController {
     let scrollbarsChanged = false;
     let enabledAutoSleepFavorites = false;
     let enabledAutoSleepPinned = false;
+    let blockNewTabsGlobalChanged = false;
     let nextSecureDns: SecureDnsConfig | null = null;
     this.configStore.update((draft) => {
       if (isValidAppIconId(patch.appIcon) && draft.appIcon !== patch.appIcon) {
@@ -5594,6 +5647,13 @@ export class BrowserController {
           this.services.appUpdater.cancelScheduledChecks();
         }
       }
+      if (
+        typeof patch.blockNewTabsGlobal === 'boolean' &&
+        draft.blockNewTabsGlobal !== patch.blockNewTabsGlobal
+      ) {
+        draft.blockNewTabsGlobal = patch.blockNewTabsGlobal;
+        blockNewTabsGlobalChanged = true;
+      }
       if (patch.secureDns && typeof patch.secureDns === 'object') {
         const normalized = normalizeSecureDnsConfig(
           { ...draft.secureDns, ...patch.secureDns },
@@ -5666,6 +5726,9 @@ export class BrowserController {
     }
     if (nextSecureDns) {
       this.services.applySecureDns(nextSecureDns);
+    }
+    if (blockNewTabsGlobalChanged && !this.configStore.get().blockNewTabsGlobal) {
+      this.resetInactiveBlockedPopupsCounts();
     }
     this.services.syncHoverPeekAll();
     this.services.scheduleBroadcastAll();
@@ -7282,6 +7345,264 @@ export class BrowserController {
   }
 
   // ---------------------------------------------------------------------------
+  // Per-Site & Global Prevent Automatic New Tabs & Popups
+  // ---------------------------------------------------------------------------
+
+  private isBlockNewTabsEnabledForHost(host: string): boolean {
+    if (!host) return false;
+    if (this.isPrivateWindow && this.privateBlockNewTabsOverrides.has(host)) {
+      return this.privateBlockNewTabsOverrides.get(host) ?? false;
+    }
+    const cfg = this.configStore.get();
+    return cfg.blockNewTabsGlobal
+      ? !cfg.blockNewTabsAllowedHosts.includes(host)
+      : cfg.blockNewTabsHosts.includes(host);
+  }
+
+  private isBlockNewTabsEnabledForUrl(url: string): boolean {
+    const host = normalizeSiteHost(url);
+    return host ? this.isBlockNewTabsEnabledForHost(host) : false;
+  }
+
+  private getEffectiveBlockNewTabsHosts(): string[] {
+    const cfg = this.configStore.get();
+    if (
+      !this.isPrivateWindow ||
+      cfg.blockNewTabsGlobal ||
+      this.privateBlockNewTabsOverrides.size === 0
+    ) {
+      return cfg.blockNewTabsHosts;
+    }
+    const set = new Set<string>(cfg.blockNewTabsHosts);
+    for (const [host, enabled] of this.privateBlockNewTabsOverrides) {
+      if (enabled) set.add(host);
+      else set.delete(host);
+    }
+    return Array.from(set).sort();
+  }
+
+  private getEffectiveBlockNewTabsAllowedHosts(): string[] {
+    const cfg = this.configStore.get();
+    if (
+      !this.isPrivateWindow ||
+      !cfg.blockNewTabsGlobal ||
+      this.privateBlockNewTabsOverrides.size === 0
+    ) {
+      return cfg.blockNewTabsAllowedHosts;
+    }
+    const set = new Set<string>(cfg.blockNewTabsAllowedHosts);
+    for (const [host, enabled] of this.privateBlockNewTabsOverrides) {
+      if (!enabled) set.add(host);
+      else set.delete(host);
+    }
+    return Array.from(set).sort();
+  }
+
+  private resetBlockedPopupsCountForHost(host: string | null): void {
+    for (const tab of this.tabs.values()) {
+      if ((tab.info.blockedPopupsCount ?? 0) === 0) continue;
+      if (host === null || normalizeSiteHost(tab.info.url) === host) {
+        tab.info.blockedPopupsCount = 0;
+      }
+    }
+    if (
+      this.glance &&
+      this.glance.blockedPopupsCount > 0 &&
+      (host === null || normalizeSiteHost(this.glance.url) === host)
+    ) {
+      this.glance.blockedPopupsCount = 0;
+    }
+  }
+
+  private resetInactiveBlockedPopupsCounts(): void {
+    for (const tab of this.tabs.values()) {
+      if ((tab.info.blockedPopupsCount ?? 0) > 0 && !this.isBlockNewTabsEnabledForUrl(tab.info.url)) {
+        tab.info.blockedPopupsCount = 0;
+      }
+    }
+    if (
+      this.glance &&
+      this.glance.blockedPopupsCount > 0 &&
+      !this.isBlockNewTabsEnabledForUrl(this.glance.url)
+    ) {
+      this.glance.blockedPopupsCount = 0;
+    }
+  }
+
+  toggleBlockNewTabsForHost(urlOrHost: string): void {
+    const host = normalizeSiteHost(urlOrHost);
+    if (!host) return;
+
+    if (this.isPrivateWindow) {
+      // Private windows keep new-tab blocking rules strictly in memory — never touch config.json
+      const next = !this.isBlockNewTabsEnabledForHost(host);
+      this.privateBlockNewTabsOverrides.set(host, next);
+      if (!next) {
+        this.resetBlockedPopupsCountForHost(host);
+      }
+      this.scheduleBroadcast();
+      return;
+    }
+
+    let enabledNow = false;
+    this.configStore.update((draft) => {
+      if (draft.blockNewTabsGlobal) {
+        // When blocking globally, per-site toggle manages the allowlist exception set
+        const allowed = new Set(draft.blockNewTabsAllowedHosts);
+        if (allowed.has(host)) {
+          allowed.delete(host);
+          enabledNow = true;
+        } else {
+          allowed.add(host);
+          enabledNow = false;
+        }
+        draft.blockNewTabsAllowedHosts = Array.from(allowed).sort();
+      } else {
+        const blocked = new Set(draft.blockNewTabsHosts);
+        if (blocked.has(host)) {
+          blocked.delete(host);
+          enabledNow = false;
+        } else {
+          blocked.add(host);
+          enabledNow = true;
+        }
+        draft.blockNewTabsHosts = Array.from(blocked).sort();
+      }
+    });
+
+    if (!enabledNow) {
+      this.resetBlockedPopupsCountForHost(host);
+    }
+    this.services.scheduleBroadcastAll();
+  }
+
+  removeBlockNewTabsHost(hostOrUrl: string, list: 'blocked' | 'allowed' = 'blocked'): void {
+    const host = normalizeSiteHost(hostOrUrl);
+    if (!host) return;
+    this.privateBlockNewTabsOverrides.delete(host);
+
+    const cfg = this.configStore.get();
+    if (list === 'allowed') {
+      if (cfg.blockNewTabsAllowedHosts.includes(host)) {
+        this.configStore.update((draft) => {
+          draft.blockNewTabsAllowedHosts = draft.blockNewTabsAllowedHosts.filter((h) => h !== host);
+        });
+      }
+    } else {
+      if (cfg.blockNewTabsHosts.includes(host)) {
+        this.configStore.update((draft) => {
+          draft.blockNewTabsHosts = draft.blockNewTabsHosts.filter((h) => h !== host);
+        });
+      }
+      if (!this.isBlockNewTabsEnabledForHost(host)) {
+        this.resetBlockedPopupsCountForHost(host);
+      }
+    }
+    this.services.scheduleBroadcastAll();
+  }
+
+  clearBlockNewTabsHosts(list: 'blocked' | 'allowed' = 'blocked'): void {
+    const cfg = this.configStore.get();
+    if (list === 'allowed') {
+      for (const [h, enabled] of this.privateBlockNewTabsOverrides) {
+        if (!enabled) this.privateBlockNewTabsOverrides.delete(h);
+      }
+      if (cfg.blockNewTabsAllowedHosts.length > 0) {
+        this.configStore.update((draft) => {
+          draft.blockNewTabsAllowedHosts = [];
+        });
+      }
+    } else {
+      for (const [h, enabled] of this.privateBlockNewTabsOverrides) {
+        if (enabled) this.privateBlockNewTabsOverrides.delete(h);
+      }
+      if (cfg.blockNewTabsHosts.length > 0) {
+        this.configStore.update((draft) => {
+          draft.blockNewTabsHosts = [];
+        });
+      }
+      this.resetInactiveBlockedPopupsCounts();
+    }
+    this.services.scheduleBroadcastAll();
+  }
+
+  private buildBlockNewTabsMenuItems(
+    url: string,
+    blockedPopupsCount?: number
+  ): MenuItemConstructorOptions[] {
+    const host = normalizeSiteHost(url);
+    if (!host) return [];
+    const active = this.isBlockNewTabsEnabledForHost(host);
+    const countSuffix =
+      active && blockedPopupsCount && blockedPopupsCount > 0
+        ? ` (${blockedPopupsCount} blocked)`
+        : '';
+    return [
+      {
+        label: `Prevent Auto New Tabs for ${host}${countSuffix}`,
+        type: 'checkbox',
+        checked: active,
+        click: () => this.toggleBlockNewTabsForHost(host)
+      }
+    ];
+  }
+
+  showBlockNewTabsMenuForActivePage(): void {
+    const target = this.getActivePageTarget();
+    const host = target ? normalizeSiteHost(target.url) : null;
+    if (!host) return;
+
+    const globalOn = this.configStore.get().blockNewTabsGlobal;
+    const active = this.isBlockNewTabsEnabledForHost(host);
+    const blockedCount = this.glance
+      ? this.glance.blockedPopupsCount
+      : (this.getFocusedTab()?.info.blockedPopupsCount ?? 0);
+
+    const statusLabel = active
+      ? globalOn
+        ? `Blocking Auto New Tabs (All Sites) • ${blockedCount} blocked`
+        : `Blocking Auto New Tabs on ${host} • ${blockedCount} blocked`
+      : globalOn
+        ? `Allowed Exception on ${host} (Global Block On)`
+        : `Auto New Tabs Allowed on ${host}`;
+
+    const template: MenuItemConstructorOptions[] = [
+      {
+        label: statusLabel,
+        enabled: false
+      },
+      ...(active
+        ? [
+            {
+              label: '⌘+Click or Right-Click still opens links in new tabs',
+              enabled: false
+            }
+          ]
+        : []),
+      { type: 'separator' },
+      {
+        label: active
+          ? `Allow Auto New Tabs for ${host}`
+          : `Prevent Auto New Tabs for ${host}`,
+        click: () => this.toggleBlockNewTabsForHost(host)
+      },
+      {
+        label: globalOn
+          ? 'Turn Off Blocking on All Sites'
+          : 'Block Auto New Tabs on All Sites',
+        click: () => this.updateSettings({ blockNewTabsGlobal: !globalOn })
+      },
+      { type: 'separator' },
+      {
+        label: 'Privacy & Security Settings…',
+        click: () => this.setOverlay({ type: 'settings', initialTab: 'privacy' })
+      }
+    ];
+
+    this.popupMenu(Menu.buildFromTemplate(template));
+  }
+
+  // ---------------------------------------------------------------------------
   // Snapshot & Broadcast
   // ---------------------------------------------------------------------------
 
@@ -7424,6 +7745,7 @@ export class BrowserController {
           isAudible: this.glance.isAudible,
           isMuted: this.glance.isMuted,
           blockedCount: this.glance.blockedCount,
+          blockedPopupsCount: this.glance.blockedPopupsCount,
           bounds: this.layoutManager.getGlanceBounds(this.getLayoutState())
         }
       : null;
@@ -7478,6 +7800,8 @@ export class BrowserController {
       passwordVaultLocked: this.passwordStore.isLocked(),
       passwordVaultTouchIdAvailable: this.passwordStore.isTouchIdAvailable(),
       adBlockerStatus: this.adBlocker.getStatus(),
+      blockNewTabsHosts: this.getEffectiveBlockNewTabsHosts(),
+      blockNewTabsAllowedHosts: this.getEffectiveBlockNewTabsAllowedHosts(),
       secureDnsApplyError: this.services.getSecureDnsApplyError(),
       appUpdate: this.services.appUpdater.getState()
     };

@@ -83,6 +83,7 @@ import {
   normalizeBlockerHost
 } from './ad-blocker';
 import { applyMacDockIcon, isValidAppIconId } from './app-icon';
+import { resolveVelvyVersion, type AppUpdater } from './app-updater';
 import { CertAndAuthManager } from './cert-manager';
 import {
   ConfigStore,
@@ -127,6 +128,7 @@ export interface WindowServices {
   adBlocker: AdBlockerManager;
   downloadManager: DownloadManager;
   extensionManager: ExtensionManager;
+  appUpdater: AppUpdater;
   defaultDownloadsDir: string;
   getCachedIsDefaultBrowser: () => boolean;
   refreshDefaultBrowserStatus: () => boolean;
@@ -5352,6 +5354,7 @@ export class BrowserController {
     searchSuggestionsEnabled?: boolean;
     downloadDir?: string;
     askWhereToSave?: boolean;
+    autoCheckUpdates?: boolean;
     secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
@@ -5449,6 +5452,12 @@ export class BrowserController {
       }
       if (typeof patch.askWhereToSave === 'boolean') {
         draft.askWhereToSave = patch.askWhereToSave;
+      }
+      if (typeof patch.autoCheckUpdates === 'boolean') {
+        draft.autoCheckUpdates = patch.autoCheckUpdates;
+        if (!patch.autoCheckUpdates) {
+          this.services.appUpdater.cancelScheduledChecks();
+        }
       }
       if (patch.secureDns && typeof patch.secureDns === 'object') {
         const normalized = normalizeSecureDnsConfig(
@@ -6780,7 +6789,7 @@ export class BrowserController {
       configPath: VELVY_CONFIG_PATH,
       extensionsDir: VELVY_EXTENSIONS_DIR,
       versions: {
-        app: app.getVersion(),
+        app: resolveVelvyVersion(),
         electron: process.versions.electron,
         chrome: process.versions.chrome,
         node: process.versions.node,
@@ -6794,7 +6803,8 @@ export class BrowserController {
       passwordVaultAvailable: this.passwordStore.isAvailable(),
       passwordVaultLocked: this.passwordStore.isLocked(),
       adBlockerStatus: this.adBlocker.getStatus(),
-      secureDnsApplyError: this.services.getSecureDnsApplyError()
+      secureDnsApplyError: this.services.getSecureDnsApplyError(),
+      appUpdate: this.services.appUpdater.getState()
     };
   }
 

@@ -41,6 +41,13 @@ function installMinimalMacMenu(wm: WindowManager): void {
       label: 'Velvy',
       submenu: [
         { role: 'about' },
+        {
+          label: 'Check for Updates…',
+          click: () => {
+            withActive((c) => c.setOverlay({ type: 'settings', initialTab: 'about' }));
+            void wm.appUpdater.checkForUpdates({ silent: false });
+          }
+        },
         { type: 'separator' },
         {
           label: 'Settings…',

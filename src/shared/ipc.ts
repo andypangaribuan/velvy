@@ -157,6 +157,13 @@ export const IPC = {
   CHECK_TECH_STACK_UPDATES: 'velvy:check-tech-stack-updates',
   SET_DEFAULT_BROWSER: 'velvy:set-default-browser',
 
+  // App Self-Updater (GitHub Releases)
+  CHECK_APP_UPDATE: 'velvy:check-app-update',
+  DOWNLOAD_APP_UPDATE: 'velvy:download-app-update',
+  CANCEL_APP_UPDATE: 'velvy:cancel-app-update',
+  INSTALL_APP_UPDATE: 'velvy:install-app-update',
+  OPEN_UPDATE_RELEASE_PAGE: 'velvy:open-update-release-page',
+
   // Page element removal rules (zapper)
   START_ELEMENT_PICKER: 'velvy:start-element-picker',
   REMOVE_PAGE_SELECTOR: 'velvy:remove-page-selector',

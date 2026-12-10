@@ -12,6 +12,7 @@ import {
   Download,
   Edit3,
   Eraser,
+  ExternalLink,
   Eye,
   EyeOff,
   FileJson,
@@ -189,7 +190,7 @@ const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   },
   about: {
     title: 'About & Engine',
-    subtitle: 'Standalone macOS Apple Silicon runtime stack and local configuration paths.'
+    subtitle: 'GitHub Releases updates, macOS Apple Silicon runtime stack, and local paths.'
   }
 };
 
@@ -226,6 +227,13 @@ function formatTimeShort(iso: string): string {
     hour: '2-digit',
     minute: '2-digit'
   });
+}
+
+function formatBytesShort(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 async function copyToClipboard(text: string): Promise<void> {
@@ -311,6 +319,7 @@ export const SettingsModal: React.FC<{
   const [showOnlyTechUpdates, setShowOnlyTechUpdates] = useState(false);
   const [copiedUpdates, setCopiedUpdates] = useState(false);
   const [showHiddenEngineTools, setShowHiddenEngineTools] = useState(false);
+  const [confirmReplaceApp, setConfirmReplaceApp] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyPwdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyUpdatesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -799,6 +808,16 @@ export const SettingsModal: React.FC<{
     }, 2000);
   };
 
+  const appUpdate = snapshot.appUpdate;
+  const hasAppUpdateReadyOrAvailable =
+    appUpdate.status === 'available' || appUpdate.status === 'ready';
+
+  useEffect(() => {
+    if (appUpdate.status !== 'ready') {
+      setConfirmReplaceApp(false);
+    }
+  }, [appUpdate.status]);
+
   const privacyBadgeCount =
     snapshot.config.sitePermissions.length + snapshot.config.trustedCerts.length;
 
@@ -861,11 +880,12 @@ export const SettingsModal: React.FC<{
       id: 'about',
       label: 'About & Engine',
       icon: <Cpu className="w-3.5 h-3.5" />,
-      badge:
-        showHiddenEngineTools && outdatedTechItems.length > 0
+      badge: hasAppUpdateReadyOrAvailable
+        ? 'New'
+        : showHiddenEngineTools && outdatedTechItems.length > 0
           ? outdatedTechItems.length
           : undefined,
-      badgeTone: 'amber'
+      badgeTone: hasAppUpdateReadyOrAvailable ? 'indigo' : 'amber'
     }
   ];
 
@@ -3384,6 +3404,325 @@ export const SettingsModal: React.FC<{
 
             {activeTab === 'about' && (
               <div className="space-y-4">
+                {/* Software Update (GitHub Releases — Verified Atomic Replace & Relaunch) */}
+                {(() => {
+                  const autoCheck = snapshot.config.autoCheckUpdates ?? true;
+                  const avail = appUpdate.available;
+                  const isBusy =
+                    appUpdate.status === 'checking' ||
+                    appUpdate.status === 'downloading' ||
+                    appUpdate.status === 'verifying' ||
+                    appUpdate.status === 'installing';
+
+                  return (
+                    <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                            <span className="font-medium text-white">Software Update</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.07] font-mono text-[10px] text-white/75">
+                              v{appUpdate.currentVersion}
+                            </span>
+                            {appUpdate.status === 'ready' && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-400/35 text-[10px] font-medium text-emerald-300">
+                                Ready to Install
+                              </span>
+                            )}
+                            {appUpdate.status === 'available' && avail && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/35 text-[10px] font-medium text-indigo-200">
+                                v{avail.version} Available
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-white/45 mt-0.5">
+                            Updates directly from GitHub Releases (
+                            <span className="font-mono">andypangaribuan/velvy</span>) with SHA-256
+                            verification.
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {appUpdate.status !== 'downloading' &&
+                            appUpdate.status !== 'verifying' &&
+                            appUpdate.status !== 'ready' &&
+                            appUpdate.status !== 'installing' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void window.velvy.checkAppUpdate()}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] disabled:opacity-45 border border-white/[0.1] text-[11px] font-medium text-white transition-colors"
+                              >
+                                <RefreshCw
+                                  className={`w-3 h-3 ${appUpdate.status === 'checking' ? 'animate-spin' : ''}`}
+                                />
+                                {appUpdate.status === 'checking'
+                                  ? 'Checking…'
+                                  : 'Check for Updates'}
+                              </button>
+                            )}
+                        </div>
+                      </div>
+
+                      {/* Up to date */}
+                      {appUpdate.status === 'up-to-date' && (
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-400/25 text-[11px] text-emerald-200">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                            Velvy v{appUpdate.currentVersion} is up to date.
+                          </span>
+                          {appUpdate.checkedAt && (
+                            <span className="text-[10px] opacity-65 shrink-0">
+                              Checked {formatTimeShort(appUpdate.checkedAt)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Available */}
+                      {appUpdate.status === 'available' && avail && (
+                        <div className="rounded-lg bg-indigo-500/10 border border-indigo-400/30 p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-xs font-semibold text-white">
+                                Velvy v{avail.version}
+                              </span>
+                              {avail.size && (
+                                <span className="text-[10px] font-mono text-white/55">
+                                  {formatBytesShort(avail.size)}
+                                </span>
+                              )}
+                              {avail.publishedAt && (
+                                <span className="text-[10px] text-white/45">
+                                  · {formatDateShort(avail.publishedAt)}
+                                </span>
+                              )}
+                            </div>
+                            {avail.sha256 && (
+                              <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                                <ShieldCheck className="w-3 h-3" />
+                                SHA-256 Verified
+                              </span>
+                            )}
+                          </div>
+
+                          {avail.notes && (
+                            <div className="max-h-28 overflow-y-auto velvy-scroll rounded-md bg-[var(--velvy-input)] border border-white/[0.07] px-2.5 py-2 text-[11px] text-white/75 whitespace-pre-wrap select-text">
+                              {avail.notes}
+                            </div>
+                          )}
+
+                          {!avail.canAutoInstall && appUpdate.fallbackReason && (
+                            <div className="text-[10px] text-amber-200/90">
+                              {appUpdate.fallbackReason}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {avail.canAutoInstall ? (
+                              <button
+                                type="button"
+                                onClick={() => void window.velvy.downloadAppUpdate()}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                Download &amp; Prepare v{avail.version}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void window.velvy.openUpdateReleasePage(true)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                {avail.dmgUrl ? `Download v${avail.version} DMG` : 'Open Release'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.openUpdateReleasePage(false)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[11px] text-white/75 hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Release Notes
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Downloading */}
+                      {appUpdate.status === 'downloading' && avail && (
+                        <div className="rounded-lg bg-white/[0.03] border border-white/[0.08] p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-white/85 font-medium">
+                              Downloading Velvy v{avail.version}…
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-[10px] text-white/55 tabular-nums">
+                                {formatBytesShort(appUpdate.downloadedBytes)}
+                                {appUpdate.totalBytes > 0
+                                  ? ` / ${formatBytesShort(appUpdate.totalBytes)} (${appUpdate.progress}%)`
+                                  : ''}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void window.velvy.cancelAppUpdate()}
+                                className="px-2 py-0.5 rounded bg-white/[0.07] hover:bg-white/[0.14] text-[10px] text-white/75 hover:text-white transition-colors"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-[var(--velvy-switch-off)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-indigo-500 transition-[width] duration-150"
+                              style={{ width: `${Math.max(4, appUpdate.progress)}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Verifying & Extracting */}
+                      {appUpdate.status === 'verifying' && (
+                        <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-500/12 border border-indigo-400/25 text-[11px] text-indigo-200">
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>Verifying SHA-256 checksum &amp; extracting Velvy.app…</span>
+                        </div>
+                      )}
+
+                      {/* Ready to Replace & Relaunch */}
+                      {appUpdate.status === 'ready' && avail && (
+                        <div className="rounded-lg bg-emerald-500/10 border border-emerald-400/30 p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
+                              <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0" />
+                              <span>Velvy v{avail.version} Verified &amp; Ready</span>
+                            </div>
+                          </div>
+
+                          {!confirmReplaceApp ? (
+                            <div className="space-y-2">
+                              <div className="text-[11px] text-white/65">
+                                Ready to replace{' '}
+                                <code className="font-mono text-white/85 break-all">
+                                  {appUpdate.installTargetPath || '/Applications/Velvy.app'}
+                                </code>{' '}
+                                and reopen Velvy automatically. Your open tabs, Spaces, and settings
+                                are preserved.
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReplaceApp(true)}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-medium transition-colors"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  Replace &amp; Relaunch Velvy
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="rounded-lg bg-[var(--velvy-input)] border border-emerald-400/30 p-2.5 space-y-2">
+                              <div className="text-[11px] text-white/85 font-medium">
+                                Replace existing app with Velvy v{avail.version} and reopen?
+                              </div>
+                              <div className="text-[10px] text-white/50">
+                                Velvy will quit, atomically swap{' '}
+                                <code className="font-mono break-all">
+                                  {appUpdate.installTargetPath || '/Applications/Velvy.app'}
+                                </code>
+                                , and relaunch automatically.
+                              </div>
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReplaceApp(false)}
+                                  className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white/80 transition-colors"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void window.velvy.installAppUpdate()}
+                                  className="px-3 py-1 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-medium transition-colors"
+                                >
+                                  Confirm Replace &amp; Reopen
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Installing */}
+                      {appUpdate.status === 'installing' && (
+                        <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/12 border border-emerald-400/30 text-[11px] text-emerald-200">
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>Closing Velvy, replacing app bundle, and relaunching…</span>
+                        </div>
+                      )}
+
+                      {/* Error */}
+                      {appUpdate.status === 'error' && appUpdate.error && (
+                        <div className="rounded-lg bg-rose-500/12 border border-rose-400/30 p-3 space-y-2">
+                          <div className="flex items-start gap-1.5 text-[11px] text-rose-200">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span>{appUpdate.error}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.checkAppUpdate()}
+                              className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white transition-colors"
+                            >
+                              Retry
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void window.velvy.openUpdateReleasePage(false)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-white/80 hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Open GitHub Releases
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Automatic Startup Check Toggle */}
+                      <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-medium text-white/85">
+                            Automatically check for updates on launch
+                          </div>
+                          <div className="text-[10px] text-white/45 mt-0.5">
+                            Checks GitHub Releases once after startup (never auto-restarts without
+                            your confirmation).
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={autoCheck}
+                          aria-label="Automatically check for updates on launch"
+                          onClick={() =>
+                            void window.velvy.updateSettings({ autoCheckUpdates: !autoCheck })
+                          }
+                          className={`relative w-9 h-5 rounded-full shrink-0 transition-colors ${
+                            autoCheck ? 'bg-indigo-600' : 'bg-[var(--velvy-switch-off)]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                              autoCheck ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Runtime Engine Grid + Live Update Check */}
                 <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3686,7 +4025,10 @@ export const SettingsModal: React.FC<{
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                   Unsaved changes
                 </span>
-              ) : activeTab === 'pages' || activeTab === 'privacy' || activeTab === 'passwords' ? (
+              ) : activeTab === 'pages' ||
+                activeTab === 'privacy' ||
+                activeTab === 'passwords' ||
+                activeTab === 'about' ? (
                 <span className="text-white/40">Changes on this tab apply immediately</span>
               ) : (
                 <span className="text-white/35">All changes saved</span>

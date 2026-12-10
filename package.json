@@ -12,6 +12,8 @@
     "typecheck": "tsc --noEmit",
     "package:mac": "npm run build && electron-builder --mac --arm64",
     "package:dir": "npm run build && electron-builder --mac --arm64 --dir",
+    "release:manifest": "node scripts/generate-release-manifest.mjs",
+    "package:release": "npm run package:mac && npm run release:manifest",
     "tech": "./tech-stack.sh"
   },
   "dependencies": {

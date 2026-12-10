@@ -20,7 +20,11 @@ mac:
     - target: dmg
       arch:
         - arm64
+    - target: zip
+      arch:
+        - arm64
   category: public.app-category.productivity
+  artifactName: Velvy-${version}-${arch}.${ext}
   icon: resources/icon.icns
   hardenedRuntime: false
   gatekeeperAssess: false

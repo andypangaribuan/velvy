@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowLeftRight,
+  ArrowUpCircle,
   Bookmark,
   Check,
   ChevronDown,
@@ -1559,6 +1560,33 @@ export const ShellApp: React.FC = () => {
                   </>
                 )}
               </div>
+
+              {/* Subtle Update Available / Ready Pill (only shown when a newer GitHub Release exists) */}
+              {(snapshot.appUpdate.status === 'available' ||
+                snapshot.appUpdate.status === 'ready') &&
+                snapshot.appUpdate.available && (
+                  <div className="px-2.5 pb-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void window.velvy.showOverlay({ type: 'settings', initialTab: 'about' })
+                      }
+                      title="Open Settings → About & Engine to review and install update"
+                      className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium transition-colors ${
+                        snapshot.appUpdate.status === 'ready'
+                          ? 'bg-emerald-500/15 hover:bg-emerald-500/22 border-emerald-400/35 text-emerald-200'
+                          : 'bg-indigo-500/15 hover:bg-indigo-500/22 border-indigo-400/35 text-indigo-200'
+                      }`}
+                    >
+                      <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {snapshot.appUpdate.status === 'ready'
+                          ? `Restart to update v${snapshot.appUpdate.available.version}`
+                          : `Update v${snapshot.appUpdate.available.version} available`}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
               {/* Downloads Drawer (for sftpgo & files) */}
               <DownloadsDrawer downloads={snapshot.downloads} />

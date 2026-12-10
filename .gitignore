@@ -2,6 +2,7 @@ node_modules/
 out/
 dist/
 release/
+.github-release/
 .DS_Store
 *.log
 npm-debug.log*

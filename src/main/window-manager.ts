@@ -19,6 +19,7 @@ import type {
 import { resolveHostResolverConfig } from '@shared/dns';
 import { AdBlockerManager } from './ad-blocker';
 import { applyMacDockIcon } from './app-icon';
+import { AppUpdater } from './app-updater';
 import { BrowserController, type WindowServices } from './browser-controller';
 import { ConfigStore } from './config-store';
 import { DownloadManager } from './download-manager';
@@ -41,6 +42,7 @@ export class WindowManager {
   readonly adBlocker: AdBlockerManager;
   readonly downloadManager: DownloadManager;
   readonly extensionManager: ExtensionManager;
+  readonly appUpdater: AppUpdater;
 
   private windows = new Map<string, BrowserController>();
   private lastFocusedWindowId: string | null = null;
@@ -86,6 +88,11 @@ export class WindowManager {
     );
 
     this.adBlocker = new AdBlockerManager(this.configStore, () => this.scheduleBroadcastAll());
+    this.appUpdater = new AppUpdater(
+      () => this.scheduleBroadcastAll(),
+      () => this.flushBeforeQuit()
+    );
+    this.appUpdater.scheduleStartupCheck(cfg.autoCheckUpdates);
 
     this.extensionManager = new ExtensionManager(this.configStore, {
       createTab: async (details, partition) => {
@@ -402,6 +409,7 @@ export class WindowManager {
       adBlocker: this.adBlocker,
       downloadManager: this.downloadManager,
       extensionManager: this.extensionManager,
+      appUpdater: this.appUpdater,
       defaultDownloadsDir: this.defaultDownloadsDir,
       getCachedIsDefaultBrowser: () => this.cachedIsDefaultBrowser,
       refreshDefaultBrowserStatus: () => this.refreshDefaultBrowserStatus(),
@@ -788,5 +796,6 @@ export class WindowManager {
         : undefined
     );
     this.historyStore.flushNow();
+    this.appUpdater.cleanupOnQuit();
   }
 }

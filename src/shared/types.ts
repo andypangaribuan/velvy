@@ -200,6 +200,44 @@ export const DEFAULT_SHOW_SCROLLBARS = true;
 export const DEFAULT_DOWNLOAD_DIR = '';
 export const DEFAULT_ASK_WHERE_TO_SAVE = false;
 export const DEFAULT_SEARCH_SUGGESTIONS_ENABLED = true;
+export const DEFAULT_AUTO_CHECK_UPDATES = true;
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateInfo {
+  version: string;
+  publishedAt: string | null;
+  notes: string;
+  releaseUrl: string;
+  zipUrl: string | null;
+  dmgUrl: string | null;
+  sha256: string | null;
+  size: number | null;
+  canAutoInstall: boolean;
+}
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  checkedAt: string | null;
+  available: AppUpdateInfo | null;
+  progress: number; // 0..100
+  downloadedBytes: number;
+  totalBytes: number;
+  error: string | null;
+  canSelfReplace: boolean;
+  installTargetPath: string | null;
+  fallbackReason: string | null;
+}
 
 export interface HistoryEntry {
   id: string;
@@ -254,6 +292,7 @@ export interface VelvyConfig {
   searchSuggestionsEnabled: boolean;
   downloadDir: string;
   askWhereToSave: boolean;
+  autoCheckUpdates: boolean;
   defaultAppModePatterns: string[];
   shortcuts: ShortcutOverrides;
   spaces: SpaceConfig[];
@@ -534,6 +573,7 @@ export interface BrowserSnapshot {
   passwordVaultLocked: boolean;
   adBlockerStatus: AdBlockerStatus;
   secureDnsApplyError?: string | null;
+  appUpdate: AppUpdateState;
 }
 
 export interface CreateSpaceInput {

@@ -4,6 +4,7 @@ import { IPC } from '@shared/ipc';
 import type {
   AdBlockerConfig,
   AppIconId,
+  AppUpdateState,
   BookmarksTransferResult,
   BrowserSnapshot,
   CreateSpaceInput,
@@ -316,6 +317,7 @@ const api = {
     searchSuggestionsEnabled?: boolean;
     downloadDir?: string;
     askWhereToSave?: boolean;
+    autoCheckUpdates?: boolean;
     secureDns?: Partial<SecureDnsConfig>;
     defaultAppModePatterns?: string[];
     spaceRoutingRules?: SpaceRoutingRule[];
@@ -326,6 +328,15 @@ const api = {
   checkTechStackUpdates: (): Promise<TechStackCheckResult> =>
     ipcRenderer.invoke(IPC.CHECK_TECH_STACK_UPDATES),
   setAsDefaultBrowser: (): Promise<boolean> => ipcRenderer.invoke(IPC.SET_DEFAULT_BROWSER),
+
+  // App Self-Updater (GitHub Releases)
+  checkAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.CHECK_APP_UPDATE),
+  downloadAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.DOWNLOAD_APP_UPDATE),
+  cancelAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.CANCEL_APP_UPDATE),
+  installAppUpdate: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IPC.INSTALL_APP_UPDATE),
+  openUpdateReleasePage: (preferDmg?: boolean): Promise<void> =>
+    ipcRenderer.invoke(IPC.OPEN_UPDATE_RELEASE_PAGE, preferDmg),
 
   // Page element removal rules
   startElementPicker: (): Promise<void> => ipcRenderer.invoke(IPC.START_ELEMENT_PICKER),

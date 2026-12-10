@@ -7,6 +7,7 @@ import {
   APP_ICON_IDS,
   DEFAULT_APP_ICON,
   DEFAULT_ASK_WHERE_TO_SAVE,
+  DEFAULT_AUTO_CHECK_UPDATES,
   DEFAULT_DOWNLOAD_DIR,
   DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
   DEFAULT_SECURE_DNS_CONFIG,
@@ -90,6 +91,7 @@ export function createDefaultConfig(): VelvyConfig {
     searchSuggestionsEnabled: DEFAULT_SEARCH_SUGGESTIONS_ENABLED,
     downloadDir: DEFAULT_DOWNLOAD_DIR,
     askWhereToSave: DEFAULT_ASK_WHERE_TO_SAVE,
+    autoCheckUpdates: DEFAULT_AUTO_CHECK_UPDATES,
     defaultAppModePatterns: ['code-server', 'vscode', ':8080', ':8443/code'],
     shortcuts: {},
     spaces: [
@@ -262,6 +264,10 @@ export class ConfigStore {
           typeof parsed.askWhereToSave === 'boolean'
             ? parsed.askWhereToSave
             : defaults.askWhereToSave,
+        autoCheckUpdates:
+          typeof parsed.autoCheckUpdates === 'boolean'
+            ? parsed.autoCheckUpdates
+            : defaults.autoCheckUpdates,
         defaultAppModePatterns: Array.isArray(parsed.defaultAppModePatterns)
           ? parsed.defaultAppModePatterns
           : defaults.defaultAppModePatterns,

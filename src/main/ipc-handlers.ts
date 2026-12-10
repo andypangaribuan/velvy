@@ -580,6 +580,7 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
         searchSuggestionsEnabled?: boolean;
         downloadDir?: string;
         askWhereToSave?: boolean;
+        autoCheckUpdates?: boolean;
         secureDns?: Partial<SecureDnsConfig>;
         defaultAppModePatterns?: string[];
         spaceRoutingRules?: SpaceRoutingRule[];
@@ -596,6 +597,15 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   );
   handleUi(IPC.CHECK_TECH_STACK_UPDATES, (controller) => controller.checkTechStackUpdates());
   handleUi(IPC.SET_DEFAULT_BROWSER, (controller) => controller.setAsDefaultBrowser());
+
+  // App Self-Updater (GitHub Releases)
+  handleUi(IPC.CHECK_APP_UPDATE, () => windowManager.appUpdater.checkForUpdates({ silent: false }));
+  handleUi(IPC.DOWNLOAD_APP_UPDATE, () => windowManager.appUpdater.downloadUpdate());
+  handleUi(IPC.CANCEL_APP_UPDATE, () => windowManager.appUpdater.cancelDownload());
+  handleUi(IPC.INSTALL_APP_UPDATE, () => windowManager.appUpdater.installAndRelaunch());
+  handleUi(IPC.OPEN_UPDATE_RELEASE_PAGE, (_controller, _e, preferDmg?: boolean) => {
+    windowManager.appUpdater.openReleasePage(Boolean(preferDmg));
+  });
 
   // Page element removal rules
   handleUi(IPC.START_ELEMENT_PICKER, (controller) => controller.startElementPicker());

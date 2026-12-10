@@ -22,7 +22,9 @@ npm install
 | `npm run typecheck` | Runs TypeScript 7 (`tsc --noEmit`) strict typechecking across Main, Preload, Shared, and Renderers. |
 | `npm run build` | Builds production bundles into `out/main/`, `out/preload/`, and `out/renderer/`. |
 | `npm run package:dir` | Builds standalone macOS arm64 app bundle at `release/mac-arm64/Velvy.app`. |
-| `npm run package:mac` | Builds both `release/mac-arm64/Velvy.app` and `release/Velvy-<ver>-arm64.dmg`. |
+| `npm run package:mac` | Builds `release/mac-arm64/Velvy.app`, `release/Velvy-<ver>-arm64.dmg`, and `release/Velvy-<ver>-arm64.zip`. |
+| `npm run release:manifest` | Generates `release/latest.json` and `release/SHA256SUMS.txt` with SHA-256 digests for GitHub Releases. |
+| `npm run package:release` | Runs `package:mac` + `release:manifest` (full set of GitHub Release assets). |
 | `npm run tech` | Alias for `./tech-stack.sh`. |
 | `./.taskfile check \| run \| build` | Interactive/CLI task wrapper for typecheck, dev run, or `.dmg` build. |
 
@@ -41,6 +43,19 @@ You can then launch **Velvy** from Spotlight or `/Applications/Velvy.app` with z
 > ```bash
 > xattr -cr /Applications/Velvy.app
 > ```
+
+### Publishing a GitHub Release (In-App Updates)
+
+Velvy checks `https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json` for updates (and falls back cleanly to the GitHub Releases API if `latest.json` is absent). To build and publish a new version locally:
+
+1. Run `./.taskfile build` — it displays the latest GitHub release, suggests the next version, prompts for your target version and optional release notes, syncs `package.json` / `package-lock.json`, runs typecheck + full macOS `arm64` packaging, verifies SHA-256 checksums, and stages all 4 upload-ready files into `.github-release/` (gitignored):
+   - `Velvy-<ver>-arm64.dmg`
+   - `Velvy-<ver>-arm64.zip`
+   - `latest.json`
+   - `SHA256SUMS.txt`
+2. Upload all 4 files from `.github-release/` to a GitHub Release with tag `v<ver>` (via the GitHub web UI or `gh release create v<ver> .github-release/*`), then commit the updated `package.json` and `package-lock.json`.
+
+In-app updates verify SHA-256 (`timingSafeEqual`), extract via `/usr/bin/ditto`, verify `Info.plist` (`studio.supervise.velvy` + expected version), and atomically replace & relaunch `Velvy.app` (with automatic backup rollback on failure, or DMG fallback when running from a read-only/translocated location).
 
 ---
 

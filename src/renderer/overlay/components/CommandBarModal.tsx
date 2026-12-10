@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
+  ArrowUpCircle,
   Clock,
   Columns2,
   Command,
@@ -375,6 +376,17 @@ export const CommandBarModal: React.FC<Props> = ({
         action: () => {
           void window.velvy.hideOverlay();
           void window.velvy.openConfigFile();
+        }
+      },
+      {
+        id: 'cmd-check-updates',
+        label: 'Check for Velvy Updates',
+        subtitle: 'Check GitHub Releases for a newer version of Velvy',
+        keywords: 'update upgrade release github version latest new',
+        icon: <ArrowUpCircle className="w-4 h-4 text-emerald-300" />,
+        action: () => {
+          void window.velvy.showOverlay({ type: 'settings', initialTab: 'about' });
+          void window.velvy.checkAppUpdate();
         }
       },
       {

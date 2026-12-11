@@ -8,8 +8,10 @@
  */
 export const ELEMENT_PICKER_ISOLATED_WORLD_ID = 992;
 
-export const ELEMENT_PICKER_SCRIPT = `(() => {
+export function buildElementPickerScript(showHud: boolean): string {
+  return `(() => {
   return new Promise((resolve) => {
+    const SHOW_HUD = ${showHud ? 'true' : 'false'};
     const HOST_ID = '__velvy_element_picker_host__';
     const prev = document.getElementById(HOST_ID);
     if (prev) {
@@ -108,54 +110,39 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       shadow.appendChild(style);
     }
 
-    // Temporarily disable iframe pointer-events while picking so embedded
-    // cross-origin iframes can be highlighted and hidden cleanly.
-    let iframeSheet = null;
-    let iframeStyleFallback = null;
-    try {
-      if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {
-        iframeSheet = new CSSStyleSheet();
-        iframeSheet.replaceSync('iframe { pointer-events: none !important; }');
-        document.adoptedStyleSheets = [...document.adoptedStyleSheets, iframeSheet];
-      }
-    } catch {}
-    if (!iframeSheet) {
-      try {
-        iframeStyleFallback = document.createElement('style');
-        iframeStyleFallback.textContent = 'iframe { pointer-events: none !important; }';
-        (document.head || document.documentElement).appendChild(iframeStyleFallback);
-      } catch {}
-    }
-
     const box = document.createElement('div');
     box.className = 'box';
 
     const tag = document.createElement('div');
     tag.className = 'tag';
 
-    // Pure DOM construction (zero innerHTML) so strict Trusted Types CSP
-    // (e.g. antigravity.google.com) never blocks the Element Picker HUD.
-    const hud = document.createElement('div');
-    hud.className = 'hud';
-    const dot = document.createElement('span');
-    dot.className = 'dot';
-    const titleEl = document.createElement('strong');
-    titleEl.textContent = 'Remove an Element';
-    const hintEl = document.createElement('span');
-    hintEl.className = 'hint';
-    hintEl.textContent = 'Click to hide \u2022 \u2191/\u2193 parent/child \u2022 Esc cancel';
-    const cancelBtn = document.createElement('button');
-    cancelBtn.className = 'cancel';
-    cancelBtn.type = 'button';
-    cancelBtn.textContent = 'Cancel';
-    hud.appendChild(dot);
-    hud.appendChild(titleEl);
-    hud.appendChild(hintEl);
-    hud.appendChild(cancelBtn);
-
     shadow.appendChild(box);
     shadow.appendChild(tag);
-    shadow.appendChild(hud);
+
+    // Pure DOM construction (zero innerHTML) so strict Trusted Types CSP
+    // (e.g. antigravity.google.com) never blocks the Element Picker HUD.
+    let hud = null;
+    let cancelBtn = null;
+    if (SHOW_HUD) {
+      hud = document.createElement('div');
+      hud.className = 'hud';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      const titleEl = document.createElement('strong');
+      titleEl.textContent = 'Remove an Element';
+      const hintEl = document.createElement('span');
+      hintEl.className = 'hint';
+      hintEl.textContent = 'Click to hide \u2022 \u2191/\u2193 parent/child \u2022 Esc cancel';
+      cancelBtn = document.createElement('button');
+      cancelBtn.className = 'cancel';
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = 'Cancel';
+      hud.appendChild(dot);
+      hud.appendChild(titleEl);
+      hud.appendChild(hintEl);
+      hud.appendChild(cancelBtn);
+      shadow.appendChild(hud);
+    }
     document.documentElement.appendChild(host);
 
     const prevCursor = document.documentElement.style.cursor;
@@ -348,18 +335,36 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       tag.style.top = tagTop + 'px';
     };
 
+    const hideHighlight = () => {
+      currentEl = null;
+      box.style.display = 'none';
+      tag.style.display = 'none';
+    };
+
+    const isEventOnHud = (e) => {
+      if (!hud) return false;
+      if (e.target === host) return true;
+      if (typeof e.composedPath === 'function' && e.composedPath().includes(host)) return true;
+      if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+        const r = hud.getBoundingClientRect();
+        if (
+          r.width > 0 &&
+          r.height > 0 &&
+          e.clientX >= r.left - 4 &&
+          e.clientX <= r.right + 4 &&
+          e.clientY >= r.top - 4 &&
+          e.clientY <= r.bottom + 4
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const cleanup = (result, suppressNextClick = false) => {
       if (finished) return;
       finished = true;
       document.documentElement.style.cursor = prevCursor;
-      if (iframeSheet && Array.isArray(document.adoptedStyleSheets)) {
-        try {
-          document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== iframeSheet);
-        } catch {}
-      }
-      if (iframeStyleFallback) {
-        try { iframeStyleFallback.remove(); } catch {}
-      }
       window.removeEventListener('mousemove', onMouseMove, true);
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('mousedown', onMouseDown, true);
@@ -368,6 +373,8 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       window.removeEventListener('contextmenu', onContextMenu, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('blur', hideHighlight);
+      document.removeEventListener('mouseleave', hideHighlight);
       window.removeEventListener('beforeunload', onCancel);
       if (suppressNextClick) {
         const blockTrailing = (ev) => {
@@ -392,22 +399,28 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     const onCancel = () => cleanup(null);
     host.addEventListener('velvy-cancel-picker', onCancel);
 
-    cancelBtn.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      cleanup(null, true);
-    });
-    cancelBtn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      cleanup(null, true);
-    });
+    if (cancelBtn) {
+      const onCancelClick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        cleanup(null, true);
+      };
+      cancelBtn.addEventListener('pointerdown', onCancelClick);
+      cancelBtn.addEventListener('mousedown', onCancelClick);
+      cancelBtn.addEventListener('click', onCancelClick);
+    }
 
     const onMouseMove = (e) => {
+      if (isEventOnHud(e)) {
+        hideHighlight();
+        return;
+      }
       const target = deepElementFromPoint(e.clientX, e.clientY);
-      if (target === host || (target && host.contains(target))) return;
+      if (!target || target === host || host.contains(target)) {
+        hideHighlight();
+        return;
+      }
       childHistory.length = 0;
       updateHighlight(target);
     };
@@ -416,9 +429,8 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       if (currentEl) updateHighlight(currentEl);
     };
 
-    const onPointerDown = (e) => {
-      if (finished) return;
-      if (e.composedPath().includes(hud)) return;
+    const handlePick = (e) => {
+      if (finished || isEventOnHud(e)) return;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -431,30 +443,18 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       cleanup(selector, true);
     };
 
-    const onMouseDown = (e) => {
-      if (finished) return;
-      if (e.composedPath().includes(hud)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      if (e.button !== 0) {
-        cleanup(null, true);
-        return;
-      }
-      const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);
-      const selector = buildSelector(picked);
-      cleanup(selector, true);
-    };
+    const onPointerDown = handlePick;
+    const onMouseDown = handlePick;
 
     const onMouseUp = (e) => {
-      if (e.composedPath().includes(hud)) return;
+      if (isEventOnHud(e)) return;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
     };
 
     const onClick = (e) => {
-      if (e.composedPath().includes(hud)) return;
+      if (isEventOnHud(e)) return;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -498,9 +498,14 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     window.addEventListener('contextmenu', onContextMenu, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('blur', hideHighlight);
+    document.addEventListener('mouseleave', hideHighlight);
     window.addEventListener('beforeunload', onCancel);
   });
 })()`;
+}
+
+export const ELEMENT_PICKER_SCRIPT = buildElementPickerScript(true);
 
 /**
  * Rejects malformed or potentially dangerous CSS payloads (e.g. from a hostile
@@ -550,10 +555,18 @@ export function sanitizeCssSelector(raw: string): string | null {
   return trimmed;
 }
 
+export function frameHostMatchesRule(ruleHost: string, actualHost: string): boolean {
+  if (ruleHost === '*') return true;
+  if (ruleHost === actualHost) return true;
+  const rdot = ruleHost.indexOf('.');
+  const adot = actualHost.indexOf('.');
+  return rdot >= 12 && adot >= 12 && ruleHost.slice(rdot) === actualHost.slice(adot);
+}
+
 export function buildHideElementsCss(selectors: string[]): string {
   const valid = selectors
     .map((s) => sanitizeCssSelector(s))
-    .filter((s): s is string => typeof s === 'string' && !s.includes('>>>'));
+    .filter((s): s is string => typeof s === 'string' && !s.includes('>>>') && !s.startsWith('frame['));
   if (valid.length === 0) return '';
   // Emit one rule per selector so a single malformed selector cannot invalidate all others
   return valid
@@ -564,14 +577,62 @@ export function buildHideElementsCss(selectors: string[]): string {
     .join('\n');
 }
 
-export function buildShadowHideElementsScript(selectors: string[]): string {
-  const shadowChains = selectors
-    .map((s) => sanitizeCssSelector(s))
-    .filter((s): s is string => typeof s === 'string' && s.includes('>>>'))
+export function buildFrameHideElementsScript(selectors: string[], isMainFrame: boolean, frameHost: string): string {
+  const matched: string[] = [];
+  for (const raw of selectors) {
+    const clean = sanitizeCssSelector(raw);
+    if (!clean) continue;
+    const isFrameRule = clean.startsWith('frame[');
+    if (isMainFrame) {
+      if (isFrameRule) continue;
+      if (clean.includes('>>>')) matched.push(clean);
+    } else {
+      if (!isFrameRule) continue;
+      const sep = clean.indexOf(']::');
+      if (sep < 0) continue;
+      const ruleHost = clean.slice(6, sep);
+      if (!frameHostMatchesRule(ruleHost, frameHost)) continue;
+      const inner = clean.slice(sep + 3).trim();
+      if (inner) matched.push(inner);
+    }
+  }
+  const lightCss = isMainFrame
+    ? ''
+    : matched
+        .filter((s) => !s.includes('>>>'))
+        .map((sel) => `${sel} { display: none !important; visibility: hidden !important; pointer-events: none !important; }`)
+        .join('\n');
+  const shadowChains = matched
+    .filter((s) => s.includes('>>>'))
     .map((s) => s.split('>>>').map((part) => part.trim()).filter(Boolean))
     .filter((parts) => parts.length >= 2);
   return `(() => {
+    const lightCss = ${JSON.stringify(lightCss)};
     const chains = ${JSON.stringify(shadowChains)};
+    if (window.__velvyFrameModSheet && Array.isArray(document.adoptedStyleSheets)) {
+      try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== window.__velvyFrameModSheet); } catch {}
+      window.__velvyFrameModSheet = null;
+    }
+    const prevEl = document.getElementById('__velvy_frame_mods__');
+    if (prevEl) prevEl.remove();
+    if (lightCss) {
+      let adopted = false;
+      try {
+        if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {
+          const sh = new CSSStyleSheet();
+          sh.replaceSync(lightCss);
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, sh];
+          window.__velvyFrameModSheet = sh;
+          adopted = true;
+        }
+      } catch {}
+      if (!adopted) {
+        const el = document.createElement('style');
+        el.id = '__velvy_frame_mods__';
+        el.textContent = lightCss;
+        (document.head || document.documentElement).appendChild(el);
+      }
+    }
     const prevSheets = window.__velvyShadowModSheets || [];
     for (const item of prevSheets) {
       try {
@@ -625,4 +686,8 @@ export function buildShadowHideElementsScript(selectors: string[]): string {
     obs.observe(document.documentElement || document, { childList: true, subtree: true });
     window.__velvyShadowModObserver = obs;
   })();`;
+}
+
+export function buildShadowHideElementsScript(selectors: string[]): string {
+  return buildFrameHideElementsScript(selectors, true, '');
 }

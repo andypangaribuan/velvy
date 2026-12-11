@@ -20,7 +20,8 @@ import {
   type ContextMenuParams,
   type MenuItemConstructorOptions,
   type Session,
-  type WebContents
+  type WebContents,
+  type WebFrameMain
 } from 'electron';
 import {
   THEME_MODES,
@@ -99,10 +100,10 @@ import {
 } from './data-transfer';
 import { DownloadManager } from './download-manager';
 import {
+  buildElementPickerScript,
+  buildFrameHideElementsScript,
   buildHideElementsCss,
-  buildShadowHideElementsScript,
   ELEMENT_PICKER_ISOLATED_WORLD_ID,
-  ELEMENT_PICKER_SCRIPT,
   sanitizeCssSelector
 } from './element-picker';
 import { ExtensionManager } from './extension-manager';
@@ -2086,6 +2087,15 @@ export class BrowserController {
       void this.applyScrollbarPreferenceToWebContents(wc);
       void this.applyAdBlockerCosmeticsIfNeeded(wc, targetUrl, false);
       void this.detectPasswordForm(wc, tab);
+    });
+    wc.on('did-frame-finish-load', (_event, isMainFrame) => {
+      if (isMainFrame || wc.isDestroyed()) return;
+      const targetUrl = wc.getURL() || tab.info.url;
+      const host = this.extractHost(targetUrl);
+      const mod = host ? this.configStore.getPageModification(host) : undefined;
+      if (mod?.selectors.some((s) => s.startsWith('frame['))) {
+        void this.applyPageModificationsToWebContents(wc, targetUrl, true);
+      }
     });
 
     wc.on('media-started-playing', () => {
@@ -6306,6 +6316,23 @@ export class BrowserController {
     await this.adBlocker.applyCosmetics(wc, url);
   }
 
+  private executeInPickerWorld(
+    wc: WebContents,
+    frame: WebFrameMain,
+    code: string,
+    userGesture = false
+  ): Promise<unknown> {
+    if (wc.isDestroyed() || frame.isDestroyed()) return Promise.resolve(undefined);
+    if (frame === wc.mainFrame) {
+      return wc.executeJavaScriptInIsolatedWorld(
+        ELEMENT_PICKER_ISOLATED_WORLD_ID,
+        [{ code }],
+        userGesture
+      );
+    }
+    return frame.executeJavaScript(code, userGesture);
+  }
+
   private async applyPageModificationsToWebContents(
     wc: WebContents,
     url: string,
@@ -6335,11 +6362,18 @@ export class BrowserController {
     const selectors = mod?.selectors ?? [];
 
     try {
-      await wc.executeJavaScriptInIsolatedWorld(
-        ELEMENT_PICKER_ISOLATED_WORLD_ID,
-        [{ code: buildShadowHideElementsScript(selectors) }],
-        false
-      );
+      const frames = wc.mainFrame?.framesInSubtree ?? [];
+      for (const frame of frames) {
+        if (frame.isDestroyed()) continue;
+        const isMain = frame === wc.mainFrame;
+        const frameHost = this.extractHost(frame.url) || '*';
+        void this.executeInPickerWorld(
+          wc,
+          frame,
+          buildFrameHideElementsScript(selectors, isMain, frameHost),
+          false
+        ).catch(() => {});
+      }
     } catch {
       // ignore if frame not ready
     }
@@ -6408,14 +6442,49 @@ export class BrowserController {
     wc.focus();
 
     try {
-      const rawSelector = (await wc.executeJavaScriptInIsolatedWorld(
-        ELEMENT_PICKER_ISOLATED_WORLD_ID,
-        [{ code: ELEMENT_PICKER_SCRIPT }],
-        true
-      )) as string | null;
-      const safeSelector = typeof rawSelector === 'string' ? sanitizeCssSelector(rawSelector) : null;
+      const frames = (wc.mainFrame?.framesInSubtree ?? []).filter((f) => !f.isDestroyed());
+      if (frames.length === 0) return;
+
+      const picked = await new Promise<{ selector: string | null; isMain: boolean; frameHost: string }>(
+        (resolve) => {
+          let settled = false;
+          let pending = frames.length;
+          const finish = (res: { selector: string | null; isMain: boolean; frameHost: string }): void => {
+            if (settled) return;
+            settled = true;
+            // Immediately cancel picker UI in all sibling frames
+            const cancelCode = `(() => { const h = document.getElementById('__velvy_element_picker_host__'); if (h) h.dispatchEvent(new CustomEvent('velvy-cancel-picker')); })()`;
+            for (const f of frames) {
+              if (f.isDestroyed()) continue;
+              void this.executeInPickerWorld(wc, f, cancelCode, false).catch(() => {});
+            }
+            resolve(res);
+          };
+
+          for (const frame of frames) {
+            const isMain = frame === wc.mainFrame;
+            const frameHost = this.extractHost(frame.url) || '*';
+            this.executeInPickerWorld(wc, frame, buildElementPickerScript(isMain), true)
+              .then((rawSelector: unknown) => {
+                pending -= 1;
+                if (typeof rawSelector === 'string' && rawSelector.trim()) {
+                  finish({ selector: rawSelector, isMain, frameHost });
+                } else if (rawSelector === null || pending <= 0) {
+                  finish({ selector: null, isMain, frameHost });
+                }
+              })
+              .catch(() => {
+                pending -= 1;
+                if (pending <= 0) finish({ selector: null, isMain, frameHost });
+              });
+          }
+        }
+      );
+
+      const safeSelector = picked.selector ? sanitizeCssSelector(picked.selector) : null;
       if (safeSelector) {
-        this.configStore.addPageSelector(host, safeSelector);
+        const stored = picked.isMain ? safeSelector : `frame[${picked.frameHost}]::${safeSelector}`;
+        this.configStore.addPageSelector(host, stored);
         await this.services.refreshPageModificationsAll(host);
       }
     } catch {

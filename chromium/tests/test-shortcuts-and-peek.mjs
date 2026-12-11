@@ -30,10 +30,12 @@ const server = http.createServer((req, res) => {
       <style nonce="velvy-test">
         body { min-height: 2400px; margin: 0; padding: 20px; }
         #zap-banner { width: 320px; height: 80px; background: #ef4444; color: #fff; }
+        #app-frame { width: 320px; height: 90px; border: 1px solid #334155; display: block; margin-top: 12px; }
       </style>
     </head><body>
       <h1>Velvy Find Test</h1>
       <div id="zap-banner">Removable Banner</div>
+      <iframe id="app-frame" src="/iframe-app"></iframe>
       <div id="shadow-host"></div>
       <p>Velvy is fast. Velvy is native. Velvy is private.</p>
       <a id="blank-link" href="/page-blank" target="_blank">Open Blank Target</a>
@@ -56,7 +58,12 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  if (u.pathname === '/page-b') {
+  if (u.pathname === '/iframe-app') {
+    res.end(`<!doctype html><html><body style="margin:0;padding:12px;background:#1e1b2e;color:#fff;">
+      <span id="iframe-brand" style="display:inline-block;padding:6px 12px;background:#6366f1;">Antigravity</span>
+      <div id="iframe-body">Workspace content</div>
+    </body></html>`);
+  } else if (u.pathname === '/page-b') {
     res.end(`<!doctype html><html><head><title>Page Beta</title></head><body><h1>Beta</h1></body></html>`);
   } else if (u.pathname === '/page-blank') {
     res.end(`<!doctype html><html><head><title>Adopted Target Blank</title></head><body><h1>Adopted Blank!</h1></body></html>`);
@@ -728,8 +735,65 @@ try {
     );
     if (bannerRestoredViaMenu) break;
   }
+
+  // 15b. Clicking the Cancel button in the closed-Shadow-DOM HUD must cancel WITHOUT hiding anything!
+  await shell.eval('window.velvy.startElementPicker()');
+  await sleep(300);
+  await pageACdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: bannerRect.x,
+    y: bannerRect.y
+  });
+  await sleep(120);
+  // Click the Cancel button on the right side of the centered top HUD pill (top: 14px, height ~30px)
+  const cancelPt = await pageACdp.eval(`({ x: Math.round(window.innerWidth / 2 + 178), y: 29 })`);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cancelPt.x, y: cancelPt.y });
+  await sleep(80);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cancelPt.x, y: cancelPt.y, button: 'left', clickCount: 1 });
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cancelPt.x, y: cancelPt.y, button: 'left', clickCount: 1 });
+  await sleep(350);
+  const pickerClosedOnCancel = await pageACdp.eval(`!document.getElementById('__velvy_element_picker_host__')`);
+  const bannerStillVisibleAfterCancel = await pageACdp.eval(
+    `getComputedStyle(document.getElementById('zap-banner')).display !== 'none'`
+  );
+  const noRuleSavedOnCancel =
+    ((await shell.eval('window.velvy.getSnapshot()')).config.pageModifications || []).length === 0;
+
+  // 15c. Picking an element INSIDE an <iframe> selects ONLY that inner element (not the entire iframe!)
+  await shell.eval('window.velvy.startElementPicker()');
+  await sleep(350);
+  const iframeBrandPt = await pageACdp.eval(`(() => {
+    const f = document.getElementById('app-frame');
+    const fr = f.getBoundingClientRect();
+    const b = f.contentDocument.getElementById('iframe-brand').getBoundingClientRect();
+    return { x: Math.round(fr.left + b.left + b.width / 2), y: Math.round(fr.top + b.top + b.height / 2) };
+  })()`);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: iframeBrandPt.x, y: iframeBrandPt.y });
+  await sleep(150);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: iframeBrandPt.x, y: iframeBrandPt.y, button: 'left', clickCount: 1 });
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: iframeBrandPt.x, y: iframeBrandPt.y, button: 'left', clickCount: 1 });
+  let iframeBrandHidden = false;
+  for (let i = 0; i < 15; i++) {
+    await sleep(120);
+    iframeBrandHidden = await pageACdp.eval(
+      `getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-brand')).display === 'none'`
+    );
+    if (iframeBrandHidden) break;
+  }
+  const iframeStillVisible = await pageACdp.eval(
+    `getComputedStyle(document.getElementById('app-frame')).display !== 'none'`
+  );
+  const iframeBodyStillVisible = await pageACdp.eval(
+    `getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-body')).display !== 'none'`
+  );
+  await shell.eval(`window.velvy.clearPageModifications('127.0.0.1')`);
+  await sleep(300);
+  const iframeBrandRestored = await pageACdp.eval(
+    `getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-brand')).display !== 'none'`
+  );
+
   record(
-    '15. Page right-click menu exposes "Remove an Element…" (CSP/Trusted-Types safe) + Undo & Restore',
+    '15. Page right-click "Remove an Element…" (CSP/Trusted-Types, Cancel HUD & iframe inner pick) + Restore',
     ctx1.titles.some((t) => t.includes('Remove an Element')) &&
       ctx1.clicked &&
       pickerMounted &&
@@ -738,8 +802,15 @@ try {
       ctx2.titles.some((t) => t.includes('Undo Last Removed Element')) &&
       ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)')) &&
       ctx2.clicked &&
-      bannerRestoredViaMenu,
-    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, c1=${ctx1.clicked}, picker=${pickerMounted}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, undo=${ctx2.titles.some((t) => t.includes('Undo Last Removed Element'))}, restore=${ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)'))}, c2=${ctx2.clicked}, restored=${bannerRestoredViaMenu}`
+      bannerRestoredViaMenu &&
+      pickerClosedOnCancel &&
+      bannerStillVisibleAfterCancel &&
+      noRuleSavedOnCancel &&
+      iframeBrandHidden &&
+      iframeStillVisible &&
+      iframeBodyStillVisible &&
+      iframeBrandRestored,
+    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, restored=${bannerRestoredViaMenu}, cancelOk=${pickerClosedOnCancel && bannerStillVisibleAfterCancel && noRuleSavedOnCancel}, iframePick=${iframeBrandHidden && iframeStillVisible && iframeBodyStillVisible && iframeBrandRestored}`
   );
 
   // 16. Clean shutdown

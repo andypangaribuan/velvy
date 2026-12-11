@@ -642,6 +642,13 @@ class VelvyBrowserHost::TabObserver : public content::WebContentsObserver {
     if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted()) return;
     host_->OnTabDidFinishNavigation(web_contents(), handle->GetURL().spec());
   }
+  void DidFinishLoad(content::RenderFrameHost* rfh,
+                     const GURL& validated_url) override {
+    if (!rfh || rfh->IsInPrimaryMainFrame()) return;
+    if (auto* tab = host_->FindTabByWebContents(web_contents())) {
+      host_->ApplyPageModificationsToFrame(web_contents(), rfh, tab->url);
+    }
+  }
 
  private:
   raw_ptr<VelvyBrowserHost> host_;
@@ -784,6 +791,14 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
     host_->ApplyPageModificationsToWebContents(web_contents(),
                                                host_->glance_url_);
     host_->ScheduleSnapshotBroadcast();
+  }
+  void DidFinishLoad(content::RenderFrameHost* rfh,
+                     const GURL& validated_url) override {
+    if (!rfh || rfh->IsInPrimaryMainFrame()) return;
+    if (!host_->glance_url_.empty()) {
+      host_->ApplyPageModificationsToFrame(web_contents(), rfh,
+                                           host_->glance_url_);
+    }
   }
   void UpdateTargetURL(content::WebContents* source,
                        const GURL& url) override {
@@ -8461,26 +8476,331 @@ void VelvyBrowserHost::OnLinkHoverTargetUrl(content::WebContents* wc,
       base::UTF8ToUTF16(js), base::NullCallback(), kVelvyIsolatedWorldId);
 }
 
-void VelvyBrowserHost::ApplyPageModificationsToWebContents(
+namespace {
+
+bool FrameHostMatchesRule(const std::string& rule_frame_host,
+                          const std::string& actual_frame_host) {
+  if (rule_frame_host == "*") return true;
+  if (rule_frame_host == actual_frame_host) return true;
+  // Support per-session dynamic hash subdomains (e.g. <hash>.usercontent.goog)
+  // under the already top-host-scoped pageModifications entry.
+  size_t rdot = rule_frame_host.find('.');
+  size_t adot = actual_frame_host.find('.');
+  if (rdot != std::string::npos && adot != std::string::npos && rdot >= 12 &&
+      adot >= 12 &&
+      rule_frame_host.substr(rdot) == actual_frame_host.substr(adot)) {
+    return true;
+  }
+  return false;
+}
+
+std::string BuildElementPickerScript(bool show_hud) {
+  // Full Electron-parity closed-Shadow-DOM Element Picker:
+  // - Zero innerHTML / zero style.cssText (100% Trusted-Types & strict-CSP safe)
+  // - Closed Shadow DOM HUD guard via light-DOM `host` + geometric rect check
+  //   so clicking Cancel NEVER falls through to confirm removal
+  // - Multi-frame aware (HUD shown only in top main frame; child iframes get
+  //   native hover/pick with mouseleave/blur highlight clearing)
+  // - Window capture interception of pointerdown/mousedown/mouseup/click/contextmenu
+  // - Open Shadow DOM piercing (`host >>> inner`) + Angular/Material class filtering
+  // - ArrowUp/ArrowDown parent/child stepping, Enter to confirm, Cancel button, Esc
+  return std::string(
+      "(() => {"
+      "  const SHOW_HUD = ") +
+      (show_hud ? "true" : "false") +
+      ";"
+      "  if (window.__velvyPickerCleanup) window.__velvyPickerCleanup();"
+      "  window.__velvyPickerResult = null;"
+      "  const HOST_ID = '__velvy_element_picker_host__';"
+      "  const prev = document.getElementById(HOST_ID);"
+      "  if (prev) prev.remove();"
+      "  const host = document.createElement('div');"
+      "  host.id = HOST_ID;"
+      "  host.style.position = 'fixed';"
+      "  host.style.inset = '0';"
+      "  host.style.zIndex = '2147483647';"
+      "  host.style.pointerEvents = 'none';"
+      "  const shadow = host.attachShadow({ mode: 'closed' });"
+      "  const cssText = `"
+      "    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; }"
+      "    .box { position: fixed; pointer-events: none; background: rgba(244, 63, 94, 0.18); border: 2px solid #f43f5e; border-radius: 4px; transition: all 45ms ease-out; box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 4px 20px rgba(244,63,94,0.25); display: none; }"
+      "    .tag { position: fixed; pointer-events: none; background: #0a0b0f; color: #f8fafc; border: 1px solid rgba(244,63,94,0.55); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 8px 24px rgba(0,0,0,0.65); display: none; }"
+      "    .tag .dim { color: #94a3b8; margin-left: 6px; }"
+      "    .hud { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 9999px; background: rgba(10,11,15,0.96); border: 1px solid rgba(255,255,255,0.14); color: #f1f5f9; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.75); backdrop-filter: blur(8px); }"
+      "    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }"
+      "    .hint { color: rgba(255,255,255,0.55); font-size: 11px; }"
+      "    .cancel { appearance: none; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.08); color: #e2e8f0; border-radius: 9999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }"
+      "    .cancel:hover { background: rgba(255,255,255,0.16); color: #fff; }"
+      "  `;"
+      "  let adopted = false;"
+      "  try {"
+      "    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {"
+      "      const sh = new CSSStyleSheet();"
+      "      sh.replaceSync(cssText);"
+      "      shadow.adoptedStyleSheets = [sh];"
+      "      adopted = true;"
+      "    }"
+      "  } catch {}"
+      "  if (!adopted) {"
+      "    const st = document.createElement('style');"
+      "    st.textContent = cssText;"
+      "    shadow.appendChild(st);"
+      "  }"
+      "  const box = document.createElement('div'); box.className = 'box';"
+      "  const tag = document.createElement('div'); tag.className = 'tag';"
+      "  shadow.appendChild(box); shadow.appendChild(tag);"
+      "  let hud = null;"
+      "  let cancelBtn = null;"
+      "  if (SHOW_HUD) {"
+      "    hud = document.createElement('div'); hud.className = 'hud';"
+      "    const dot = document.createElement('span'); dot.className = 'dot';"
+      "    const titleEl = document.createElement('strong'); titleEl.textContent = 'Remove an Element';"
+      "    const hintEl = document.createElement('span'); hintEl.className = 'hint'; hintEl.textContent = 'Click to hide \\u2022 \\u2191/\\u2193 parent/child \\u2022 Esc cancel';"
+      "    cancelBtn = document.createElement('button'); cancelBtn.className = 'cancel'; cancelBtn.type = 'button'; cancelBtn.textContent = 'Cancel';"
+      "    hud.appendChild(dot); hud.appendChild(titleEl); hud.appendChild(hintEl); hud.appendChild(cancelBtn);"
+      "    shadow.appendChild(hud);"
+      "  }"
+      "  document.documentElement.appendChild(host);"
+      "  const prevCursor = document.documentElement.style.cursor;"
+      "  document.documentElement.style.cursor = 'crosshair';"
+      "  let currentEl = null;"
+      "  const childHistory = [];"
+      "  let finished = false;"
+      "  const isEventOnHud = (e) => {"
+      "    if (!hud) return false;"
+      "    if (e.target === host) return true;"
+      "    if (typeof e.composedPath === 'function' && e.composedPath().includes(host)) return true;"
+      "    if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {"
+      "      const r = hud.getBoundingClientRect();"
+      "      if (r.width > 0 && r.height > 0 && e.clientX >= r.left - 4 && e.clientX <= r.right + 4 && e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4) return true;"
+      "    }"
+      "    return false;"
+      "  };"
+      "  const hideHighlight = () => { currentEl = null; box.style.display = 'none'; tag.style.display = 'none'; };"
+      "  const isUsable = (el) => Boolean(el && el.nodeType === 1 && el !== host && el !== document.documentElement && el !== document.body);"
+      "  const isStableId = (id) => Boolean(id && id.length <= 64 && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) && !/^:r[0-9a-z]+:$/i.test(id) && !/^(cdk-|mat-|mdc-|ng-)/i.test(id) && !/\\d{5,}/.test(id));"
+      "  const getStableClasses = (el) => {"
+      "    if (!el.classList || !el.classList.length) return [];"
+      "    const out = [];"
+      "    for (const c of el.classList) {"
+      "      if (!c || c.length > 48) continue;"
+      "      if (/^(hover:|focus:|active:|is-|has-|ng-tns-|ng-trigger-|ng-star-inserted|_ngcontent-|_nghost-|cdk-focused|cdk-mouse-focused|cdk-program-focused)/.test(c)) continue;"
+      "      out.push(c);"
+      "      if (out.length >= 2) break;"
+      "    }"
+      "    return out;"
+      "  };"
+      "  const getParentAcrossShadow = (el) => {"
+      "    if (!el) return null;"
+      "    if (el.parentElement) return el.parentElement;"
+      "    const r = el.getRootNode && el.getRootNode();"
+      "    return (r && r instanceof ShadowRoot && r.host) ? r.host : null;"
+      "  };"
+      "  const deepElementFromPoint = (x, y) => {"
+      "    const pickFromList = (list) => {"
+      "      if (!Array.isArray(list)) return null;"
+      "      for (const candidate of list) {"
+      "        if (!candidate || candidate === host || host.contains(candidate)) continue;"
+      "        return candidate;"
+      "      }"
+      "      return null;"
+      "    };"
+      "    let el = typeof document.elementsFromPoint === 'function' ? pickFromList(document.elementsFromPoint(x, y)) : document.elementFromPoint(x, y);"
+      "    let guard = 0;"
+      "    while (el && el.shadowRoot && guard < 8) {"
+      "      guard += 1;"
+      "      const inner = typeof el.shadowRoot.elementsFromPoint === 'function' ? pickFromList(el.shadowRoot.elementsFromPoint(x, y)) : el.shadowRoot.elementFromPoint(x, y);"
+      "      if (!inner || inner === el) break;"
+      "      el = inner;"
+      "    }"
+      "    return el;"
+      "  };"
+      "  const buildInRoot = (target, root) => {"
+      "    if (!isUsable(target)) return '';"
+      "    const isUnique = (s) => { try { return root.querySelectorAll(s).length === 1; } catch { return false; } };"
+      "    if (isStableId(target.id)) { const idSel = '#' + CSS.escape(target.id); if (isUnique(idSel)) return idSel; }"
+      "    const escAttr = (s) => String(s).replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"');"
+      "    for (const attr of ['data-testid', 'data-test', 'data-qa', 'aria-label', 'name']) {"
+      "      const v = target.getAttribute(attr);"
+      "      if (v && v.length <= 80) {"
+      "        const aSel = target.tagName.toLowerCase() + '[' + attr + '=\"' + escAttr(v) + '\"]';"
+      "        if (isUnique(aSel)) return aSel;"
+      "      }"
+      "    }"
+      "    const parts = [];"
+      "    let node = target;"
+      "    while (node && node.nodeType === 1 && node !== document.documentElement) {"
+      "      if (node !== target && isStableId(node.id)) {"
+      "        parts.unshift('#' + CSS.escape(node.id));"
+      "        if (isUnique(parts.join(' > '))) return parts.join(' > ');"
+      "        parts.shift();"
+      "      }"
+      "      let seg = node.tagName.toLowerCase();"
+      "      const cls = getStableClasses(node);"
+      "      if (cls.length) seg += '.' + cls.map((c) => CSS.escape(c)).join('.');"
+      "      const parent = node.parentElement || (node.parentNode === root ? root : null);"
+      "      if (parent && parent.children) {"
+      "        const same = Array.from(parent.children).filter((x) => x.tagName === node.tagName);"
+      "        if (same.length > 1) {"
+      "          const segNth = seg + ':nth-of-type(' + (same.indexOf(node) + 1) + ')';"
+      "          const matching = Array.from(parent.children).filter((x) => { try { return x.matches(seg); } catch { return false; } });"
+      "          seg = matching.length === 1 ? seg : segNth;"
+      "        }"
+      "      }"
+      "      parts.unshift(seg);"
+      "      const cand = parts.join(' > ');"
+      "      if (isUnique(cand)) return cand;"
+      "      node = node.parentElement;"
+      "    }"
+      "    return parts.join(' > ');"
+      "  };"
+      "  const buildSel = (target) => {"
+      "    if (!isUsable(target)) return '';"
+      "    const chain = [];"
+      "    let cur = target;"
+      "    let guard = 0;"
+      "    while (cur && guard < 8) {"
+      "      guard += 1;"
+      "      const root = (cur.getRootNode && cur.getRootNode()) || document;"
+      "      const part = buildInRoot(cur, root);"
+      "      if (!part) return '';"
+      "      chain.unshift(part);"
+      "      if (root instanceof ShadowRoot && root.host) cur = root.host;"
+      "      else break;"
+      "    }"
+      "    return chain.join(' >>> ');"
+      "  };"
+      "  const describe = (el) => {"
+      "    let lbl = el.tagName.toLowerCase();"
+      "    if (el.id) lbl += '#' + el.id;"
+      "    else if (el.classList && el.classList.length) lbl += '.' + Array.from(el.classList).slice(0, 2).join('.');"
+      "    return lbl;"
+      "  };"
+      "  const updateHighlight = (el) => {"
+      "    if (!isUsable(el)) { hideHighlight(); return; }"
+      "    currentEl = el;"
+      "    const r = el.getBoundingClientRect();"
+      "    if (r.width <= 0 && r.height <= 0) { hideHighlight(); return; }"
+      "    box.style.display = 'block'; box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';"
+      "    tag.style.display = 'block';"
+      "    const ns = document.createElement('span'); ns.textContent = describe(el);"
+      "    const ds = document.createElement('span'); ds.className = 'dim'; ds.textContent = Math.round(r.width) + ' \\u00d7 ' + Math.round(r.height);"
+      "    tag.replaceChildren(ns, ds);"
+      "    tag.style.top = (r.top >= 32 ? r.top - 28 : Math.min(window.innerHeight - 28, r.bottom + 6)) + 'px';"
+      "    tag.style.left = Math.max(8, Math.min(window.innerWidth - 260, r.left)) + 'px';"
+      "  };"
+      "  const cleanup = (sel, suppressClick, emitResult = true) => {"
+      "    if (finished) return;"
+      "    finished = true;"
+      "    document.documentElement.style.cursor = prevCursor;"
+      "    window.removeEventListener('mousemove', onMove, true);"
+      "    window.removeEventListener('pointerdown', onPointerDown, true);"
+      "    window.removeEventListener('mousedown', onMouseDown, true);"
+      "    window.removeEventListener('mouseup', onMouseUp, true);"
+      "    window.removeEventListener('click', onClick, true);"
+      "    window.removeEventListener('contextmenu', onContextMenu, true);"
+      "    window.removeEventListener('keydown', onKey, true);"
+      "    window.removeEventListener('scroll', onScroll, true);"
+      "    window.removeEventListener('blur', hideHighlight);"
+      "    document.removeEventListener('mouseleave', hideHighlight);"
+      "    if (suppressClick) {"
+      "      const blk = (ev) => { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation(); };"
+      "      window.addEventListener('mousedown', blk, true);"
+      "      window.addEventListener('mouseup', blk, true);"
+      "      window.addEventListener('click', blk, true);"
+      "      setTimeout(() => { window.removeEventListener('mousedown', blk, true); window.removeEventListener('mouseup', blk, true); window.removeEventListener('click', blk, true); }, 450);"
+      "    }"
+      "    host.remove();"
+      "    window.__velvyPickerCleanup = null;"
+      "    if (emitResult) {"
+      "      window.__velvyPickerResult = sel ? { selector: sel } : { cancelled: true };"
+      "    }"
+      "  };"
+      "  if (cancelBtn) {"
+      "    const onCancelBtn = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); cleanup('', true, true); };"
+      "    cancelBtn.addEventListener('pointerdown', onCancelBtn);"
+      "    cancelBtn.addEventListener('mousedown', onCancelBtn);"
+      "    cancelBtn.addEventListener('click', onCancelBtn);"
+      "  }"
+      "  const onMove = (e) => {"
+      "    if (isEventOnHud(e)) { hideHighlight(); return; }"
+      "    const el = deepElementFromPoint(e.clientX, e.clientY);"
+      "    if (!el || el === host || host.contains(el)) { hideHighlight(); return; }"
+      "    childHistory.length = 0;"
+      "    updateHighlight(el);"
+      "  };"
+      "  const onScroll = () => { if (currentEl) updateHighlight(currentEl); };"
+      "  const handlePick = (e) => {"
+      "    if (finished || isEventOnHud(e)) return;"
+      "    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();"
+      "    if (e.button !== 0) { cleanup('', true, true); return; }"
+      "    const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);"
+      "    cleanup(buildSel(picked), true, true);"
+      "  };"
+      "  const onPointerDown = handlePick;"
+      "  const onMouseDown = handlePick;"
+      "  const onMouseUp = (e) => { if (isEventOnHud(e)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
+      "  const onClick = (e) => { if (isEventOnHud(e)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
+      "  const onContextMenu = (e) => { e.preventDefault(); e.stopPropagation(); cleanup('', false, true); };"
+      "  const onKey = (e) => {"
+      "    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup('', false, true); }"
+      "    else if (e.key === 'ArrowUp' && currentEl) { const up = getParentAcrossShadow(currentEl); if (isUsable(up)) { e.preventDefault(); e.stopPropagation(); childHistory.push(currentEl); updateHighlight(up); } }"
+      "    else if (e.key === 'ArrowDown' && childHistory.length) { e.preventDefault(); e.stopPropagation(); updateHighlight(childHistory.pop()); }"
+      "    else if (e.key === 'Enter' && currentEl) { e.preventDefault(); e.stopPropagation(); cleanup(buildSel(currentEl), false, true); }"
+      "  };"
+      "  window.__velvyPickerCleanup = () => cleanup('', false, false);"
+      "  window.addEventListener('mousemove', onMove, true);"
+      "  window.addEventListener('pointerdown', onPointerDown, true);"
+      "  window.addEventListener('mousedown', onMouseDown, true);"
+      "  window.addEventListener('mouseup', onMouseUp, true);"
+      "  window.addEventListener('click', onClick, true);"
+      "  window.addEventListener('contextmenu', onContextMenu, true);"
+      "  window.addEventListener('keydown', onKey, true);"
+      "  window.addEventListener('scroll', onScroll, true);"
+      "  window.addEventListener('blur', hideHighlight);"
+      "  document.addEventListener('mouseleave', hideHighlight);"
+      "})();";
+}
+
+}  // namespace
+
+void VelvyBrowserHost::ApplyPageModificationsToFrame(
     content::WebContents* wc,
-    const std::string& url) const {
-  if (!wc || !wc->GetPrimaryMainFrame()) return;
-  const std::string effective_url =
-      !url.empty() ? url : wc->GetVisibleURL().spec();
-  const std::string host = NormalizeHost(effective_url);
+    content::RenderFrameHost* rfh,
+    const std::string& top_url) const {
+  if (!wc || !rfh || !rfh->IsRenderFrameLive()) return;
+  const bool is_main = (rfh == wc->GetPrimaryMainFrame());
+  const std::string effective_top =
+      !top_url.empty() ? top_url : wc->GetVisibleURL().spec();
+  const std::string top_host = NormalizeHost(effective_top);
+  const std::string rfh_host =
+      NormalizeHost(rfh->GetLastCommittedURL().spec());
   std::string light_css;
   base::ListValue shadow_chains;
-  if (!host.empty()) {
+  if (!top_host.empty()) {
     if (const auto* mods = VelvyConfigStore::GetInstance()->config().FindList(
             "pageModifications")) {
       for (const auto& m : *mods) {
         if (!m.is_dict()) continue;
         const auto* mh = m.GetDict().FindString("host");
-        if (!mh || *mh != host) continue;
+        if (!mh || *mh != top_host) continue;
         if (const auto* sels = m.GetDict().FindList("selectors")) {
           for (const auto& s : *sels) {
             if (!s.is_string() || s.GetString().empty()) continue;
-            const std::string& sel = s.GetString();
+            std::string sel = s.GetString();
+            const bool is_frame_rule =
+                base::StartsWith(sel, "frame[", base::CompareCase::SENSITIVE);
+            if (is_main) {
+              if (is_frame_rule) continue;
+            } else {
+              if (!is_frame_rule) continue;
+              const size_t sep = sel.find("]::");
+              if (sep == std::string::npos) continue;
+              const std::string rule_host = sel.substr(6, sep - 6);
+              if (!FrameHostMatchesRule(rule_host, rfh_host)) continue;
+              sel = sel.substr(sep + 3);
+              if (sel.empty()) continue;
+            }
             if (sel.find(">>>") != std::string::npos) {
               base::ListValue chain;
               size_t pos = 0;
@@ -8510,10 +8830,6 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
   }
   std::string chains_json;
   base::JSONWriter::Write(shadow_chains, &chains_json);
-  // Apply via adoptedStyleSheets (immune to strict style-src CSP, Trusted
-  // Types, and <head> SPA mutations) with <style> fallback, plus Shadow DOM
-  // piercing support with a debounced MutationObserver for lazy Angular/Lit
-  // components (e.g. antigravity.google.com).
   const std::string js =
       "(() => {"
       "  const css = " + JsonStringLiteral(light_css) + ";"
@@ -8595,8 +8911,22 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
       "  obs.observe(document.documentElement || document, { childList: true, subtree: true });"
       "  window.__velvyShadowModObserver = obs;"
       "})();";
-  wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
+  rfh->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(js), base::NullCallback(), kVelvyIsolatedWorldId);
+}
+
+void VelvyBrowserHost::ApplyPageModificationsToWebContents(
+    content::WebContents* wc,
+    const std::string& url) const {
+  if (!wc || !wc->GetPrimaryMainFrame()) return;
+  const std::string effective_url =
+      !url.empty() ? url : wc->GetVisibleURL().spec();
+  wc->GetPrimaryMainFrame()->ForEachRenderFrameHost(
+      [this, wc, &effective_url](content::RenderFrameHost* rfh) {
+        if (rfh && rfh->IsRenderFrameLive()) {
+          ApplyPageModificationsToFrame(wc, rfh, effective_url);
+        }
+      });
 }
 
 void VelvyBrowserHost::ApplyPageModificationsToAllTabs() {
@@ -8718,263 +9048,111 @@ void VelvyBrowserHost::StartElementPickerOnFocusedTab() {
   StartElementPickerForWebContents(wc);
 }
 
+void VelvyBrowserHost::CancelElementPickerInAllFrames(
+    content::WebContents* wc) {
+  if (!wc || !wc->GetPrimaryMainFrame()) return;
+  wc->GetPrimaryMainFrame()->ForEachRenderFrameHost(
+      [](content::RenderFrameHost* rfh) {
+        if (rfh && rfh->IsRenderFrameLive()) {
+          rfh->ExecuteJavaScriptInIsolatedWorld(
+              u"(() => { if (window.__velvyPickerCleanup) window.__velvyPickerCleanup(); window.__velvyPickerResult = null; })()",
+              base::NullCallback(), kVelvyIsolatedWorldId);
+        }
+      });
+}
+
 void VelvyBrowserHost::StartElementPickerForWebContents(
     content::WebContents* wc) {
   if (!wc || !wc->GetPrimaryMainFrame()) return;
 
+  if (element_picker_wc_ && element_picker_wc_.get() != wc) {
+    CancelElementPickerInAllFrames(element_picker_wc_.get());
+  }
+
   wc->Focus();
   element_picker_active_ = true;
+  element_picker_generation_ += 1;
   element_picker_wc_ = wc->GetWeakPtr();
 
-  // Full Electron-parity closed-Shadow-DOM Element Picker:
-  // - Zero innerHTML / zero style.cssText (100% Trusted-Types & strict-CSP safe)
-  // - Window capture interception of pointerdown/mousedown/mouseup/click/contextmenu
-  // - Temporary iframe pointer-events bypass so embedded iframes can be picked
-  // - Open Shadow DOM piercing (`host >>> inner`) + Angular/Material class filtering
-  // - ArrowUp/ArrowDown parent/child stepping, Enter to confirm, Cancel button, Esc
-  static constexpr char16_t kPickerJs[] =
-      u"(() => {"
-      u"  if (window.__velvyPickerCleanup) window.__velvyPickerCleanup();"
-      u"  window.__velvyPickerResult = null;"
-      u"  const HOST_ID = '__velvy_element_picker_host__';"
-      u"  const prev = document.getElementById(HOST_ID);"
-      u"  if (prev) prev.remove();"
-      u"  const host = document.createElement('div');"
-      u"  host.id = HOST_ID;"
-      u"  host.style.position = 'fixed';"
-      u"  host.style.inset = '0';"
-      u"  host.style.zIndex = '2147483647';"
-      u"  host.style.pointerEvents = 'none';"
-      u"  const shadow = host.attachShadow({ mode: 'closed' });"
-      u"  const cssText = `"
-      u"    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; }"
-      u"    .box { position: fixed; pointer-events: none; background: rgba(244, 63, 94, 0.18); border: 2px solid #f43f5e; border-radius: 4px; transition: all 45ms ease-out; box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 4px 20px rgba(244,63,94,0.25); display: none; }"
-      u"    .tag { position: fixed; pointer-events: none; background: #0a0b0f; color: #f8fafc; border: 1px solid rgba(244,63,94,0.55); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 8px 24px rgba(0,0,0,0.65); display: none; }"
-      u"    .tag .dim { color: #94a3b8; margin-left: 6px; }"
-      u"    .hud { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 9999px; background: rgba(10,11,15,0.96); border: 1px solid rgba(255,255,255,0.14); color: #f1f5f9; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.75); backdrop-filter: blur(8px); }"
-      u"    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }"
-      u"    .hint { color: rgba(255,255,255,0.55); font-size: 11px; }"
-      u"    .cancel { appearance: none; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.08); color: #e2e8f0; border-radius: 9999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }"
-      u"    .cancel:hover { background: rgba(255,255,255,0.16); color: #fff; }"
-      u"  `;"
-      u"  let adopted = false;"
-      u"  try {"
-      u"    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {"
-      u"      const sh = new CSSStyleSheet();"
-      u"      sh.replaceSync(cssText);"
-      u"      shadow.adoptedStyleSheets = [sh];"
-      u"      adopted = true;"
-      u"    }"
-      u"  } catch {}"
-      u"  if (!adopted) {"
-      u"    const st = document.createElement('style');"
-      u"    st.textContent = cssText;"
-      u"    shadow.appendChild(st);"
-      u"  }"
-      u"  let iframeSheet = null;"
-      u"  try {"
-      u"    if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {"
-      u"      iframeSheet = new CSSStyleSheet();"
-      u"      iframeSheet.replaceSync('iframe { pointer-events: none !important; }');"
-      u"      document.adoptedStyleSheets = [...document.adoptedStyleSheets, iframeSheet];"
-      u"    }"
-      u"  } catch {}"
-      u"  const box = document.createElement('div'); box.className = 'box';"
-      u"  const tag = document.createElement('div'); tag.className = 'tag';"
-      u"  const hud = document.createElement('div'); hud.className = 'hud';"
-      u"  const dot = document.createElement('span'); dot.className = 'dot';"
-      u"  const titleEl = document.createElement('strong'); titleEl.textContent = 'Remove an Element';"
-      u"  const hintEl = document.createElement('span'); hintEl.className = 'hint'; hintEl.textContent = 'Click to hide \\u2022 \\u2191/\\u2193 parent/child \\u2022 Esc cancel';"
-      u"  const cancelBtn = document.createElement('button'); cancelBtn.className = 'cancel'; cancelBtn.type = 'button'; cancelBtn.textContent = 'Cancel';"
-      u"  hud.appendChild(dot); hud.appendChild(titleEl); hud.appendChild(hintEl); hud.appendChild(cancelBtn);"
-      u"  shadow.appendChild(box); shadow.appendChild(tag); shadow.appendChild(hud);"
-      u"  document.documentElement.appendChild(host);"
-      u"  const prevCursor = document.documentElement.style.cursor;"
-      u"  document.documentElement.style.cursor = 'crosshair';"
-      u"  let currentEl = null;"
-      u"  const childHistory = [];"
-      u"  let finished = false;"
-      u"  const isUsable = (el) => Boolean(el && el.nodeType === 1 && el !== host && el !== document.documentElement && el !== document.body);"
-      u"  const isStableId = (id) => Boolean(id && id.length <= 64 && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) && !/^:r[0-9a-z]+:$/i.test(id) && !/^(cdk-|mat-|mdc-|ng-)/i.test(id) && !/\\d{5,}/.test(id));"
-      u"  const getStableClasses = (el) => {"
-      u"    if (!el.classList || !el.classList.length) return [];"
-      u"    const out = [];"
-      u"    for (const c of el.classList) {"
-      u"      if (!c || c.length > 48) continue;"
-      u"      if (/^(hover:|focus:|active:|is-|has-|ng-tns-|ng-trigger-|ng-star-inserted|_ngcontent-|_nghost-|cdk-focused|cdk-mouse-focused|cdk-program-focused)/.test(c)) continue;"
-      u"      out.push(c);"
-      u"      if (out.length >= 2) break;"
-      u"    }"
-      u"    return out;"
-      u"  };"
-      u"  const getParentAcrossShadow = (el) => {"
-      u"    if (!el) return null;"
-      u"    if (el.parentElement) return el.parentElement;"
-      u"    const r = el.getRootNode && el.getRootNode();"
-      u"    return (r && r instanceof ShadowRoot && r.host) ? r.host : null;"
-      u"  };"
-      u"  const deepElementFromPoint = (x, y) => {"
-      u"    let el = document.elementFromPoint(x, y);"
-      u"    let guard = 0;"
-      u"    while (el && el.shadowRoot && guard < 8) {"
-      u"      guard += 1;"
-      u"      const inner = el.shadowRoot.elementFromPoint(x, y);"
-      u"      if (!inner || inner === el) break;"
-      u"      el = inner;"
-      u"    }"
-      u"    return el;"
-      u"  };"
-      u"  const buildInRoot = (target, root) => {"
-      u"    if (!isUsable(target)) return '';"
-      u"    const isUnique = (s) => { try { return root.querySelectorAll(s).length === 1; } catch { return false; } };"
-      u"    if (isStableId(target.id)) { const idSel = '#' + CSS.escape(target.id); if (isUnique(idSel)) return idSel; }"
-      u"    const escAttr = (s) => String(s).replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"');"
-      u"    for (const attr of ['data-testid', 'data-test', 'data-qa', 'aria-label', 'name']) {"
-      u"      const v = target.getAttribute(attr);"
-      u"      if (v && v.length <= 80) {"
-      u"        const aSel = target.tagName.toLowerCase() + '[' + attr + '=\"' + escAttr(v) + '\"]';"
-      u"        if (isUnique(aSel)) return aSel;"
-      u"      }"
-      u"    }"
-      u"    const parts = [];"
-      u"    let node = target;"
-      u"    while (node && node.nodeType === 1 && node !== document.documentElement) {"
-      u"      if (node !== target && isStableId(node.id)) {"
-      u"        parts.unshift('#' + CSS.escape(node.id));"
-      u"        if (isUnique(parts.join(' > '))) return parts.join(' > ');"
-      u"        parts.shift();"
-      u"      }"
-      u"      let seg = node.tagName.toLowerCase();"
-      u"      const cls = getStableClasses(node);"
-      u"      if (cls.length) seg += '.' + cls.map((c) => CSS.escape(c)).join('.');"
-      u"      const parent = node.parentElement || (node.parentNode === root ? root : null);"
-      u"      if (parent && parent.children) {"
-      u"        const same = Array.from(parent.children).filter((x) => x.tagName === node.tagName);"
-      u"        if (same.length > 1) {"
-      u"          const segNth = seg + ':nth-of-type(' + (same.indexOf(node) + 1) + ')';"
-      u"          const matching = Array.from(parent.children).filter((x) => { try { return x.matches(seg); } catch { return false; } });"
-      u"          seg = matching.length === 1 ? seg : segNth;"
-      u"        }"
-      u"      }"
-      u"      parts.unshift(seg);"
-      u"      const cand = parts.join(' > ');"
-      u"      if (isUnique(cand)) return cand;"
-      u"      node = node.parentElement;"
-      u"    }"
-      u"    return parts.join(' > ');"
-      u"  };"
-      u"  const buildSel = (target) => {"
-      u"    if (!isUsable(target)) return '';"
-      u"    const chain = [];"
-      u"    let cur = target;"
-      u"    let guard = 0;"
-      u"    while (cur && guard < 8) {"
-      u"      guard += 1;"
-      u"      const root = (cur.getRootNode && cur.getRootNode()) || document;"
-      u"      const part = buildInRoot(cur, root);"
-      u"      if (!part) return '';"
-      u"      chain.unshift(part);"
-      u"      if (root instanceof ShadowRoot && root.host) cur = root.host;"
-      u"      else break;"
-      u"    }"
-      u"    return chain.join(' >>> ');"
-      u"  };"
-      u"  const describe = (el) => {"
-      u"    let lbl = el.tagName.toLowerCase();"
-      u"    if (el.id) lbl += '#' + el.id;"
-      u"    else if (el.classList && el.classList.length) lbl += '.' + Array.from(el.classList).slice(0, 2).join('.');"
-      u"    return lbl;"
-      u"  };"
-      u"  const updateHighlight = (el) => {"
-      u"    if (!isUsable(el)) { currentEl = null; box.style.display = 'none'; tag.style.display = 'none'; return; }"
-      u"    currentEl = el;"
-      u"    const r = el.getBoundingClientRect();"
-      u"    if (r.width <= 0 && r.height <= 0) { box.style.display = 'none'; tag.style.display = 'none'; return; }"
-      u"    box.style.display = 'block'; box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';"
-      u"    tag.style.display = 'block';"
-      u"    const ns = document.createElement('span'); ns.textContent = describe(el);"
-      u"    const ds = document.createElement('span'); ds.className = 'dim'; ds.textContent = Math.round(r.width) + ' \\u00d7 ' + Math.round(r.height);"
-      u"    tag.replaceChildren(ns, ds);"
-      u"    tag.style.top = (r.top >= 32 ? r.top - 28 : Math.min(window.innerHeight - 28, r.bottom + 6)) + 'px';"
-      u"    tag.style.left = Math.max(8, Math.min(window.innerWidth - 260, r.left)) + 'px';"
-      u"  };"
-      u"  const cleanup = (sel, suppressClick) => {"
-      u"    if (finished) return;"
-      u"    finished = true;"
-      u"    document.documentElement.style.cursor = prevCursor;"
-      u"    if (iframeSheet && Array.isArray(document.adoptedStyleSheets)) {"
-      u"      try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== iframeSheet); } catch {}"
-      u"    }"
-      u"    window.removeEventListener('mousemove', onMove, true);"
-      u"    window.removeEventListener('pointerdown', onPointerDown, true);"
-      u"    window.removeEventListener('mousedown', onMouseDown, true);"
-      u"    window.removeEventListener('mouseup', onMouseUp, true);"
-      u"    window.removeEventListener('click', onClick, true);"
-      u"    window.removeEventListener('contextmenu', onContextMenu, true);"
-      u"    window.removeEventListener('keydown', onKey, true);"
-      u"    window.removeEventListener('scroll', onScroll, true);"
-      u"    if (suppressClick) {"
-      u"      const blk = (ev) => { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation(); };"
-      u"      window.addEventListener('mousedown', blk, true);"
-      u"      window.addEventListener('mouseup', blk, true);"
-      u"      window.addEventListener('click', blk, true);"
-      u"      setTimeout(() => { window.removeEventListener('mousedown', blk, true); window.removeEventListener('mouseup', blk, true); window.removeEventListener('click', blk, true); }, 450);"
-      u"    }"
-      u"    host.remove();"
-      u"    window.__velvyPickerCleanup = null;"
-      u"    window.__velvyPickerResult = sel ? { selector: sel } : { cancelled: true };"
-      u"  };"
-      u"  const onCancelBtn = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); cleanup('', true); };"
-      u"  cancelBtn.addEventListener('pointerdown', onCancelBtn);"
-      u"  cancelBtn.addEventListener('mousedown', onCancelBtn);"
-      u"  const onMove = (e) => {"
-      u"    const el = deepElementFromPoint(e.clientX, e.clientY);"
-      u"    if (!el || el === host || host.contains(el)) return;"
-      u"    childHistory.length = 0;"
-      u"    updateHighlight(el);"
-      u"  };"
-      u"  const onScroll = () => { if (currentEl) updateHighlight(currentEl); };"
-      u"  const onPointerDown = (e) => {"
-      u"    if (finished || e.composedPath().includes(hud)) return;"
-      u"    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();"
-      u"    if (e.button !== 0) { cleanup('', true); return; }"
-      u"    const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);"
-      u"    cleanup(buildSel(picked), true);"
-      u"  };"
-      u"  const onMouseDown = (e) => {"
-      u"    if (finished || e.composedPath().includes(hud)) return;"
-      u"    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();"
-      u"    if (e.button !== 0) { cleanup('', true); return; }"
-      u"    const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);"
-      u"    cleanup(buildSel(picked), true);"
-      u"  };"
-      u"  const onMouseUp = (e) => { if (e.composedPath().includes(hud)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
-      u"  const onClick = (e) => { if (e.composedPath().includes(hud)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
-      u"  const onContextMenu = (e) => { e.preventDefault(); e.stopPropagation(); cleanup('', false); };"
-      u"  const onKey = (e) => {"
-      u"    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup('', false); }"
-      u"    else if (e.key === 'ArrowUp' && currentEl) { const up = getParentAcrossShadow(currentEl); if (isUsable(up)) { e.preventDefault(); e.stopPropagation(); childHistory.push(currentEl); updateHighlight(up); } }"
-      u"    else if (e.key === 'ArrowDown' && childHistory.length) { e.preventDefault(); e.stopPropagation(); updateHighlight(childHistory.pop()); }"
-      u"    else if (e.key === 'Enter' && currentEl) { e.preventDefault(); e.stopPropagation(); cleanup(buildSel(currentEl), false); }"
-      u"  };"
-      u"  window.__velvyPickerCleanup = () => cleanup('', false);"
-      u"  window.addEventListener('mousemove', onMove, true);"
-      u"  window.addEventListener('pointerdown', onPointerDown, true);"
-      u"  window.addEventListener('mousedown', onMouseDown, true);"
-      u"  window.addEventListener('mouseup', onMouseUp, true);"
-      u"  window.addEventListener('click', onClick, true);"
-      u"  window.addEventListener('contextmenu', onContextMenu, true);"
-      u"  window.addEventListener('keydown', onKey, true);"
-      u"  window.addEventListener('scroll', onScroll, true);"
-      u"})();";
-
-  wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
-      kPickerJs, base::NullCallback(), kVelvyIsolatedWorldId);
+  const std::u16string main_js =
+      base::UTF8ToUTF16(BuildElementPickerScript(/*show_hud=*/true));
+  const std::u16string sub_js =
+      base::UTF8ToUTF16(BuildElementPickerScript(/*show_hud=*/false));
+  content::RenderFrameHost* primary = wc->GetPrimaryMainFrame();
+  primary->ForEachRenderFrameHost([&](content::RenderFrameHost* rfh) {
+    if (!rfh || !rfh->IsRenderFrameLive()) return;
+    rfh->ExecuteJavaScriptInIsolatedWorld(
+        rfh == primary ? main_js : sub_js, base::NullCallback(),
+        kVelvyIsolatedWorldId);
+  });
 
   element_picker_poll_timer_.Start(
-      FROM_HERE, base::Milliseconds(150),
+      FROM_HERE, base::Milliseconds(120),
       base::BindRepeating(&VelvyBrowserHost::PollElementPickerResult,
                           base::Unretained(this)));
+}
+
+void VelvyBrowserHost::OnElementPickerFrameResult(uint64_t generation,
+                                                  std::string top_url,
+                                                  bool is_main_frame,
+                                                  std::string frame_url,
+                                                  base::Value result) {
+  if (!element_picker_active_ || generation != element_picker_generation_ ||
+      !result.is_dict()) {
+    return;
+  }
+  element_picker_active_ = false;
+  element_picker_generation_ += 1;
+  element_picker_poll_timer_.Stop();
+  if (element_picker_wc_) {
+    CancelElementPickerInAllFrames(element_picker_wc_.get());
+  }
+  element_picker_wc_.reset();
+
+  const std::string* raw_sel = result.GetDict().FindString("selector");
+  if (!raw_sel || raw_sel->empty() || raw_sel->size() > 512 ||
+      is_private_window_) {
+    return;
+  }
+  if (raw_sel->find_first_of("{};@") != std::string::npos ||
+      raw_sel->find("/*") != std::string::npos ||
+      raw_sel->find("*/") != std::string::npos ||
+      raw_sel->find("</") != std::string::npos) {
+    return;
+  }
+  const std::string top_host = NormalizeHost(top_url);
+  if (top_host.empty()) return;
+
+  std::string stored_sel = *raw_sel;
+  if (!is_main_frame) {
+    std::string frame_host = NormalizeHost(frame_url);
+    if (frame_host.empty()) frame_host = "*";
+    stored_sel = "frame[" + frame_host + "]::" + *raw_sel;
+  }
+
+  auto* store = VelvyConfigStore::GetInstance();
+  auto* mods = store->mutable_config().EnsureList("pageModifications");
+  base::DictValue* entry = nullptr;
+  for (auto& m : *mods) {
+    if (m.is_dict() && m.GetDict().FindString("host") &&
+        *m.GetDict().FindString("host") == top_host) {
+      entry = &m.GetDict();
+      break;
+    }
+  }
+  if (!entry) {
+    base::DictValue created;
+    created.Set("host", top_host);
+    created.Set("selectors", base::ListValue());
+    created.Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
+    mods->Append(std::move(created));
+    entry = &mods->back().GetDict();
+  }
+  ListAddUniqueString(*entry->FindList("selectors"), stored_sel);
+  entry->Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
+  store->Save();
+  ApplyPageModificationsToAllTabs();
+  VelvyBrowserHost::BroadcastAllHosts();
 }
 
 void VelvyBrowserHost::PollElementPickerResult() {
@@ -8987,55 +9165,21 @@ void VelvyBrowserHost::PollElementPickerResult() {
   }
 
   content::WebContents* target_wc = element_picker_wc_.get();
-  const std::string target_url = target_wc->GetVisibleURL().spec();
-  target_wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
-      u"(() => { const r = window.__velvyPickerResult; if (r) window.__velvyPickerResult = null; return r; })()",
-      base::BindOnce(
-          [](base::WeakPtr<VelvyBrowserHost> self, std::string url,
-             base::Value result) {
-            if (!self || !result.is_dict()) return;
-            self->element_picker_active_ = false;
-            self->element_picker_wc_.reset();
-            self->element_picker_poll_timer_.Stop();
-            const std::string* sel = result.GetDict().FindString("selector");
-            if (!sel || sel->empty() || sel->size() > 512 ||
-                self->is_private_window_) {
-              return;
-            }
-            if (sel->find_first_of("{};@") != std::string::npos ||
-                sel->find("/*") != std::string::npos ||
-                sel->find("*/") != std::string::npos ||
-                sel->find("</") != std::string::npos) {
-              return;
-            }
-            const std::string host = NormalizeHost(url);
-            if (host.empty()) return;
-            auto* store = VelvyConfigStore::GetInstance();
-            auto* mods = store->mutable_config().EnsureList("pageModifications");
-            base::DictValue* entry = nullptr;
-            for (auto& m : *mods) {
-              if (m.is_dict() && m.GetDict().FindString("host") &&
-                  *m.GetDict().FindString("host") == host) {
-                entry = &m.GetDict();
-                break;
-              }
-            }
-            if (!entry) {
-              base::DictValue created;
-              created.Set("host", host);
-              created.Set("selectors", base::ListValue());
-              created.Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
-              mods->Append(std::move(created));
-              entry = &mods->back().GetDict();
-            }
-            ListAddUniqueString(*entry->FindList("selectors"), *sel);
-            entry->Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
-            store->Save();
-            self->ApplyPageModificationsToAllTabs();
-            VelvyBrowserHost::BroadcastAllHosts();
-          },
-          weak_factory_.GetWeakPtr(), target_url),
-      kVelvyIsolatedWorldId);
+  content::RenderFrameHost* primary = target_wc->GetPrimaryMainFrame();
+  const std::string top_url = target_wc->GetVisibleURL().spec();
+  const uint64_t gen = element_picker_generation_;
+
+  primary->ForEachRenderFrameHost([&](content::RenderFrameHost* rfh) {
+    if (!rfh || !rfh->IsRenderFrameLive()) return;
+    const bool is_main = (rfh == primary);
+    const std::string frame_url = rfh->GetLastCommittedURL().spec();
+    rfh->ExecuteJavaScriptInIsolatedWorld(
+        u"(() => { const r = window.__velvyPickerResult; if (r) window.__velvyPickerResult = null; return r; })()",
+        base::BindOnce(&VelvyBrowserHost::OnElementPickerFrameResult,
+                       weak_factory_.GetWeakPtr(), gen, top_url, is_main,
+                       frame_url),
+        kVelvyIsolatedWorldId);
+  });
 }
 
 void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,

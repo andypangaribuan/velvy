@@ -365,11 +365,20 @@ class VelvyBrowserHost : public TabStripModelObserver,
       const std::string& permission) const;
   base::ListValue BuildPrivateSessionSitePermissions() const;
   void OnLinkHoverTargetUrl(content::WebContents* wc, const GURL& url);
+  void ApplyPageModificationsToFrame(content::WebContents* wc,
+                                     content::RenderFrameHost* rfh,
+                                     const std::string& top_url) const;
   void ApplyPageModificationsToWebContents(content::WebContents* wc,
                                            const std::string& url) const;
   void ApplyPageModificationsToAllTabs();
   void StartElementPickerOnFocusedTab();
   void StartElementPickerForWebContents(content::WebContents* wc);
+  void CancelElementPickerInAllFrames(content::WebContents* wc);
+  void OnElementPickerFrameResult(uint64_t generation,
+                                  std::string top_url,
+                                  bool is_main_frame,
+                                  std::string frame_url,
+                                  base::Value result);
   void UndoLastPageSelector(const std::string& host);
   void ClearPageModificationsForHost(const std::string& host);
   std::vector<VelvyHooks::ContextMenuItem> GetPageContextMenuItems(
@@ -445,6 +454,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
 
   // Visual element picker, inline password watcher & Command Bar suggestions
   bool element_picker_active_ = false;
+  uint64_t element_picker_generation_ = 0;
   base::WeakPtr<content::WebContents> element_picker_wc_;
   base::RepeatingTimer element_picker_poll_timer_;
   base::RepeatingTimer password_capture_poll_timer_;

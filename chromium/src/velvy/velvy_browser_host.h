@@ -31,6 +31,7 @@
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "url/gurl.h"
+#include "velvy/host/velvy_hooks.h"
 
 class BrowserView;
 
@@ -219,6 +220,9 @@ class VelvyBrowserHost : public TabStripModelObserver,
   bool IsOverlayFocused() const;
   bool HandleNativeKeyEvent(const NativeKeyEventInfo& event,
                             bool force_shell_or_overlay = false);
+  bool HandleUnhandledKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event);
   std::string ResolveShortcutCombo(const std::string& action_id) const;
   void OpenCommandBar(const std::string& target);
   void OpenFindBar();
@@ -365,6 +369,12 @@ class VelvyBrowserHost : public TabStripModelObserver,
                                            const std::string& url) const;
   void ApplyPageModificationsToAllTabs();
   void StartElementPickerOnFocusedTab();
+  void StartElementPickerForWebContents(content::WebContents* wc);
+  void UndoLastPageSelector(const std::string& host);
+  void ClearPageModificationsForHost(const std::string& host);
+  std::vector<VelvyHooks::ContextMenuItem> GetPageContextMenuItems(
+      content::WebContents* wc) const;
+  void ExecutePageContextMenuCommand(content::WebContents* wc, int command_id);
   void PollElementPickerResult();
   void InjectInlinePasswordHelper(content::WebContents* wc,
                                   const std::string& url);

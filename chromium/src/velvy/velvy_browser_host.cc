@@ -59,6 +59,7 @@
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
 #include "content/public/browser/browsing_data_remover.h"
+#include "content/public/browser/context_menu_params.h"
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -664,6 +665,11 @@ class VelvyBrowserHost::UiWebContentsDelegate
       const input::NativeWebKeyboardEvent& event) override {
     return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
   }
+  bool HandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override {
+    return host_->HandleUnhandledKeyboardEvent(source, event);
+  }
   content::WebContents* OpenURLFromTab(
       content::WebContents* source,
       const content::OpenURLParams& params,
@@ -691,7 +697,48 @@ class VelvyBrowserHost::UiWebContentsDelegate
 
   bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
                          const content::ContextMenuParams& params) override {
-    // Suppress Chromium's default WebUI context menu on Velvy shell/overlay chrome.
+    // Allow native Cut/Copy/Paste/Select All on editable inputs inside Command
+    // Bar, Find Bar, Settings, and Shell inline rename, while suppressing
+    // Chromium's default WebUI context menu on non-editable chrome.
+    if (params.is_editable) {
+      content::WebContents* wc =
+          content::WebContents::FromRenderFrameHost(&render_frame_host);
+      if (wc) {
+        base::WeakPtr<content::WebContents> weak_wc = wc->GetWeakPtr();
+        const bool has_selection = !params.selection_text.empty();
+        MenuBuilder menu;
+        menu.AddAction(
+            "Cut",
+            base::BindOnce(
+                [](base::WeakPtr<content::WebContents> w) {
+                  if (w) w->Cut();
+                },
+                weak_wc),
+            has_selection);
+        menu.AddAction(
+            "Copy",
+            base::BindOnce(
+                [](base::WeakPtr<content::WebContents> w) {
+                  if (w) w->Copy();
+                },
+                weak_wc),
+            has_selection);
+        menu.AddAction("Paste",
+                       base::BindOnce(
+                           [](base::WeakPtr<content::WebContents> w) {
+                             if (w) w->Paste();
+                           },
+                           weak_wc));
+        menu.AddSeparator();
+        menu.AddAction("Select All",
+                       base::BindOnce(
+                           [](base::WeakPtr<content::WebContents> w) {
+                             if (w) w->SelectAll();
+                           },
+                           weak_wc));
+        menu.Show();
+      }
+    }
     return true;
   }
 
@@ -755,6 +802,143 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
     return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
+  }
+  bool HandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override {
+    return host_->HandleUnhandledKeyboardEvent(source, event);
+  }
+  bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
+                         const content::ContextMenuParams& params) override {
+    content::WebContents* wc =
+        content::WebContents::FromRenderFrameHost(&render_frame_host);
+    if (!wc) return true;
+    base::WeakPtr<content::WebContents> weak_wc = wc->GetWeakPtr();
+    base::WeakPtr<VelvyBrowserHost> weak_host =
+        host_->weak_factory_.GetWeakPtr();
+    MenuBuilder menu;
+
+    if (params.link_url.is_valid() &&
+        (params.link_url.SchemeIs("http") ||
+         params.link_url.SchemeIs("https"))) {
+      const std::string link = params.link_url.spec();
+      menu.AddAction(
+          "Open Link in New Tab",
+          base::BindOnce(
+              [](base::WeakPtr<VelvyBrowserHost> h, std::string u) {
+                if (!h) return;
+                h->CreateOrNavigateTab(u, "today", "", "", "", false, false,
+                                       /*activate=*/false);
+              },
+              weak_host, link));
+      menu.AddAction(
+          "Copy Link Address",
+          base::BindOnce([](std::string u) { CopyTextToClipboard(u, false); },
+                         link));
+      menu.AddSeparator();
+    }
+
+    if (params.is_editable) {
+      const bool has_sel = !params.selection_text.empty();
+      menu.AddAction("Cut",
+                     base::BindOnce(
+                         [](base::WeakPtr<content::WebContents> w) {
+                           if (w) w->Cut();
+                         },
+                         weak_wc),
+                     has_sel);
+      menu.AddAction("Copy",
+                     base::BindOnce(
+                         [](base::WeakPtr<content::WebContents> w) {
+                           if (w) w->Copy();
+                         },
+                         weak_wc),
+                     has_sel);
+      menu.AddAction("Paste", base::BindOnce(
+                                  [](base::WeakPtr<content::WebContents> w) {
+                                    if (w) w->Paste();
+                                  },
+                                  weak_wc));
+      menu.AddAction("Select All",
+                     base::BindOnce(
+                         [](base::WeakPtr<content::WebContents> w) {
+                           if (w) w->SelectAll();
+                         },
+                         weak_wc));
+      menu.AddSeparator();
+    } else if (!params.selection_text.empty()) {
+      menu.AddAction("Copy", base::BindOnce(
+                                 [](base::WeakPtr<content::WebContents> w) {
+                                   if (w) w->Copy();
+                                 },
+                                 weak_wc));
+      menu.AddSeparator();
+    }
+
+    menu.AddAction("Back",
+                   base::BindOnce(
+                       [](base::WeakPtr<content::WebContents> w) {
+                         if (w && w->GetController().CanGoBack()) {
+                           w->GetController().GoBack();
+                         }
+                       },
+                       weak_wc),
+                   wc->GetController().CanGoBack());
+    menu.AddAction("Forward",
+                   base::BindOnce(
+                       [](base::WeakPtr<content::WebContents> w) {
+                         if (w && w->GetController().CanGoForward()) {
+                           w->GetController().GoForward();
+                         }
+                       },
+                       weak_wc),
+                   wc->GetController().CanGoForward());
+    menu.AddAction("Reload", base::BindOnce(
+                                 [](base::WeakPtr<content::WebContents> w) {
+                                   if (w) w->GetController().Reload(
+                                       content::ReloadType::NORMAL, true);
+                                 },
+                                 weak_wc));
+    menu.AddSeparator();
+    const std::string page_url = wc->GetVisibleURL().spec();
+    if (!page_url.empty()) {
+      menu.AddAction(
+          "Copy Page URL",
+          base::BindOnce([](std::string u) { CopyTextToClipboard(u, false); },
+                         page_url));
+    }
+
+    const auto velvy_items = host_->GetPageContextMenuItems(wc);
+    if (!velvy_items.empty()) {
+      menu.AddSeparator();
+      for (const auto& item : velvy_items) {
+        menu.AddAction(
+            base::UTF16ToUTF8(item.label),
+            base::BindOnce(
+                [](base::WeakPtr<VelvyBrowserHost> h,
+                   base::WeakPtr<content::WebContents> w, int cmd_id) {
+                  if (h && w) {
+                    h->ExecutePageContextMenuCommand(w.get(), cmd_id);
+                  }
+                },
+                weak_host, weak_wc, item.command_id));
+      }
+    }
+
+    menu.AddSeparator();
+    const int inspect_x = params.x;
+    const int inspect_y = params.y;
+    menu.AddAction("Inspect Element",
+                   base::BindOnce(
+                       [](base::WeakPtr<content::WebContents> w, int x, int y) {
+                         if (w && w->GetPrimaryMainFrame()) {
+                           DevToolsWindow::InspectElement(
+                               w->GetPrimaryMainFrame(), x, y);
+                         }
+                       },
+                       weak_wc, inspect_x, inspect_y));
+    menu.Show();
+    return true;
   }
   content::WebContents* OpenURLFromTab(
       content::WebContents* source,
@@ -2435,6 +2619,64 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
     default:
       return false;
   }
+}
+
+bool VelvyBrowserHost::HandleUnhandledKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  if (browser_view_ && browser_view_->HandleKeyboardEvent(event)) {
+    return true;
+  }
+  // Fallback for synthetic (non-NSEvent) key events such as CDP automation:
+  // execute standard macOS Cmd editing commands directly on the WebContents.
+  if (source && !event.os_event &&
+      (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown ||
+       event.GetType() == blink::WebInputEvent::Type::kKeyDown)) {
+    const int mods = event.GetModifiers();
+    const bool meta = (mods & blink::WebInputEvent::kMetaKey) != 0;
+    const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
+    const bool alt = (mods & blink::WebInputEvent::kAltKey) != 0;
+    const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
+    if (meta && !ctrl && !alt) {
+      switch (event.windows_key_code) {
+        case ui::VKEY_V:
+          if (shift) {
+            source->PasteAndMatchStyle();
+          } else {
+            source->Paste();
+          }
+          return true;
+        case ui::VKEY_C:
+          if (!shift) {
+            source->Copy();
+            return true;
+          }
+          break;
+        case ui::VKEY_X:
+          if (!shift) {
+            source->Cut();
+            return true;
+          }
+          break;
+        case ui::VKEY_A:
+          if (!shift) {
+            source->SelectAll();
+            return true;
+          }
+          break;
+        case ui::VKEY_Z:
+          if (shift) {
+            source->Redo();
+          } else {
+            source->Undo();
+          }
+          return true;
+        default:
+          break;
+      }
+    }
+  }
+  return false;
 }
 
 content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
@@ -6897,16 +7139,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:clear-page-modifications" && !args.empty() &&
       args[0].is_string()) {
-    const std::string host = NormalizeHost(args[0].GetString());
-    if (auto* mods = store->mutable_config().FindList("pageModifications")) {
-      mods->EraseIf([&host](const base::Value& v) {
-        return v.is_dict() && v.GetDict().FindString("host") &&
-               *v.GetDict().FindString("host") == host;
-      });
-      store->Save();
-      ApplyPageModificationsToAllTabs();
-      BroadcastAllHosts();
-    }
+    ClearPageModificationsForHost(args[0].GetString());
     reply_ok();
     return;
   }
@@ -7462,6 +7695,22 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
           return host->CreateVelvyPermissionPrompt(wc, delegate);
         }
         return nullptr;
+      }));
+
+  VelvyHooks::SetContextMenuProvider(base::BindRepeating(
+      [](content::WebContents* wc)
+          -> std::vector<VelvyHooks::ContextMenuItem> {
+        if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
+          return host->GetPageContextMenuItems(wc);
+        }
+        return {};
+      }));
+
+  VelvyHooks::SetContextMenuExecutor(base::BindRepeating(
+      [](content::WebContents* wc, int command_id) {
+        if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
+          host->ExecutePageContextMenuCommand(wc, command_id);
+        }
       }));
 }
 
@@ -8222,9 +8471,112 @@ void VelvyBrowserHost::ApplyPageModificationsToAllTabs() {
   }
 }
 
+void VelvyBrowserHost::UndoLastPageSelector(const std::string& raw_host) {
+  const std::string host = NormalizeHost(raw_host);
+  if (host.empty() || is_private_window_) return;
+  auto* store = VelvyConfigStore::GetInstance();
+  auto* mods = store->mutable_config().FindList("pageModifications");
+  if (!mods) return;
+  bool changed = false;
+  for (auto& m : *mods) {
+    if (m.is_dict() && m.GetDict().FindString("host") &&
+        *m.GetDict().FindString("host") == host) {
+      if (auto* sels = m.GetDict().FindList("selectors");
+          sels && !sels->empty()) {
+        sels->erase(sels->end() - 1);
+        m.GetDict().Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return;
+  mods->EraseIf([](const base::Value& v) {
+    return v.is_dict() && (!v.GetDict().FindList("selectors") ||
+                           v.GetDict().FindList("selectors")->empty());
+  });
+  store->Save();
+  ApplyPageModificationsToAllTabs();
+  VelvyBrowserHost::BroadcastAllHosts();
+}
+
+void VelvyBrowserHost::ClearPageModificationsForHost(
+    const std::string& raw_host) {
+  const std::string host = NormalizeHost(raw_host);
+  if (host.empty()) return;
+  auto* store = VelvyConfigStore::GetInstance();
+  if (auto* mods = store->mutable_config().FindList("pageModifications")) {
+    mods->EraseIf([&host](const base::Value& v) {
+      return v.is_dict() && v.GetDict().FindString("host") &&
+             *v.GetDict().FindString("host") == host;
+    });
+    store->Save();
+    ApplyPageModificationsToAllTabs();
+    VelvyBrowserHost::BroadcastAllHosts();
+  }
+}
+
+std::vector<VelvyHooks::ContextMenuItem>
+VelvyBrowserHost::GetPageContextMenuItems(content::WebContents* wc) const {
+  std::vector<VelvyHooks::ContextMenuItem> items;
+  if (!wc || is_private_window_) return items;
+  const GURL url = wc->GetVisibleURL();
+  if (!url.is_valid() || (!url.SchemeIs("http") && !url.SchemeIs("https"))) {
+    return items;
+  }
+  items.push_back(
+      {VelvyHooks::kContextMenuRemoveElement, u"Remove an Element\u2026"});
+
+  const std::string host = NormalizeHost(url.spec());
+  size_t mod_count = 0;
+  if (!host.empty()) {
+    if (const auto* mods = VelvyConfigStore::GetInstance()->config().FindList(
+            "pageModifications")) {
+      for (const auto& m : *mods) {
+        if (!m.is_dict()) continue;
+        const auto* mh = m.GetDict().FindString("host");
+        if (!mh || *mh != host) continue;
+        if (const auto* sels = m.GetDict().FindList("selectors")) {
+          mod_count = sels->size();
+        }
+        break;
+      }
+    }
+  }
+  if (mod_count > 0) {
+    items.push_back({VelvyHooks::kContextMenuUndoRemovedElement,
+                     u"Undo Last Removed Element"});
+    items.push_back(
+        {VelvyHooks::kContextMenuRestoreRemovedElements,
+         base::UTF8ToUTF16("Restore All Removed Elements (" +
+                           base::NumberToString(mod_count) + ")")});
+  }
+  return items;
+}
+
+void VelvyBrowserHost::ExecutePageContextMenuCommand(content::WebContents* wc,
+                                                     int command_id) {
+  if (!wc || is_private_window_) return;
+  if (command_id == VelvyHooks::kContextMenuRemoveElement) {
+    StartElementPickerForWebContents(wc);
+    return;
+  }
+  const std::string host = NormalizeHost(wc->GetVisibleURL().spec());
+  if (host.empty()) return;
+  if (command_id == VelvyHooks::kContextMenuUndoRemovedElement) {
+    UndoLastPageSelector(host);
+  } else if (command_id == VelvyHooks::kContextMenuRestoreRemovedElements) {
+    ClearPageModificationsForHost(host);
+  }
+}
+
 void VelvyBrowserHost::StartElementPickerOnFocusedTab() {
   content::WebContents* wc =
       glance_active_ ? glance_contents_.get() : GetFocusedTabWebContents();
+  StartElementPickerForWebContents(wc);
+}
+
+void VelvyBrowserHost::StartElementPickerForWebContents(
+    content::WebContents* wc) {
   if (!wc || !wc->GetPrimaryMainFrame()) return;
 
   element_picker_active_ = true;

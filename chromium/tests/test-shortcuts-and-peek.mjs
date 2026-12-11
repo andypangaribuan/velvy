@@ -24,6 +24,7 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/page-a') {
     res.end(`<!doctype html><html><head><title>Page Alpha</title></head><body>
       <h1>Velvy Find Test</h1>
+      <div id="zap-banner" style="width:320px;height:80px;background:#ef4444;color:#fff;">Removable Banner</div>
       <p>Velvy is fast. Velvy is native. Velvy is private.</p>
       <a id="blank-link" href="/page-blank" target="_blank">Open Blank Target</a>
       <script>
@@ -59,8 +60,12 @@ const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
 const env = createIsolatedEnv('velvy-shortcuts-qa-');
 
-// Save original cursor position via native Swift + CoreGraphics so we leave the user's cursor untouched.
+// Save original cursor position & clipboard so we leave the user's environment untouched.
 let origMouse = null;
+let origClipboard = null;
+try {
+  origClipboard = execFileSync('pbpaste', [], { encoding: 'utf8' });
+} catch {}
 try {
   const out = execFileSync(
     'swift',
@@ -158,7 +163,62 @@ try {
     `overlay=${snap.overlay?.type}:${snap.overlay?.target}, openNonce=${nonce1}`
   );
 
-  // 3. Transient bar: Cmd+L switches target + openNonce; Cmd+W closes bar without closing tab
+  // 3. Command Bar real macOS clipboard editing shortcuts (Cmd+V paste, Cmd+A select-all, Cmd+X cut)
+  const pasteSample = 'https://velvy-paste-test.example/search?q=ok';
+  execFileSync('pbcopy', [], { input: pasteSample });
+  execFileSync(
+    'swift',
+    [
+      '-e',
+      `import Foundation; import AppKit; import CoreGraphics
+       if let app = NSRunningApplication(processIdentifier: ${child.pid}) {
+         app.activate(options: [.activateAllWindows])
+       }
+       Thread.sleep(forTimeInterval: 0.35)
+       func press(_ vk: CGKeyCode, _ flags: CGEventFlags) {
+         let src = CGEventSource(stateID: .privateState)
+         let d = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true)!
+         d.flags = flags
+         let u = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false)!
+         u.flags = flags
+         d.post(tap: .cghidEventTap)
+         u.post(tap: .cghidEventTap)
+         Thread.sleep(forTimeInterval: 0.22)
+       }
+       press(9, .maskCommand)` // Cmd+V
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+  );
+  const pastedVal = await overlay.eval(`document.querySelector('input')?.value || ''`);
+  execFileSync(
+    'swift',
+    [
+      '-e',
+      `import Foundation; import CoreGraphics
+       func press(_ vk: CGKeyCode, _ flags: CGEventFlags) {
+         let src = CGEventSource(stateID: .privateState)
+         let d = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: true)!
+         d.flags = flags
+         let u = CGEvent(keyboardEventSource: src, virtualKey: vk, keyDown: false)!
+         u.flags = flags
+         d.post(tap: .cghidEventTap)
+         u.post(tap: .cghidEventTap)
+         Thread.sleep(forTimeInterval: 0.2)
+       }
+       press(0, .maskCommand) // Cmd+A
+       press(7, .maskCommand)` // Cmd+X
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+  );
+  const afterCutVal = await overlay.eval(`document.querySelector('input')?.value || ''`);
+  const clipboardAfterCut = execFileSync('pbpaste', [], { encoding: 'utf8' });
+  record(
+    '3. Command Bar (Cmd+T) supports real macOS Cmd+V paste, Cmd+A select-all & Cmd+X cut',
+    pastedVal === pasteSample && afterCutVal === '' && clipboardAfterCut === pasteSample,
+    `pasted=${JSON.stringify(pastedVal)}, afterCut=${JSON.stringify(afterCutVal)}`
+  );
+
+  // 4. Transient bar: Cmd+L switches target + openNonce; Cmd+W closes bar without closing tab
   dispatchMacKey(overlay, { key: 'l', code: 'KeyL', vk: 76, modifiers: 4 });
   await sleep(200);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -172,12 +232,12 @@ try {
   await sleep(200);
   snap = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '3. Transient bar shortcuts (Cmd+L re-focuses; Cmd+W closes bar without closing tab)',
+    '4. Transient bar shortcuts (Cmd+L re-focuses; Cmd+W closes bar without closing tab)',
     switchedToEditUrl && snap.overlay === null && snap.tabs.length === tabCountBefore,
     `tabs=${snap.tabs.length}/${tabCountBefore}`
   );
 
-  // 4. Ctrl+Tab & Ctrl+Shift+Tab Space Page Switcher + Enter commit
+  // 5. Ctrl+Tab & Ctrl+Shift+Tab Space Page Switcher + Enter commit
   dispatchMacKey(pageACdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 });
   await sleep(250);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -192,7 +252,7 @@ try {
   await sleep(300);
   snap = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '4. Ctrl+Tab / Ctrl+Shift+Tab switcher cycles and commits cleanly',
+    '5. Ctrl+Tab / Ctrl+Shift+Tab switcher cycles and commits cleanly',
     openedSwitcher && sel1 !== sel2 && snap.overlay === null && snap.activeTabId === chosenId,
     `sel=${sel1}->${sel2}`
   );
@@ -200,7 +260,7 @@ try {
   await shell.eval(`window.velvy.activateTab(${JSON.stringify(tabA.id)})`);
   await sleep(300);
 
-  // 5. Cmd+F Find in Page + live FindResultObserver match counter
+  // 6. Cmd+F Find in Page + live FindResultObserver match counter
   dispatchMacKey(pageACdp, { key: 'f', code: 'KeyF', vk: 70, modifiers: 4 });
   await sleep(250);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -214,12 +274,12 @@ try {
   await sleep(200);
   const snapAfterStopFind = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '5. Cmd+F opens Find Bar and FindResultObserver reports live matches/ordinal',
+    '6. Cmd+F opens Find Bar and FindResultObserver reports live matches/ordinal',
     findOpened && matchCount === 4 && activeOrd >= 1 && snapAfterStopFind.overlay === null,
     `matches=${matchCount}, ordinal=${activeOrd}`
   );
 
-  // 6. Cmd+Shift+D Toggle Split View (picker + close)
+  // 7. Cmd+Shift+D Toggle Split View (picker + close)
   dispatchMacKey(pageACdp, { key: 'd', code: 'KeyD', vk: 68, modifiers: 4 | 8 });
   await sleep(250);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -235,11 +295,11 @@ try {
   await sleep(300);
   snap = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '6. Cmd+Shift+D opens Split View picker and toggles Split View off',
+    '7. Cmd+Shift+D opens Split View picker and toggles Split View off',
     splitPickerOpened && splitActive && snap.splitRightTabId === null
   );
 
-  // 7. Cmd+Opt+ArrowRight/ArrowLeft cycles Spaces
+  // 8. Cmd+Opt+ArrowRight/ArrowLeft cycles Spaces
   const space0 = snap.activeSpaceId;
   dispatchMacKey(pageACdp, { key: 'ArrowRight', code: 'ArrowRight', vk: 39, modifiers: 4 | 1 });
   await sleep(300);
@@ -248,12 +308,12 @@ try {
   await sleep(300);
   const space2 = (await shell.eval('window.velvy.getSnapshot()')).activeSpaceId;
   record(
-    '7. Cmd+Opt+ArrowRight/ArrowLeft cycles between Spaces',
+    '8. Cmd+Opt+ArrowRight/ArrowLeft cycles between Spaces',
     space0 === 'space-work' && space1 === 'space-personal' && space2 === 'space-work',
     `${space0} -> ${space1} -> ${space2}`
   );
 
-  // 8. Cmd+. Sidebar Toggle + real macOS left-edge cursor Hover-to-Peek
+  // 9. Cmd+. Sidebar Toggle + real macOS left-edge cursor Hover-to-Peek
   dispatchMacKey(pageACdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 });
   await sleep(300);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -307,12 +367,12 @@ try {
   const expandedAgain = snap.config.sidebarCollapsed === false && snap.sidebarCollapsed === false;
 
   record(
-    '8. Cmd+. sidebar toggle & real macOS left-edge cursor Hover-to-Peek open + retract',
+    '9. Cmd+. sidebar toggle & real macOS left-edge cursor Hover-to-Peek open + retract',
     collapsedByCmdDot && realCursorPeeked && realCursorRetracted && expandedAgain,
     hoverDetail
   );
 
-  // 9. Normal & Universal shortcuts
+  // 10. Normal & Universal shortcuts
   dispatchMacKey(pageACdp, { key: ',', code: 'Comma', vk: 188, modifiers: 4 });
   await sleep(200);
   const ovSettings = (await shell.eval('window.velvy.getSnapshot()')).overlay?.type;
@@ -358,7 +418,7 @@ try {
   )?.zoomFactor;
 
   record(
-    '9. Core shortcuts (Cmd+,, Cmd+W modal, Cmd+Y, Cmd+Shift+/, Cmd+Opt+E, Cmd+Shift+M, Zoom)',
+    '10. Core shortcuts (Cmd+,, Cmd+W modal, Cmd+Y, Cmd+Shift+/, Cmd+Opt+E, Cmd+Shift+M, Zoom)',
     ovSettings === 'settings' &&
       ovAfterSettingsClose === null &&
       ovHistory === 'history' &&
@@ -370,7 +430,7 @@ try {
     `zoom=${zoomIn.toFixed(2)}->${zoomReset.toFixed(2)}`
   );
 
-  // 10. User custom shortcut override in config.shortcuts
+  // 11. User custom shortcut override in config.shortcuts
   await shell.eval(`window.velvy.updateSettings({ shortcuts: { commandBar: 'Cmd+K' } })`);
   await sleep(200);
   dispatchMacKey(pageACdp, { key: 'k', code: 'KeyK', vk: 75, modifiers: 4 });
@@ -380,9 +440,9 @@ try {
   await shell.eval('window.velvy.hideOverlay()');
   await shell.eval(`window.velvy.updateSettings({ shortcuts: {} })`);
   await sleep(150);
-  record('10. Custom config.shortcuts override (commandBar = Cmd+K)', customCmdKWorked);
+  record('11. Custom config.shortcuts override (commandBar = Cmd+K)', customCmdKWorked);
 
-  // 11. IDE Mode (code-server) passthrough + Cmd+Opt+* universal chords
+  // 12. IDE Mode (code-server) passthrough + Cmd+Opt+* universal chords
   await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/code-server/')}, 'new-tab')`);
   await sleep(700);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -421,12 +481,12 @@ try {
   await sleep(150);
 
   record(
-    '11. IDE Mode (code-server) passes Cmd+W/T/F/. while Cmd+Opt+./T control Velvy',
+    '12. IDE Mode (code-server) passes Cmd+W/T/F/. while Cmd+Opt+./T control Velvy',
     passedAllToIde && collapsedInIde && cmdBarInIde,
     `ideKeys=${JSON.stringify(ideKeys.map((k) => k.key))}`
   );
 
-  // 12. target="_blank" link adoption + background-tab open keeps active tab unchanged
+  // 13. target="_blank" link adoption + background-tab open keeps active tab unchanged
   await shell.eval(`window.velvy.activateTab(${JSON.stringify(tabA.id)})`);
   await sleep(300);
   await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/page-bg`)}, 'background-tab')`);
@@ -439,12 +499,12 @@ try {
   snap = await shell.eval('window.velvy.getSnapshot()');
   const adoptedBlank = snap.tabs.find((t) => t.url.includes('/page-blank'));
   record(
-    '12. Background tab keeps active tab unchanged & target="_blank" link is adopted cleanly',
+    '13. Background tab keeps active tab unchanged & target="_blank" link is adopted cleanly',
     bgKeptActive && Boolean(adoptedBlank) && snap.activeTabId === adoptedBlank.id,
     `bgKeptActive=${bgKeptActive}, url=${adoptedBlank?.url || 'NONE'}`
   );
 
-  // 13. Cmd+W closes active tab & Cmd+Shift+T reopens closed tab
+  // 14. Cmd+W closes active tab & Cmd+Shift+T reopens closed tab
   dispatchMacKey(shell, { key: 'w', code: 'KeyW', vk: 87, modifiers: 4 });
   await sleep(350);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -455,17 +515,174 @@ try {
   snap = await shell.eval('window.velvy.getSnapshot()');
   const reopenedOk = snap.tabs.some((t) => t.url.includes('/page-blank'));
   record(
-    '13. Cmd+W closes active tab & Cmd+Shift+T reopens closed tab',
+    '14. Cmd+W closes active tab & Cmd+Shift+T reopens closed tab',
     closedOk && reopenedOk
   );
 
-  // 14. Clean shutdown
+  // 15. Page right-click menu exposes "Remove an Element…" + Undo/Restore All Removed Elements
+  await shell.eval(`window.velvy.activateTab(${JSON.stringify(tabA.id)})`);
+  await sleep(300);
+  const openAndClickPageMenuItem = async (substr) => {
+    execFileSync(
+      'swift',
+      [
+        '-e',
+        `import Foundation; import AppKit
+         if let app = NSRunningApplication(processIdentifier: ${child.pid}) {
+           app.activate(options: [.activateAllWindows])
+         }
+         Thread.sleep(forTimeInterval: 0.25)`
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    pageACdp.fire('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: 120,
+      y: 95,
+      button: 'right',
+      clickCount: 1
+    });
+    pageACdp.fire('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: 120,
+      y: 95,
+      button: 'right',
+      clickCount: 1
+    });
+    const raw = execFileSync(
+      'swift',
+      [
+        '-e',
+        `import Foundation; import ApplicationServices; import CoreGraphics
+         let axApp = AXUIElementCreateApplication(${child.pid})
+         var titles: [String] = []
+         var targetEl: AXUIElement? = nil
+         func scanOnce() {
+           titles = []
+           targetEl = nil
+           func walk(_ el: AXUIElement, _ depth: Int, _ inMenu: Bool) {
+             if depth > 10 { return }
+             var roleRef: CFTypeRef?
+             AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+             let role = roleRef as? String ?? ""
+             let nextInMenu = inMenu || role == (kAXMenuRole as String)
+             if role == (kAXMenuItemRole as String) && nextInMenu {
+               var titleRef: CFTypeRef?
+               AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+               if let t = titleRef as? String, !t.isEmpty {
+                 titles.append(t)
+                 if targetEl == nil && t.contains(${JSON.stringify(substr)}) { targetEl = el }
+               }
+             }
+             var kidsRef: CFTypeRef?
+             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                let kids = kidsRef as? [AXUIElement] {
+               for k in kids { walk(k, depth + 1, nextInMenu) }
+             }
+           }
+           var topKidsRef: CFTypeRef?
+           if AXUIElementCopyAttributeValue(axApp, kAXChildrenAttribute as CFString, &topKidsRef) == .success,
+              let topKids = topKidsRef as? [AXUIElement] {
+             for k in topKids {
+               var roleRef: CFTypeRef?
+               AXUIElementCopyAttributeValue(k, kAXRoleAttribute as CFString, &roleRef)
+               if (roleRef as? String) != (kAXMenuBarRole as String) { walk(k, 0, false) }
+             }
+           }
+         }
+         for _ in 0..<20 {
+           Thread.sleep(forTimeInterval: 0.1)
+           scanOnce()
+           if targetEl != nil || !titles.isEmpty { break }
+         }
+         var clicked = false
+         if let el = targetEl {
+           clicked = (AXUIElementPerformAction(el, kAXPressAction as CFString) == .success)
+         } else if !titles.isEmpty {
+           let src = CGEventSource(stateID: .privateState)
+           let d = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: true)!
+           let u = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: false)!
+           d.post(tap: .cghidEventTap)
+           u.post(tap: .cghidEventTap)
+         }
+         let payload: [String: Any] = ["titles": titles, "clicked": clicked]
+         let data = try! JSONSerialization.data(withJSONObject: payload)
+         print(String(data: data, encoding: .utf8)!)`
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    return JSON.parse(raw);
+  };
+
+  const ctx1 = await openAndClickPageMenuItem('Remove an Element');
+  let pickerMounted = false;
+  for (let i = 0; i < 15; i++) {
+    await sleep(100);
+    pickerMounted = await pageACdp.eval(
+      `Array.from(document.documentElement.children).some((el) => (el.textContent || '').includes('Esc to cancel'))`
+    );
+    if (pickerMounted) break;
+  }
+  const bannerRect = await pageACdp.eval(
+    `(() => { const r = document.getElementById('zap-banner').getBoundingClientRect(); return { x: Math.round(r.left + 40), y: Math.round(r.top + 30) }; })()`
+  );
+  await pageACdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: bannerRect.x,
+    y: bannerRect.y
+  });
+  await sleep(120);
+  await pageACdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: bannerRect.x,
+    y: bannerRect.y,
+    button: 'left',
+    clickCount: 1
+  });
+  await pageACdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: bannerRect.x,
+    y: bannerRect.y,
+    button: 'left',
+    clickCount: 1
+  });
+  let bannerZapped = false;
+  for (let i = 0; i < 15; i++) {
+    await sleep(120);
+    bannerZapped = await pageACdp.eval(
+      `getComputedStyle(document.getElementById('zap-banner')).display === 'none'`
+    );
+    if (bannerZapped) break;
+  }
+  const ctx2 = await openAndClickPageMenuItem('Restore All Removed Elements (1)');
+  let bannerRestoredViaMenu = false;
+  for (let i = 0; i < 15; i++) {
+    await sleep(100);
+    bannerRestoredViaMenu = await pageACdp.eval(
+      `getComputedStyle(document.getElementById('zap-banner')).display !== 'none'`
+    );
+    if (bannerRestoredViaMenu) break;
+  }
+  record(
+    '15. Page right-click menu exposes "Remove an Element…" + Undo & Restore All Removed Elements',
+    ctx1.titles.some((t) => t.includes('Remove an Element')) &&
+      ctx1.clicked &&
+      pickerMounted &&
+      bannerZapped &&
+      ctx2.titles.some((t) => t.includes('Undo Last Removed Element')) &&
+      ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)')) &&
+      ctx2.clicked &&
+      bannerRestoredViaMenu,
+    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, c1=${ctx1.clicked}, picker=${pickerMounted}, zapped=${bannerZapped}, undo=${ctx2.titles.some((t) => t.includes('Undo Last Removed Element'))}, restore=${ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)'))}, c2=${ctx2.clicked}, restored=${bannerRestoredViaMenu}`
+  );
+
+  // 16. Clean shutdown
   for (const c of webClients) c.close();
   shell.close();
   overlay.close();
   const exitCode = await terminateProcess(child);
   child = null;
-  record('14. Clean shutdown with monitor & timer teardown (exit=0)', exitCode === 0);
+  record('16. Clean shutdown with monitor & timer teardown (exit=0)', exitCode === 0);
 
   console.log(`  Passed ${results.length}/${results.length} checks in test-shortcuts-and-peek.mjs`);
 } finally {
@@ -485,6 +702,11 @@ try {
         ['-e', `import CoreGraphics; CGWarpMouseCursorPosition(CGPoint(x: ${origMouse.x}, y: ${origMouse.y}))`],
         { stdio: 'ignore' }
       );
+    } catch {}
+  }
+  if (origClipboard !== null) {
+    try {
+      execFileSync('pbcopy', [], { input: origClipboard });
     } catch {}
   }
   env.cleanup();

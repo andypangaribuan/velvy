@@ -80,6 +80,83 @@ index 2f59d6b750..64d371fb29 100644
    if (!http_auth_coordinator_) {
      http_auth_coordinator_ = CreateHttpAuthCoordinator();
    }
+diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
+index beb9606cb6..020dd22b52 100644
+--- a/chrome/browser/renderer_context_menu/BUILD.gn
++++ b/chrome/browser/renderer_context_menu/BUILD.gn
+@@ -193,6 +193,7 @@ source_set("impl") {
+       "//ui/gfx",
+       "//ui/menus",
+       "//url",
++      "//velvy/host:velvy_hooks",
+     ]
+ 
+     if (enable_print_preview) {
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+index b55c138d48..9f74edb41c 100644
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -54,6 +54,7 @@
+ #include "chrome/browser/context_hub/memory_bank/memory_bank_entry.h"
+ #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
+ #include "chrome/browser/devtools/devtools_window.h"
++#include "velvy/host/velvy_hooks.h"
+ #include "chrome/browser/dictation/features.h"
+ #include "chrome/browser/download/download_prefs.h"
+ #include "chrome/browser/download/download_stats.h"
+@@ -1657,6 +1658,9 @@ std::u16string RenderViewContextMenu::GetImageSearchProviderName(
+ }
+ 
+ void RenderViewContextMenu::RecordUsedItem(int id) {
++  if (velvy::VelvyHooks::IsVelvyContextMenuCommand(id)) {
++    return;
++  }
+   // Log general ID.
+ 
+   int enum_id =
+@@ -1774,7 +1778,7 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+ 
+ void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
+   // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
+-  if (is_submenu) {
++  if (is_submenu || velvy::VelvyHooks::IsVelvyContextMenuCommand(id)) {
+     return;
+   }
+ 
+@@ -1890,6 +1894,10 @@ void RenderViewContextMenu::AppendDeveloperItems() {
+     }
+   }
+ 
++  for (const auto& item :
++       velvy::VelvyHooks::GetContextMenuItems(source_web_contents_)) {
++    menu_model_.AddItem(item.command_id, item.label);
++  }
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_INSPECTELEMENT,
+                                   IDS_CONTENT_CONTEXT_INSPECTELEMENT);
+ }
+@@ -3426,6 +3434,10 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+   }
+ #endif
+ 
++  if (velvy::VelvyHooks::IsVelvyContextMenuCommand(id)) {
++    return true;
++  }
++
+   bool enabled = false;
+   if (RenderViewContextMenuBase::IsCommandIdKnown(id, &enabled)) {
+     return enabled;
+@@ -3818,6 +3830,11 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+ }
+ 
+ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
++  if (velvy::VelvyHooks::IsVelvyContextMenuCommand(id)) {
++    command_executed_ = true;
++    velvy::VelvyHooks::ExecuteContextMenuCommand(source_web_contents_, id);
++    return;
++  }
+   RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
+   if (command_executed_) {
+     return;
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
 index 238f8625e4..4961c82d24 100644
 --- a/chrome/browser/ui/BUILD.gn

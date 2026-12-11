@@ -18,6 +18,8 @@ struct HookStorage {
   VelvyHooks::TargetUrlHandler target_url_handler;
   VelvyHooks::MediaPermissionHandler media_permission_handler;
   VelvyHooks::PermissionPromptFactory permission_prompt_factory;
+  VelvyHooks::ContextMenuProvider context_menu_provider;
+  VelvyHooks::ContextMenuExecutor context_menu_executor;
 };
 
 HookStorage& Storage() {
@@ -140,6 +142,33 @@ VelvyHooks::MaybeCreatePermissionPrompt(
     return nullptr;
   }
   return Storage().permission_prompt_factory.Run(web_contents, delegate);
+}
+
+// static
+void VelvyHooks::SetContextMenuProvider(ContextMenuProvider provider) {
+  Storage().context_menu_provider = std::move(provider);
+}
+
+// static
+std::vector<VelvyHooks::ContextMenuItem> VelvyHooks::GetContextMenuItems(
+    content::WebContents* web_contents) {
+  if (!Storage().context_menu_provider) {
+    return {};
+  }
+  return Storage().context_menu_provider.Run(web_contents);
+}
+
+// static
+void VelvyHooks::SetContextMenuExecutor(ContextMenuExecutor executor) {
+  Storage().context_menu_executor = std::move(executor);
+}
+
+// static
+void VelvyHooks::ExecuteContextMenuCommand(content::WebContents* web_contents,
+                                           int command_id) {
+  if (Storage().context_menu_executor) {
+    Storage().context_menu_executor.Run(web_contents, command_id);
+  }
 }
 
 }  // namespace velvy

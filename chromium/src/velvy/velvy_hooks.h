@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/functional/callback.h"
 #include "components/permissions/permission_prompt.h"
@@ -68,6 +69,29 @@ class VelvyHooks {
       const content::MediaStreamRequest& request,
       content::MediaResponseCallback* callback)>;
 
+  static constexpr int kContextMenuCommandFirst = 58000;
+  static constexpr int kContextMenuRemoveElement = 58000;
+  static constexpr int kContextMenuUndoRemovedElement = 58001;
+  static constexpr int kContextMenuRestoreRemovedElements = 58002;
+  static constexpr int kContextMenuCommandLast = 58099;
+
+  struct ContextMenuItem {
+    int command_id = 0;
+    std::u16string label;
+  };
+
+  static bool IsVelvyContextMenuCommand(int command_id) {
+    return command_id >= kContextMenuCommandFirst &&
+           command_id <= kContextMenuCommandLast;
+  }
+
+  using ContextMenuProvider = base::RepeatingCallback<std::vector<ContextMenuItem>(
+      content::WebContents* web_contents)>;
+
+  using ContextMenuExecutor =
+      base::RepeatingCallback<void(content::WebContents* web_contents,
+                                   int command_id)>;
+
   using PermissionPromptFactory =
       base::RepeatingCallback<std::unique_ptr<permissions::PermissionPrompt>(
           content::WebContents* web_contents,
@@ -114,6 +138,14 @@ class VelvyHooks {
   MaybeCreatePermissionPrompt(
       content::WebContents* web_contents,
       permissions::PermissionPrompt::Delegate* delegate);
+
+  static void SetContextMenuProvider(ContextMenuProvider provider);
+  static std::vector<ContextMenuItem> GetContextMenuItems(
+      content::WebContents* web_contents);
+
+  static void SetContextMenuExecutor(ContextMenuExecutor executor);
+  static void ExecuteContextMenuCommand(content::WebContents* web_contents,
+                                        int command_id);
 };
 
 }  // namespace velvy

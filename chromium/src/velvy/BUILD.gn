@@ -1,0 +1,102 @@
+# Velvy Chromium Host GN Targets
+# Copied into `//velvy/host/` inside the upstream Chromium checkout during build.
+
+# Leaf hook registry (zero //chrome deps) so ChromeContentBrowserClient and
+# BrowserWebContentsDelegate can call into Velvy without circular GN deps.
+source_set("velvy_hooks") {
+  sources = [
+    "velvy_hooks.cc",
+    "velvy_hooks.h",
+  ]
+
+  deps = [
+    "//base",
+    "//content/public/browser",
+    "//net",
+    "//services/network/public/cpp",
+    "//third_party/blink/public/common",
+    "//url",
+  ]
+}
+
+source_set("velvy_host") {
+  sources = [
+    "velvy_ad_blocker.cc",
+    "velvy_ad_blocker.h",
+    "velvy_browser_host.cc",
+    "velvy_browser_host.h",
+    "velvy_config_store.cc",
+    "velvy_config_store.h",
+    "velvy_mac_utils.h",
+    "velvy_password_store.cc",
+    "velvy_password_store.h",
+    "velvy_updater.cc",
+    "velvy_updater.h",
+    "velvy_webui.cc",
+    "velvy_webui.h",
+    "velvy_webui_handler.cc",
+    "velvy_webui_handler.h",
+  ]
+
+  if (is_mac) {
+    sources += [ "velvy_mac_utils.mm" ]
+    frameworks = [
+      "AppKit.framework",
+      "CoreServices.framework",
+      "Foundation.framework",
+      "LocalAuthentication.framework",
+      "Security.framework",
+      "UniformTypeIdentifiers.framework",
+    ]
+  }
+
+  deps = [
+    ":velvy_hooks",
+    "//base",
+    "//chrome/app:command_ids",
+    "//chrome/browser:browser_process",
+    "//chrome/browser/devtools",
+    "//chrome/browser/lifetime:termination_notification",
+    "//chrome/browser/media/webrtc",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui:browser_commands",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/tabs:tab_enums",
+    "//chrome/browser/ui/tabs:tabs_public",
+    "//chrome/browser/ui/views/bookmarks",
+    "//chrome/browser/ui/views/frame:browser_view_header",
+    "//chrome/browser/ui/views/frame:multi_contents_view",
+    "//chrome/browser/ui/views/frame:top_container_view",
+    "//chrome/browser/ui/views/infobars",
+    "//chrome/browser/ui/views/toolbar",
+    "//chrome/browser/ui/webui:favicon_source",
+    "//chrome/common:constants",
+    "//components/download/public/common:public",
+    "//components/favicon/content",
+    "//components/favicon_base",
+    "//components/find_in_page",
+    "//components/input",
+    "//components/prefs",
+    "//components/version_info",
+    "//components/zoom",
+    "//content/public/browser",
+    "//crypto",
+    "//extensions/browser",
+    "//extensions/common",
+    "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//skia",
+    "//third_party/blink/public/common",
+    "//ui/base",
+    "//ui/compositor",
+    "//ui/events",
+    "//ui/gfx",
+    "//ui/gfx/codec",
+    "//ui/gfx/geometry",
+    "//ui/native_theme",
+    "//ui/views",
+    "//ui/views/controls/webview",
+    "//url",
+  ]
+}

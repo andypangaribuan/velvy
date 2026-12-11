@@ -13,7 +13,7 @@ Velvy defaults to `'dark'` (`DEFAULT_THEME_MODE`) and switches live between `'da
 
 ### Key Files
 - [`src/shared/types.ts`](../../../src/shared/types.ts) — `THEME_MODES`, `ThemeMode`, `ResolvedTheme`, `BrowserSnapshot.resolvedTheme`.
-- [`src/main/browser-controller.ts`](../../../src/main/browser-controller.ts) — syncs `nativeTheme.themeSource`, listens to `nativeTheme.on('updated')`, keeps `BaseWindow` `backgroundColor: '#00000000'` with `vibrancy: 'under-window'`.
+- [`electron/main/browser-controller.ts`](../../../electron/main/browser-controller.ts) — syncs `nativeTheme.themeSource`, listens to `nativeTheme.on('updated')`, keeps `BaseWindow` `backgroundColor: '#00000000'` with `vibrancy: 'under-window'`.
 - [`src/renderer/shared/useSnapshot.ts`](../../../src/renderer/shared/useSnapshot.ts) — updates `document.documentElement.dataset.theme` synchronously on snapshot receipt.
 - [`src/renderer/shared/styles.css`](../../../src/renderer/shared/styles.css) — defines `--velvy-*` surface tokens and `html[data-theme="light"]` Tailwind v4 color variable remapping.
 
@@ -31,12 +31,12 @@ Velvy ships three selectable macOS squircle icons (`warm-sunset` default, `velve
 
 | Asset Location | Purpose | Required Size / Format |
 | :--- | :--- | :--- |
-| `resources/icon.icns` | Default macOS bundle icon (`electron-builder.yml` `mac.icon`) | Multi-resolution Retina `.icns` via `iconutil -c icns` |
-| `resources/icons/<id>.png` | Live macOS Dock icon loaded by `src/main/app-icon.ts` (`app.dock.setIcon`) | `512x512` transparent-corner macOS squircle PNG |
+| `resources/icon.icns` | Default macOS bundle icon (`electron/electron-builder.yml` `mac.icon`) | Multi-resolution Retina `.icns` via `iconutil -c icns` |
+| `resources/icons/<id>.png` | Live macOS Dock icon loaded by `electron/main/app-icon.ts` (`app.dock.setIcon`) | `512x512` transparent-corner macOS squircle PNG |
 | `src/renderer/shared/icons/<id>.png` | Settings → General preview thumbnails (bundled by Vite) | `160x160` PNG |
 
 ### Adding or Updating an Icon
 1. Export transparent-corner macOS squircle PNGs (`512x512` to `resources/icons/<id>.png`, `160x160` to `src/renderer/shared/icons/<id>.png`).
 2. If changing the default bundle icon, rebuild `resources/icon.icns` using `sips` + `iconutil -c icns` with all Retina slots (`16`, `32`, `64`, `128`, `256`, `512`, `1024`).
-3. Keep `resources/icons/**/*` in `electron-builder.yml` `files` so `app-icon.ts` resolves every icon inside packaged `Velvy.app`.
-4. Register any new ID in `APP_ICON_IDS` (`src/shared/types.ts`), `APP_ICON_FILES` (`src/main/app-icon.ts`), and `APP_ICON_OPTIONS` (`src/renderer/overlay/components/SettingsModal.tsx`).
+3. Keep `resources/icons/**/*` in `electron/electron-builder.yml` `files` so `app-icon.ts` resolves every icon inside packaged `Velvy.app`.
+4. Register any new ID in `APP_ICON_IDS` (`src/shared/types.ts`), `APP_ICON_FILES` (`electron/main/app-icon.ts`), and `APP_ICON_OPTIONS` (`src/renderer/overlay/components/SettingsModal.tsx`).

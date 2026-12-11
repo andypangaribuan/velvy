@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { injectBrowserAction } from 'electron-chrome-extensions/browser-action';
 import { IPC } from '@shared/ipc';
+import type { VelvyApi } from '@shared/velvy-api';
 import type {
   AdBlockerConfig,
   AppIconId,
@@ -31,7 +32,7 @@ try {
   console.error('[velvy] Failed to inject browser-action element:', err);
 }
 
-const api = {
+const api: VelvyApi = {
   getSnapshot: (): Promise<BrowserSnapshot> => ipcRenderer.invoke(IPC.GET_SNAPSHOT),
   onSnapshotUpdated: (cb: (snapshot: BrowserSnapshot) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, snapshot: BrowserSnapshot): void => {
@@ -164,6 +165,8 @@ const api = {
     ipcRenderer.invoke(IPC.DELETE_FAVORITE, spaceId, favoriteId),
   reorderFavorites: (spaceId: string, fromId: string, toId: string): Promise<void> =>
     ipcRenderer.invoke(IPC.REORDER_FAVORITES, spaceId, fromId, toId),
+  toggleFavoritesSection: (spaceId: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.TOGGLE_FAVORITES_SECTION, spaceId),
   openPinned: (spaceId: string, pinnedId: string, inSplit?: boolean): Promise<void> =>
     ipcRenderer.invoke(IPC.OPEN_PINNED, spaceId, pinnedId, inSplit),
   deletePinned: (spaceId: string, pinnedId: string): Promise<void> =>
@@ -365,6 +368,6 @@ const api = {
     ipcRenderer.invoke(IPC.CLEAR_PAGE_MODIFICATIONS, host)
 };
 
-export type VelvyApi = typeof api;
+export type { VelvyApi };
 
 contextBridge.exposeInMainWorld('velvy', api);

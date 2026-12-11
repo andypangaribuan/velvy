@@ -4489,6 +4489,16 @@ export class BrowserController {
     this.services.scheduleBroadcastAll();
   }
 
+  toggleFavoritesSection(spaceId: string): void {
+    if (this.isPrivateWindow) return;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      space.favoritesCollapsed = !Boolean(space.favoritesCollapsed);
+    });
+    this.services.scheduleBroadcastAll();
+  }
+
   private findPinnedTabEntry(space: SpaceConfig, pinnedId: string): PinnedTabEntry | null {
     for (const item of space.pinned) {
       if (item.type === 'tab' && item.id === pinnedId) return item;
@@ -5409,11 +5419,14 @@ export class BrowserController {
     const addedTabIds = new Set<string>();
     const isAwakeTab = (t: RuntimeTab | undefined): t is RuntimeTab =>
       Boolean(t && !t.info.isSleeping && t.view && !t.view.webContents.isDestroyed());
+    const isOpenedOrSleepingTab = (t: RuntimeTab | undefined): t is RuntimeTab =>
+      Boolean(t && (t.info.isSleeping || (t.view && !t.view.webContents.isDestroyed())));
 
-    // 1. Open awake Favorite apps first (exact sidebar order)
+    // 1. Opened Favorite apps first (both awake and sleeping, exact sidebar order)
     for (const fav of space.favorites) {
       const t = tabByFavoriteId.get(fav.id);
-      if (!isAwakeTab(t)) continue;
+      if (!isOpenedOrSleepingTab(t)) continue;
+      const awake = isAwakeTab(t);
       addedTabIds.add(t.info.id);
       entries.push({
         key: `tab:${t.info.id}`,
@@ -5424,19 +5437,20 @@ export class BrowserController {
         url: t.info.url,
         favicon: t.info.favicon || fav.iconUrl,
         customIcon: fav.customIcon,
-        isOpen: true,
-        isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
-        isSplitRight: t.info.id === rt.splitRightTabId,
-        isSleeping: false,
+        isOpen: awake,
+        isActive: awake && (t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId),
+        isSplitRight: awake && t.info.id === rt.splitRightTabId,
+        isSleeping: !awake,
         appMode: t.info.appMode,
-        memoryKb: memoryByTabId.get(t.info.id)
+        memoryKb: awake ? memoryByTabId.get(t.info.id) : undefined
       });
     }
 
-    // 2. Open awake Pinned pages second (top-level and inside folders, exact sidebar order)
+    // 2. Opened Pinned pages second (both awake and sleeping, top-level and folders, exact sidebar order)
     const pushPinned = (pin: PinnedTabEntry, folderTitle?: string): void => {
       const t = tabByPinnedId.get(pin.id);
-      if (!isAwakeTab(t)) return;
+      if (!isOpenedOrSleepingTab(t)) return;
+      const awake = isAwakeTab(t);
       addedTabIds.add(t.info.id);
       entries.push({
         key: `tab:${t.info.id}`,
@@ -5447,12 +5461,12 @@ export class BrowserController {
         title: t.info.customTitle || pin.customTitle || t.info.title || pin.title || t.info.url,
         url: t.info.url,
         favicon: t.info.favicon || pin.iconUrl,
-        isOpen: true,
-        isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
-        isSplitRight: t.info.id === rt.splitRightTabId,
-        isSleeping: false,
+        isOpen: awake,
+        isActive: awake && (t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId),
+        isSplitRight: awake && t.info.id === rt.splitRightTabId,
+        isSleeping: !awake,
         appMode: t.info.appMode,
-        memoryKb: memoryByTabId.get(t.info.id)
+        memoryKb: awake ? memoryByTabId.get(t.info.id) : undefined
       });
     };
 
@@ -5466,9 +5480,12 @@ export class BrowserController {
       }
     }
 
-    // 3. Open awake Today ("list page") tabs last (exact sidebar order)
+    // 3. Open awake Today ("list page") tabs last (exact sidebar order; sleeping Today tabs excluded)
     for (const t of spaceTabs) {
-      if (addedTabIds.has(t.info.id) || !isAwakeTab(t)) continue;
+      if (addedTabIds.has(t.info.id)) continue;
+      const allowSleeping = t.info.kind === 'favorite' || t.info.kind === 'pinned';
+      if (allowSleeping ? !isOpenedOrSleepingTab(t) : !isAwakeTab(t)) continue;
+      const awake = isAwakeTab(t);
       addedTabIds.add(t.info.id);
       entries.push({
         key: `tab:${t.info.id}`,
@@ -5479,12 +5496,12 @@ export class BrowserController {
         title: t.info.customTitle || t.info.title || t.info.url,
         url: t.info.url,
         favicon: t.info.favicon,
-        isOpen: true,
-        isActive: t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId,
-        isSplitRight: t.info.id === rt.splitRightTabId,
-        isSleeping: false,
+        isOpen: awake,
+        isActive: awake && (t.info.id === rt.activeTabId || t.info.id === rt.splitRightTabId),
+        isSplitRight: awake && t.info.id === rt.splitRightTabId,
+        isSleeping: !awake,
         appMode: t.info.appMode,
-        memoryKb: memoryByTabId.get(t.info.id)
+        memoryKb: awake ? memoryByTabId.get(t.info.id) : undefined
       });
     }
 

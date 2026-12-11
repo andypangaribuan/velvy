@@ -6,11 +6,11 @@ Velvy is structured around modern Electron's multi-view compositor (`BaseWindow`
 
 ## 1. Multi-Layer `BaseWindow` View Hierarchy
 
-In Chromium/Electron, native `WebContentsView` surfaces render in OS compositor layers above regular DOM elements inside a background view. To allow Arc/Zen-style floating interfaces (Command Bar, Tab Switcher, Find-in-Page, Certificate/Permission/Auth prompts, Extensions Manager, Settings, Glance previews, and Split View resize drags) to appear cleanly over live web applications without Z-order bugs, Velvy uses a 3+1 layer hierarchy managed by [`src/main/layout-manager.ts`](../src/main/layout-manager.ts):
+In Chromium/Electron, native `WebContentsView` surfaces render in OS compositor layers above regular DOM elements inside a background view. To allow Arc/Zen-style floating interfaces (Command Bar, Tab Switcher, Find-in-Page, Certificate/Permission/Auth prompts, Extensions Manager, Settings, Glance previews, and Split View resize drags) to appear cleanly over live web applications without Z-order bugs, Velvy uses a 3+1 layer hierarchy managed by [`electron/main/layout-manager.ts`](../electron/main/layout-manager.ts):
 
 ```mermaid
 flowchart TD
-    subgraph Main["Main Process (src/main/)"]
+    subgraph Main["Main Process (electron/main/)"]
         WM["WindowManager (Multi-Window & Private Sessions)"]
         BC["BrowserController (Per-Window)"]
         LM["LayoutManager"]
@@ -67,7 +67,7 @@ flowchart TD
 
 ## 2. Geometry & Inset Math
 
-Defined in [`src/shared/layout.ts`](../src/shared/layout.ts) and [`src/main/layout-manager.ts`](../src/main/layout-manager.ts) via `getWindowFrameInsets(windowBezel)`:
+Defined in [`src/shared/layout.ts`](../src/shared/layout.ts) and [`electron/main/layout-manager.ts`](../electron/main/layout-manager.ts) via `getWindowFrameInsets(windowBezel)`:
 - **With Bezel (`windowBezel: true`, default)**: Uniform bezel on all four sides (`windowBezelWidth`, `2px`–`10px`, default `6px` midpoint — top `.app-drag` window drag bar, left gutter, right edge, bottom edge) and an Apple HIG concentric inner corner radius (`computeConcentricRadius(outerCornerRadius, width)` = `10px` at default `6px` on macOS 26+ `16px` windows, `6px` on macOS 13–15 `12px` windows) framed with a `0.5px` Retina hairline rim (automatically reset to `0` during HTML5 fullscreen).
 - **Bezel-less (`windowBezel: false`)**: `0` px top/right/bottom/left insets and `setBorderRadius(0)` for an edge-to-edge web viewport, with the sidebar resize handle flush on the sidebar's right edge.
 - `SPLIT_GAP = 4` px seam between Left and Right panes in Split View (clamped `splitRatio` between `0.2` and `0.8`).
@@ -80,15 +80,15 @@ When the sidebar is **expanded** (or peeking), macOS traffic lights (`setWindowB
 
 | Process / Surface | Preload Script | `sandbox` | `contextIsolation` | `nodeIntegration` | Session Partition |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Main Process (`src/main/`) | N/A | N/A | N/A | Full Node | Manages all sessions |
+| Main Process (`electron/main/`) | N/A | N/A | N/A | Full Node | Manages all sessions |
 | `shellView` (`src/renderer/shell/`) | `out/preload/ui.js` | `true` | `true` | `false` | `session.defaultSession` |
 | `overlayView` (`src/renderer/overlay/`) | `out/preload/ui.js` | `true` | `true` | `false` | `session.defaultSession` |
 | Web Content Tabs & Glance | **None** | `true` | `true` | `false` | `persist:space-<id>` / `persist:velvy-shared` (or ephemeral `velvy-private-<id>`) |
 
 Key security invariants enforced across the codebase:
 - **Zero Node/IPC Exposure to Web Content**: Untrusted or internal web apps in Layer 2/4 have zero preload scripts and zero access to `window.velvy`. `<webview>` attachment is blocked globally via `will-attach-webview`.
-- **Main-Frame-Only Trusted UI IPC**: Every `ipcMain.handle` in [`src/main/ipc-handlers.ts`](../src/main/ipc-handlers.ts) resolves the exact calling window via `windowManager.getControllerForUiWebContents(event.sender)` and enforces `event.senderFrame === event.sender.mainFrame`.
-- **Production UI CSP & Loopback Dev Gating**: [`electron.vite.config.ts`](../electron.vite.config.ts) injects a strict Content-Security-Policy (`default-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; form-action 'none'`) into production `shell` and `overlay` HTML. Optional Command Bar search suggestions execute strictly in Main Process via `net.fetch` (`credentials: 'omit'`). `BrowserController.getTrustedDevServerUrl()` ignores `ELECTRON_RENDERER_URL` whenever `app.isPackaged` is `true` and restricts dev origins to loopback `http://localhost` / `http://127.0.0.1`.
+- **Main-Frame-Only Trusted UI IPC**: Every `ipcMain.handle` in [`electron/main/ipc-handlers.ts`](../electron/main/ipc-handlers.ts) resolves the exact calling window via `windowManager.getControllerForUiWebContents(event.sender)` and enforces `event.senderFrame === event.sender.mainFrame`.
+- **Production UI CSP & Loopback Dev Gating**: [`electron/electron.vite.config.ts`](../electron/electron.vite.config.ts) injects a strict Content-Security-Policy (`default-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; form-action 'none'`) into production `shell` and `overlay` HTML. Optional Command Bar search suggestions execute strictly in Main Process via `net.fetch` (`credentials: 'omit'`). `BrowserController.getTrustedDevServerUrl()` ignores `ELECTRON_RENDERER_URL` whenever `app.isPackaged` is `true` and restricts dev origins to loopback `http://localhost` / `http://127.0.0.1`.
 - **Web-Initiated Navigation Isolation**: `isAllowedWebOriginTarget(targetUrl, openerUrl)` in [`src/shared/url.ts`](../src/shared/url.ts) gates every web-initiated `setWindowOpenHandler`, page/Glance context menu action, and nested child popup (`did-create-window`) so `http:`/`https:` pages cannot navigate tabs/Glance to `file://`, `chrome-extension://`, `chrome://`, `javascript:`, or `data:`. Cross-extension isolation compares exact 32-char `.host` IDs (since WHATWG `URL.origin` is `"null"` for `chrome-extension:`).
 - **Isolated-World Page Scripts**: Main Process executes password detection/capture/autofill in V8 isolated world **`991`** (re-verifying `window.location.host` and `https:` inside the world to block TOCTOU credential leaks), the Shadow DOM element picker in isolated world **`992`**, and the non-interactive closed Shadow DOM link hover URL preview pill in isolated world **`993`** (`textContent` only).
 - **Ephemeral Private Windows**: Private windows (`⌘⇧N`) use a non-`persist:` Chromium partition (`velvy-private-<windowId>`), scrub storage/cache/auth cache on window close, isolate private downloads from normal windows, skip Chrome extension loading, and never write to `history.json`, `recentUrls`, `sessionRestore`, or `windowBounds`.
@@ -108,7 +108,7 @@ Velvy uses a **unidirectional snapshot model**:
 
 ## 5. Module Directory Breakdown
 
-### Main Process (`src/main/`)
+### Main Process (`electron/main/`)
 - `index.ts` — App bootstrap, single-instance lock, macOS `open-url` / `second-instance`, minimal macOS menu (`File → New Window / New Private Window`, `History → Show Browsing History`), `will-attach-webview`, `certificate-error` & `login` event routing via `WindowManager`.
 - `window-manager.ts` — Multi-window & Private window orchestrator owning shared singletons (`ConfigStore`, `HistoryStore`, `PasswordStore`, `AdBlockerManager`, `DownloadManager`, `ExtensionManager`), session configuration, cross-window broadcasts, and unified normal-window session persistence.
 - `browser-controller.ts` — Per-window orchestrator for Spaces (or ephemeral Private Space), Tabs, Split View, Glance, Popups, Context Menus, Find, Zoom, Auto-Sleep, History/Transfer dialogs, and Snapshots.

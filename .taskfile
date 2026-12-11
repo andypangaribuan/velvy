@@ -8,9 +8,10 @@
 
 function main {
   local options=(
-    "check   check the codes"
-    "run     run the app"
-    "build   build macOS release into .github-release/"
+    "check          check TypeScript & Electron/Chromium bridge parity"
+    "run            run Electron dev app (fast UI/feature development)"
+    "build          build Chromium release into .github-release/ (with sync check)"
+    "build-electron build Electron fallback release into .github-release/"
   )
 
   local selected="$1"
@@ -25,13 +26,14 @@ function main {
     check) _check ;;
     run) _run "$@" ;;
     build) _build "$@" ;;
+    build-electron) _build_electron "$@" ;;
     *) echo "unknown option: $selected" ;;
   esac
 }
 
 
 function _check {
-  npm run typecheck
+  npm run typecheck && npm run chromium:status
 }
 
 function _run {
@@ -134,7 +136,8 @@ function _compare_semver {
 }
 
 
-function _build {
+# Populates _RELEASE_NEXT_VER and _RELEASE_NOTES and bumps package.json if needed.
+function _prepare_release_version {
   local arg_version="${1:-}"
   local local_ver
   local_ver=$(node -p "require('./package.json').version" 2>/dev/null || echo "0.1.0")
@@ -149,7 +152,6 @@ function _build {
   if [[ -n "$gh_ver" ]]; then
     local base_ver="$gh_ver"
     if [[ "$(_compare_semver "$local_ver" "$gh_ver")" == "1" ]]; then
-      # Local package.json is already bumped ahead of GitHub latest
       preferred_ver="$local_ver"
       IFS='|' read -r _ minor_hint <<< "$(_suggest_next_versions "$gh_ver")"
     else
@@ -198,13 +200,14 @@ function _build {
     npm version "$next_ver" --no-git-tag-version --allow-same-version >/dev/null || return $?
   fi
 
-  echo "Running TypeScript typecheck..."
-  npm run typecheck || return $?
+  _RELEASE_NEXT_VER="$next_ver"
+  _RELEASE_NOTES="$release_notes"
+}
 
-  echo "Building macOS arm64 release artifacts (Velvy.app, .dmg, .zip, latest.json, SHA256SUMS.txt)..."
-  VELVY_RELEASE_TAG="v${next_ver}" \
-  VELVY_RELEASE_NOTES="$release_notes" \
-  npm run package:release || return $?
+
+function _finalize_github_release {
+  local next_ver="$1"
+  local host_label="$2"
 
   local out_dir=".github-release"
   rm -rf "$out_dir"
@@ -228,7 +231,7 @@ function _build {
   (cd "$out_dir" && shasum -a 256 -c SHA256SUMS.txt) || return $?
 
   echo ""
-  echo "Release v${next_ver} ready in ${out_dir}/:"
+  echo "Release v${next_ver} (${host_label}) ready in ${out_dir}/:"
   ls -lh "$out_dir"
   echo ""
   echo "Publish steps:"
@@ -237,6 +240,110 @@ function _build {
   echo "  2. Commit version bump: git add package.json package-lock.json && git commit -m \"chore: release v${next_ver}\""
   echo "  3. Local app bundle   : release/mac-arm64/Velvy.app"
   echo "  4. First-time unsigned: xattr -cr /Applications/Velvy.app"
+}
+
+
+function _print_antigravity_sync_prompt {
+  local status_json="$1"
+
+  echo ""
+  echo "Copy and paste this prompt into Antigravity to sync Electron -> Chromium:"
+  echo ""
+  echo "------------------------------------------------------------------------"
+  echo "Please sync all pending progress from \`electron/\` into \`chromium/\` by following \`AGENTS.md\` and \`md/chromium-sync.md\`."
+  echo "Check \`npm run chromium:status\`, implement every unchecked \`[ ]\` item in \`md/chromium-sync.md\` (plus any missing \`VelvyApi\` bridge channels) across \`chromium/src/velvy/\`, \`chromium/bridge/\`, and \`chromium/patches/\`, mark each completed item \`[x]\` in \`md/chromium-sync.md\`, and verify with \`npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status\`."
+  echo "------------------------------------------------------------------------"
+
+  node -e '
+    try {
+      const s = JSON.parse(process.argv[1]);
+      if (s.missingInChromiumBridge && s.missingInChromiumBridge.length > 0) {
+        console.log("\nMissing IPC channels in chromium/bridge/velvy-chromium-bridge.ts:");
+        for (const ch of s.missingInChromiumBridge) console.log(`  - ${ch}`);
+      }
+      if (s.pendingItems && s.pendingItems.length > 0) {
+        console.log(`\nPending items in md/chromium-sync.md (${s.pendingItems.length} total):`);
+        for (const item of s.pendingItems.slice(0, 8)) console.log(`  [ ] ${item}`);
+        if (s.pendingItems.length > 8) {
+          console.log(`  ... and ${s.pendingItems.length - 8} more (see md/chromium-sync.md)`);
+        }
+      }
+    } catch {}
+  ' "$status_json"
+
+  echo ""
+  echo "(Need an Electron build right now without waiting for Chromium? Run: ./.taskfile build-electron)"
+}
+
+
+function _build {
+  local status_json
+  status_json=$(node chromium/scripts/check-sync-status.mjs --json 2>/dev/null || true)
+
+  echo "=== Velvy Chromium Release — Dual-Host Sync Check ==="
+  node -e '
+    try {
+      const s = JSON.parse(process.argv[1]);
+      console.log(`  Shared UI       : src/renderer/ + src/shared/ (auto-shared)`);
+      console.log(`  Bridge parity   : ${s.bridgeParityOk ? `OK (${s.totalIpcChannels}/${s.totalIpcChannels} channels)` : "MISMATCH"}`);
+      console.log(`  Chromium ledger : ${s.syncedCount} synced, ${s.pendingCount} pending (md/chromium-sync.md)`);
+    } catch {
+      console.log("  (Unable to read chromium sync status)");
+    }
+  ' "$status_json"
+  echo ""
+
+  local synced_confirm=""
+  read -r -p "Have you synced all Electron progress into Chromium? [y/N]: " synced_confirm
+  if [[ ! "$synced_confirm" =~ ^[Yy]$ ]]; then
+    _print_antigravity_sync_prompt "$status_json"
+    return 0
+  fi
+
+  # Ensure bridge parity is 100% before asking for version / starting a Chromium compile
+  local bridge_ok
+  bridge_ok=$(node -e '
+    try {
+      const s = JSON.parse(process.argv[1]);
+      process.stdout.write(s.bridgeParityOk ? "true" : "false");
+    } catch {
+      process.stdout.write("false");
+    }
+  ' "$status_json")
+  if [[ "$bridge_ok" != "true" ]]; then
+    echo ""
+    echo "Error: Electron and Chromium VelvyApi bridges are out of sync." >&2
+    _print_antigravity_sync_prompt "$status_json"
+    return 1
+  fi
+
+  echo ""
+  _prepare_release_version "${1:-}" || return $?
+
+  echo "Running TypeScript typecheck & bridge parity check..."
+  npm run typecheck && npm run chromium:status || return $?
+
+  echo "Building Velvy Chromium macOS arm64 release (Velvy.app, .dmg, .zip, latest.json, SHA256SUMS.txt)..."
+  VELVY_RELEASE_TAG="v${_RELEASE_NEXT_VER}" \
+  VELVY_RELEASE_NOTES="$_RELEASE_NOTES" \
+  npm run chromium:build || return $?
+
+  _finalize_github_release "$_RELEASE_NEXT_VER" "Chromium"
+}
+
+
+function _build_electron {
+  _prepare_release_version "${1:-}" || return $?
+
+  echo "Running TypeScript typecheck..."
+  npm run typecheck || return $?
+
+  echo "Building Velvy Electron macOS arm64 release (Velvy.app, .dmg, .zip, latest.json, SHA256SUMS.txt)..."
+  VELVY_RELEASE_TAG="v${_RELEASE_NEXT_VER}" \
+  VELVY_RELEASE_NOTES="$_RELEASE_NOTES" \
+  npm run package:release || return $?
+
+  _finalize_github_release "$_RELEASE_NEXT_VER" "Electron"
 }
 
 

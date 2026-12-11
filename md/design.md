@@ -14,9 +14,9 @@ Velvy adapts the signature **Arc Browser** and **Zen Browser** macOS aesthetic a
   - **Solid Light Mode Surfaces**: `--velvy-surface-glass: #ffffff`, `--velvy-sidebar: #eef1f7`, and `--velvy-sidebar-solid: #f3f5fa` are intentionally solid opaque in Light Mode to prevent Chromium subpixel text fringing on transparent `WebContentsView`s.
   - **WCAG Contrast**: Light Mode applies gamma-adjusted muted text/placeholder opacities, deeper remapped accent tokens (`indigo`, `emerald`, `amber`, `rose`, `sky`, `cyan`, `purple`, `fuchsia`), a dedicated `--velvy-switch-off` switch track token, and pure-white ink on solid primary buttons (`bg-indigo-600`, `bg-emerald-700`).
 - **Selectable macOS App Icons**:
-  - Configurable under **Settings (`⌘,`) → General → App Icon** with instant live macOS Dock updates via [`src/main/app-icon.ts`](../src/main/app-icon.ts).
+  - Configurable under **Settings (`⌘,`) → General → App Icon** with instant live macOS Dock updates via [`electron/main/app-icon.ts`](../electron/main/app-icon.ts).
   - Three curated squircle icons: **Warm Sunset** (`warm-sunset`, default — compiled into `resources/icon.icns`), **Velvet Ribbon** (`velvet-ribbon`), and **Luminous Glass** (`luminous-glass`).
-  - Runtime 512px Dock PNGs live in `resources/icons/*.png` (packaged in `electron-builder.yml` `files`); 160px renderer previews live in `src/renderer/shared/icons/*.png`.
+  - Runtime 512px Dock PNGs live in `resources/icons/*.png` (packaged in `electron/electron-builder.yml` `files`); 160px renderer previews live in `src/renderer/shared/icons/*.png`.
 - **Page Scrollbars (`showScrollbars`)**:
   - Configurable live under **Settings (`⌘,`) → General → Page Scrollbars** (`true` **Show** default, or `false` **Hide**).
   - When set to **Hide**, injects user-origin CSS (`scrollbar-width: none !important`, `scrollbar-gutter: auto !important`, and `::-webkit-scrollbar { display: none !important }`) into all active tabs and Glance views via `insertCSS(..., { cssOrigin: 'user' })` with zero preload scripts, keeping trackpad/mouse-wheel scrolling intact and reverting immediately on toggle.
@@ -73,7 +73,7 @@ Top-to-bottom anatomy:
 
 ## 5. Floating Command Bar, Space Page Switcher & Settings
 
-- **Link Hover URL Preview** ([`src/main/link-preview.ts`](../src/main/link-preview.ts)): Hovering any link in a tab or Glance view displays a subtle theme-aware translucent URL pill in the bottom-left corner via isolated world `993` closed Shadow DOM (`pointer-events: none`), clearing immediately on mouse leave, blur, or navigation.
+- **Link Hover URL Preview** ([`electron/main/link-preview.ts`](../electron/main/link-preview.ts)): Hovering any link in a tab or Glance view displays a subtle theme-aware translucent URL pill in the bottom-left corner via isolated world `993` closed Shadow DOM (`pointer-events: none`), clearing immediately on mouse leave, blur, or navigation.
 - **Browsing History (`⌘Y`)** ([`src/renderer/overlay/components/HistoryModal.tsx`](../src/renderer/overlay/components/HistoryModal.tsx)): Searchable local history viewer grouped by **Today**, **Yesterday**, **Earlier This Week**, and **Older**, with one-click reopen (`⌥`/`⇧`+Click for Split View), single-entry deletion, and time-range clearing (**Last Hour**, **Today**, **Last 7 Days**, **All Time**).
 - **Multiple Windows (`⌘N`) & Private Windows (`⌘⇧N`)**: Open additional normal windows or purple-badged ephemeral Private windows via keyboard shortcut, Command Bar, macOS File menu, or right-click link context menu (**Open Link in New Window / Private Window**).
 - **Space Page Switcher (`⌃Tab` / `⌃⇧Tab`)**: Floating HUD following exact sidebar order for the active Space — open Favorites at top, followed by Pinned tabs/folders and Today tabs. Release `Ctrl` or press `Enter` to switch; `Shift+Enter` or `Option+Click` opens in Split View. Works in both Normal and IDE Mode.

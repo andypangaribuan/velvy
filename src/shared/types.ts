@@ -48,6 +48,7 @@ export interface SpaceConfig {
   partition: string; // e.g. "persist:space-dev" or "persist:velvy-shared"
   isolatedSession: boolean;
   favorites: FavoriteApp[];
+  favoritesCollapsed?: boolean;
   pinned: PinnedItem[];
   pinnedCollapsed?: boolean;
   bookmarks: BookmarkEntry[];

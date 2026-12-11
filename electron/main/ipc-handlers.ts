@@ -265,6 +265,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       }
     }
   );
+  handleUi(IPC.TOGGLE_FAVORITES_SECTION, (controller, _e, spaceId: string) => {
+    if (isNonEmptyString(spaceId)) {
+      controller.toggleFavoritesSection(spaceId);
+    }
+  });
   handleUi(
     IPC.OPEN_PINNED,
     (controller, _e, spaceId: string, pinnedId: string, inSplit?: boolean) =>

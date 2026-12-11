@@ -23,6 +23,11 @@ const ALLOWED_EXTENSION_INFRA_HOSTS = new Set([
   'update.googleapis.com'
 ]);
 
+const ALLOWED_AUTH_SOURCE_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com'
+]);
+
 interface BlockerMeta {
   mode: AdBlockerMode;
   updatedAt: string;
@@ -457,7 +462,9 @@ export class AdBlockerManager {
       const sourceHost = normalizeBlockerHost(sourceUrl);
       if (
         sourceHost &&
-        (isInternalOrLocalHostname(sourceHost) || this.getDisabledHostsSet().has(sourceHost))
+        (isInternalOrLocalHostname(sourceHost) ||
+          ALLOWED_AUTH_SOURCE_HOSTS.has(sourceHost) ||
+          this.getDisabledHostsSet().has(sourceHost))
       ) {
         callback({});
         return;
@@ -516,7 +523,14 @@ export class AdBlockerManager {
     }
 
     const host = normalizeBlockerHost(url);
-    if (!host || isInternalOrLocalHostname(host) || this.isHostDisabled(host)) return;
+    if (
+      !host ||
+      isInternalOrLocalHostname(host) ||
+      ALLOWED_AUTH_SOURCE_HOSTS.has(host) ||
+      this.isHostDisabled(host)
+    ) {
+      return;
+    }
 
     try {
       const req = Request.fromRawDetails({ url, type: 'mainFrame' });

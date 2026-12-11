@@ -1,0 +1,484 @@
+// Copyright (c) 2026 Velvy Browser. All rights reserved.
+
+#include "velvy/host/velvy_updater.h"
+
+#include <algorithm>
+#include <utility>
+
+#include "base/files/file_util.h"
+#include "base/functional/bind.h"
+#include "base/json/json_reader.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/string_split.h"
+#include "base/strings/string_util.h"
+#include "components/version_info/version_info.h"
+#include "crypto/hash.h"
+#include "net/traffic_annotation/network_traffic_annotation.h"
+#include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/simple_url_loader.h"
+#include "url/gurl.h"
+#include "velvy/host/velvy_config_store.h"
+#include "velvy/host/velvy_mac_utils.h"
+
+namespace velvy {
+
+namespace {
+
+constexpr char kGitHubReleasesPage[] =
+    "https://github.com/andypangaribuan/velvy/releases";
+constexpr char kLatestManifestUrl[] =
+    "https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json";
+constexpr char kChromiumVersionApiUrl[] =
+    "https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64/channels/stable/versions?pageSize=1";
+
+bool IsTrustedReleaseDownloadUrl(const std::string& raw) {
+  GURL u(raw);
+  if (!u.is_valid() || !u.SchemeIs("https")) return false;
+  std::string h = base::ToLowerASCII(u.host());
+  return h == "github.com" || h == "objects.githubusercontent.com" ||
+         h == "release-assets.githubusercontent.com" ||
+         base::EndsWith(h, ".githubusercontent.com");
+}
+
+}  // namespace
+
+// static
+VelvyUpdater* VelvyUpdater::GetInstance() {
+  static base::NoDestructor<VelvyUpdater> instance;
+  return instance.get();
+}
+
+VelvyUpdater::VelvyUpdater() = default;
+VelvyUpdater::~VelvyUpdater() = default;
+
+void VelvyUpdater::SetChangeObserver(base::RepeatingClosure on_change) {
+  on_change_ = std::move(on_change);
+}
+
+void VelvyUpdater::NotifyChanged() {
+  if (on_change_) on_change_.Run();
+}
+
+// static
+int VelvyUpdater::CompareSemVer(const std::string& raw_a,
+                                const std::string& raw_b) {
+  auto parse = [](std::string s) {
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
+    size_t dash = s.find('-');
+    if (dash != std::string::npos) s = s.substr(0, dash);
+    auto parts = base::SplitString(s, ".", base::TRIM_WHITESPACE,
+                                   base::SPLIT_WANT_NONEMPTY);
+    std::vector<int> nums = {0, 0, 0};
+    for (size_t i = 0; i < std::min<size_t>(parts.size(), 3); ++i) {
+      int v = 0;
+      if (base::StringToInt(parts[i], &v)) nums[i] = v;
+    }
+    return nums;
+  };
+  auto a = parse(raw_a);
+  auto b = parse(raw_b);
+  for (size_t i = 0; i < 3; ++i) {
+    if (a[i] != b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+std::string VelvyUpdater::GetReleasePageUrl(bool prefer_dmg) const {
+  if (available_.has_value()) {
+    if (prefer_dmg && !available_->dmg_url.empty()) {
+      return available_->dmg_url;
+    }
+    if (!available_->release_url.empty()) {
+      return available_->release_url;
+    }
+  }
+  return kGitHubReleasesPage;
+}
+
+base::DictValue VelvyUpdater::BuildStateDict() const {
+  base::DictValue u;
+  u.Set("status", status_);
+  u.Set("currentVersion", GetAppBundleVersion());
+  if (!checked_at_.empty()) u.Set("checkedAt", checked_at_);
+  else u.Set("checkedAt", base::Value());
+
+  if (available_.has_value()) {
+    base::DictValue a;
+    a.Set("version", available_->version);
+    if (!available_->published_at.empty()) a.Set("publishedAt", available_->published_at);
+    else a.Set("publishedAt", base::Value());
+    a.Set("notes", available_->notes);
+    a.Set("releaseUrl", available_->release_url);
+    if (!available_->zip_url.empty()) a.Set("zipUrl", available_->zip_url);
+    else a.Set("zipUrl", base::Value());
+    if (!available_->dmg_url.empty()) a.Set("dmgUrl", available_->dmg_url);
+    else a.Set("dmgUrl", base::Value());
+    if (!available_->sha256.empty()) a.Set("sha256", available_->sha256);
+    else a.Set("sha256", base::Value());
+    if (available_->size > 0) a.Set("size", static_cast<double>(available_->size));
+    else a.Set("size", base::Value());
+    a.Set("canAutoInstall", available_->can_auto_install);
+    u.Set("available", std::move(a));
+  } else {
+    u.Set("available", base::Value());
+  }
+
+  u.Set("progress", progress_);
+  u.Set("downloadedBytes", static_cast<double>(downloaded_bytes_));
+  u.Set("totalBytes", static_cast<double>(total_bytes_));
+  if (!error_.empty()) u.Set("error", error_);
+  else u.Set("error", base::Value());
+
+  std::string reason;
+  const bool can_replace = CanSelfReplaceAppBundle(&reason);
+  u.Set("canSelfReplace", can_replace);
+  base::FilePath bundle = GetAppBundlePath();
+  if (!bundle.empty()) u.Set("installTargetPath", bundle.value());
+  else u.Set("installTargetPath", base::Value());
+  if (!reason.empty()) u.Set("fallbackReason", reason);
+  else u.Set("fallbackReason", base::Value());
+  return u;
+}
+
+void VelvyUpdater::CheckForUpdates(
+    network::mojom::URLLoaderFactory* loader_factory,
+    base::OnceCallback<void(base::DictValue)> callback) {
+  if (!loader_factory) {
+    status_ = "error";
+    error_ = "Network loader unavailable.";
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+  status_ = "checking";
+  error_.clear();
+  NotifyChanged();
+
+  auto req = std::make_unique<network::ResourceRequest>();
+  req->url = GURL(kLatestManifestUrl);
+  req->method = "GET";
+  req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  req->headers.SetHeader("Accept", "application/json");
+
+  manifest_loader_ = network::SimpleURLLoader::Create(
+      std::move(req), MISSING_TRAFFIC_ANNOTATION);
+  manifest_loader_->SetTimeoutDuration(base::Seconds(10));
+  manifest_loader_->DownloadToString(
+      loader_factory,
+      base::BindOnce(&VelvyUpdater::OnManifestFetched, base::Unretained(this),
+                     std::move(callback)),
+      512 * 1024);
+}
+
+void VelvyUpdater::OnManifestFetched(
+    base::OnceCallback<void(base::DictValue)> callback,
+    std::optional<std::string> body) {
+  manifest_loader_.reset();
+  checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
+
+  if (!body.has_value() || body->empty()) {
+    status_ = "up-to-date";
+    available_.reset();
+    error_.clear();
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  auto parsed = base::JSONReader::ReadDict(
+      *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!parsed.has_value()) {
+    status_ = "error";
+    error_ = "Invalid update manifest returned from GitHub Releases.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  const std::string* ver = parsed->FindString("version");
+  if (!ver || ver->empty()) {
+    status_ = "up-to-date";
+    available_.reset();
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  const std::string cur = GetAppBundleVersion();
+  if (CompareSemVer(*ver, cur) > 0) {
+    AvailableRelease rel;
+    rel.version = *ver;
+    if (const auto* s = parsed->FindString("publishedAt")) rel.published_at = *s;
+    if (const auto* s = parsed->FindString("notes")) rel.notes = *s;
+    if (const auto* s = parsed->FindString("releaseUrl")) {
+      rel.release_url = *s;
+    } else {
+      rel.release_url = kGitHubReleasesPage;
+    }
+    if (const auto* s = parsed->FindString("zipUrl");
+        s && IsTrustedReleaseDownloadUrl(*s)) {
+      rel.zip_url = *s;
+    }
+    if (const auto* s = parsed->FindString("dmgUrl");
+        s && IsTrustedReleaseDownloadUrl(*s)) {
+      rel.dmg_url = *s;
+    }
+    if (const auto* s = parsed->FindString("sha256")) {
+      rel.sha256 = base::ToLowerASCII(*s);
+    }
+    if (auto sz = parsed->FindDouble("size"); sz.has_value()) {
+      rel.size = static_cast<int64_t>(*sz);
+    }
+    rel.can_auto_install = !rel.zip_url.empty() && rel.sha256.size() == 64;
+    available_ = std::move(rel);
+    status_ = "available";
+    error_.clear();
+  } else {
+    available_.reset();
+    status_ = "up-to-date";
+    error_.clear();
+  }
+
+  NotifyChanged();
+  if (callback) std::move(callback).Run(BuildStateDict());
+}
+
+void VelvyUpdater::DownloadUpdate(
+    network::mojom::URLLoaderFactory* loader_factory,
+    base::OnceCallback<void(base::DictValue)> callback) {
+  if (!loader_factory || !available_.has_value() ||
+      available_->zip_url.empty()) {
+    status_ = "error";
+    error_ = "No downloadable release archive available.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  status_ = "downloading";
+  progress_ = 0;
+  downloaded_bytes_ = 0;
+  total_bytes_ = available_->size;
+  error_.clear();
+  NotifyChanged();
+
+  base::FilePath temp_dir;
+  base::GetTempDir(&temp_dir);
+  base::FilePath dest =
+      temp_dir.Append("velvy-update-" + available_->version + ".zip");
+  base::DeleteFile(dest);
+
+  auto req = std::make_unique<network::ResourceRequest>();
+  req->url = GURL(available_->zip_url);
+  req->method = "GET";
+  req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+
+  download_loader_ = network::SimpleURLLoader::Create(
+      std::move(req), MISSING_TRAFFIC_ANNOTATION);
+  download_loader_->SetOnDownloadProgressCallback(
+      base::BindRepeating(&VelvyUpdater::OnDownloadProgress,
+                          base::Unretained(this)));
+  download_loader_->DownloadToFile(
+      loader_factory,
+      base::BindOnce(&VelvyUpdater::OnDownloadComplete, base::Unretained(this),
+                     std::move(callback)),
+      dest);
+}
+
+void VelvyUpdater::OnDownloadProgress(uint64_t current) {
+  downloaded_bytes_ = static_cast<int64_t>(current);
+  if (total_bytes_ > 0) {
+    progress_ = std::clamp(
+        static_cast<int>((downloaded_bytes_ * 100) / total_bytes_), 0, 99);
+  }
+  NotifyChanged();
+}
+
+void VelvyUpdater::OnDownloadComplete(
+    base::OnceCallback<void(base::DictValue)> callback,
+    base::FilePath path) {
+  download_loader_.reset();
+  if (path.empty() || !base::PathExists(path)) {
+    status_ = "error";
+    error_ = "Update download failed.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  status_ = "verifying";
+  progress_ = 100;
+  NotifyChanged();
+
+  if (available_.has_value() && !available_->sha256.empty()) {
+    std::string bytes;
+    if (!base::ReadFileToString(path, &bytes)) {
+      base::DeleteFile(path);
+      status_ = "error";
+      error_ = "Unable to read downloaded archive for SHA-256 verification.";
+      NotifyChanged();
+      if (callback) std::move(callback).Run(BuildStateDict());
+      return;
+    }
+    auto digest = crypto::hash::Sha256(bytes);
+    std::string hex = base::ToLowerASCII(base::HexEncode(digest));
+    if (hex != available_->sha256) {
+      base::DeleteFile(path);
+      status_ = "error";
+      error_ = "SHA-256 checksum mismatch — download rejected for security.";
+      NotifyChanged();
+      if (callback) std::move(callback).Run(BuildStateDict());
+      return;
+    }
+  }
+
+  downloaded_zip_path_ = path;
+  status_ = "ready";
+  error_.clear();
+  NotifyChanged();
+  if (callback) std::move(callback).Run(BuildStateDict());
+}
+
+base::DictValue VelvyUpdater::CancelDownload() {
+  download_loader_.reset();
+  if (!downloaded_zip_path_.empty()) {
+    base::DeleteFile(downloaded_zip_path_);
+    downloaded_zip_path_.clear();
+  }
+  status_ = available_.has_value() ? "available" : "idle";
+  progress_ = 0;
+  downloaded_bytes_ = 0;
+  error_.clear();
+  NotifyChanged();
+  return BuildStateDict();
+}
+
+base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
+  base::DictValue res;
+  std::string reason;
+  if (!CanSelfReplaceAppBundle(&reason)) {
+    res.Set("ok", false);
+    res.Set("error", reason);
+    return res;
+  }
+  if (downloaded_zip_path_.empty() || !base::PathExists(downloaded_zip_path_)) {
+    res.Set("ok", false);
+    res.Set("error", "No verified update archive ready to install.");
+    return res;
+  }
+  status_ = "installing";
+  NotifyChanged();
+
+  std::string err;
+  if (!SpawnSelfUpdateHelper(downloaded_zip_path_, GetAppBundlePath(), &err)) {
+    status_ = "error";
+    error_ = err;
+    NotifyChanged();
+    res.Set("ok", false);
+    res.Set("error", err);
+    return res;
+  }
+  res.Set("ok", true);
+  return res;
+}
+
+base::ListValue VelvyUpdater::BuildTechStackItems() const {
+  base::ListValue items;
+  const std::string chrome_ver(version_info::GetVersionNumber());
+  auto add = [&](const char* id, const char* name, const char* cat,
+                 const char* desc, const std::string& cur,
+                 const std::string& latest, const std::string& st) {
+    base::DictValue d;
+    d.Set("id", id);
+    d.Set("name", name);
+    d.Set("category", cat);
+    d.Set("description", desc);
+    d.Set("currentVersion", cur);
+    if (!latest.empty()) d.Set("latestVersion", latest);
+    d.Set("status", st);
+    items.Append(std::move(d));
+  };
+  add("chromium", "Chromium Engine", "runtime",
+      "Native Apple Silicon arm64 Chromium browser host", chrome_ver,
+      latest_chromium_version_.empty() ? chrome_ver : latest_chromium_version_,
+      tech_chromium_status_);
+  add("velvy", "Velvy Browser", "runtime",
+      "Dual-Host Shared UI macOS Apple Silicon Browser", GetAppBundleVersion(),
+      available_.has_value() ? available_->version : GetAppBundleVersion(),
+      available_.has_value() ? "update-available" : "latest");
+  add("react", "React", "ui", "Shared Velvy Shell & Overlay UI", "19.2.5",
+      "19.2.5", "latest");
+  add("tailwind", "Tailwind CSS", "ui", "Design tokens & Dark/Light theme",
+      "4.2.2", "4.2.2", "latest");
+  add("vite", "Vite", "toolchain", "Shared WebUI bundler", "8.4.2", "8.4.2",
+      "latest");
+  return items;
+}
+
+void VelvyUpdater::CheckTechStackUpdates(
+    network::mojom::URLLoaderFactory* loader_factory,
+    base::OnceCallback<void(base::DictValue)> callback) {
+  base::OnceClosure reply = base::BindOnce(
+      [](VelvyUpdater* self, base::OnceCallback<void(base::DictValue)> cb) {
+        self->tech_stack_checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
+        base::DictValue res;
+        res.Set("checkedAt", self->tech_stack_checked_at_);
+        auto items = self->BuildTechStackItems();
+        int updates = 0;
+        for (const auto& it : items) {
+          if (it.is_dict() && it.GetDict().FindString("status") &&
+              *it.GetDict().FindString("status") == "update-available") {
+            ++updates;
+          }
+        }
+        res.Set("items", std::move(items));
+        res.Set("updatesCount", updates);
+        res.Set("errorsCount", 0);
+        self->NotifyChanged();
+        if (cb) std::move(cb).Run(std::move(res));
+      },
+      base::Unretained(this), std::move(callback));
+
+  if (!loader_factory) {
+    tech_chromium_status_ = "latest";
+    std::move(reply).Run();
+    return;
+  }
+
+  auto req = std::make_unique<network::ResourceRequest>();
+  req->url = GURL(kChromiumVersionApiUrl);
+  req->method = "GET";
+  req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+
+  tech_loader_ = network::SimpleURLLoader::Create(
+      std::move(req), MISSING_TRAFFIC_ANNOTATION);
+  tech_loader_->SetTimeoutDuration(base::Seconds(8));
+  tech_loader_->DownloadToString(
+      loader_factory,
+      base::BindOnce(
+          [](VelvyUpdater* self, base::OnceClosure done,
+             std::optional<std::string> body) {
+            self->tech_loader_.reset();
+            self->tech_chromium_status_ = "latest";
+            if (body.has_value()) {
+              if (auto parsed = base::JSONReader::ReadDict(
+                      *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+                  parsed.has_value()) {
+                if (const auto* vers = parsed->FindList("versions");
+                    vers && !vers->empty() && (*vers)[0].is_dict()) {
+                  if (const auto* v = (*vers)[0].GetDict().FindString("version")) {
+                    self->latest_chromium_version_ = *v;
+                    std::string cur(version_info::GetVersionNumber());
+                    if (CompareSemVer(*v, cur) > 0) {
+                      self->tech_chromium_status_ = "update-available";
+                    }
+                  }
+                }
+              }
+            }
+            std::move(done).Run();
+          },
+          base::Unretained(this), std::move(reply)),
+      128 * 1024);
+}
+
+}  // namespace velvy

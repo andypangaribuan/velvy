@@ -74,6 +74,7 @@ export const IPC = {
   SAVE_FAVORITE: 'velvy:save-favorite',
   DELETE_FAVORITE: 'velvy:delete-favorite',
   REORDER_FAVORITES: 'velvy:reorder-favorites',
+  TOGGLE_FAVORITES_SECTION: 'velvy:toggle-favorites-section',
   OPEN_PINNED: 'velvy:open-pinned',
   DELETE_PINNED: 'velvy:delete-pinned',
   REORDER_PINNED_ITEMS: 'velvy:reorder-pinned-items',

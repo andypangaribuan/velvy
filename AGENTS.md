@@ -1,12 +1,37 @@
 # AGENTS.md — Velvy Browser
 
 > **IMPORTANT FOR AI AGENTS:** Before making architectural changes or implementing new features in this repository, read all categorized documentation files located in the `./md/` directory:
-> - [`./md/architecture.md`](./md/architecture.md) — 3+1 layer `BaseWindow` + `WebContentsView` architecture, layout/Z-order, IPC, security isolation, isolated worlds.
+> - [`./md/chromium-sync.md`](./md/chromium-sync.md) — **MANDATORY Dual-Host Sync Ledger** (tracks every `electron/` backend change that must be ported into `chromium/` before building the Chromium release).
+> - [`./md/architecture.md`](./md/architecture.md) — 3+1 layer `BaseWindow` + `WebContentsView` architecture, Shared UI + Dual Host (`electron/` + `chromium/`), layout/Z-order, IPC, security isolation, isolated worlds.
 > - [`./md/technology.md`](./md/technology.md) — Technology stack, exact versions, Electron 45 API notes, standalone packaging.
 > - [`./md/design.md`](./md/design.md) — Arc/Zen-inspired macOS UI/UX, Dark/Light/System themes, selectable App Icons, minimal Home screen, Glance, Split View, shortcuts.
 > - [`./md/extensions.md`](./md/extensions.md) — Chrome Extension support (`electron-chrome-extensions`, `electron-chrome-web-store`, `<browser-action-list>`, Ad Blocker handoff).
 > - [`./md/internal-apps.md`](./md/internal-apps.md) — `code-server` IDE Mode, `sftpgo` downloads, TLS pinning, Basic Auth, Ad Blocker, Local Password Vault, Space Routing, PNA/permissions, `config.json`.
 > - [`./md/development.md`](./md/development.md) — Commands, TypeScript 7 / Vite 8 build setup, macOS Apple Silicon `.app` packaging, verification & E2E testing runbook.
+
+---
+
+## Dual-Host Architecture & Sync Policy (MANDATORY)
+
+Velvy uses a **Shared UI + Dual Host** architecture so you can iterate fast in Electron (~100ms Vite HMR) while releasing a native **Chromium-compiled** macOS `arm64` browser (giving 100% reliable Google Sign-In, native Chrome Web Store, and Widevine DRM):
+
+1. **Single Shared UI (`src/shared/` + `src/renderer/`) — NEVER Duplicate UI:**
+   - All React + Tailwind UI (`src/renderer/`) talks to the browser engine strictly via `window.velvy` (`VelvyApi` in `src/shared/velvy-api.ts`) and **never** imports from `electron/` or `chromium/`.
+   - Any UI-only change in `src/renderer/` automatically applies to **both** Electron and Chromium with zero syncing needed.
+2. **Electron Host (`electron/`) — Fast Daily Development:**
+   - All Electron Main Process (`electron/main/`), preload (`electron/preload/ui-preload.ts`), Vite (`electron/electron.vite.config.ts`), and `electron-builder` (`electron/electron-builder.yml`) configs live under `electron/`.
+   - `./.taskfile run` (and `npm run dev`) runs the fast Electron dev environment.
+3. **Chromium Host (`chromium/`) — Production Release Build:**
+   - Hosts the Chromium WebUI bridge (`chromium/bridge/velvy-chromium-bridge.ts`), C++ host integration (`chromium/src/velvy/`), ordered Chromium patches (`chromium/patches/`), Apple Silicon `args.gn`, and fetch/build/parity scripts (`chromium/scripts/`).
+   - The large upstream Chromium git checkout lives **outside** this repo at `~/ark/velvy-chromium` (`VELVY_CHROMIUM_ROOT`), using `~/depot_tools`.
+4. **Mandatory Sync Logging Rule (NEVER Skip):**
+   - Whenever you implement or modify **any backend/engine behavior, `config.json` field, or `VelvyApi` / `IPC` channel** inside `electron/` or `src/shared/`:
+     1. If `src/shared/velvy-api.ts` or `src/shared/ipc.ts` changed, update **both** `electron/preload/ui-preload.ts` and `chromium/bridge/velvy-chromium-bridge.ts` in the same task so `npm run chromium:status` passes with 100% bridge parity.
+     2. Append a concise, dated `- [ ]` entry under **Section 3 (Incremental Electron Change Log)** in [`./md/chromium-sync.md`](./md/chromium-sync.md) describing the exact files and backend behavior added/changed.
+   - Whenever the user asks to **sync all progress from `electron/` into `chromium/`**:
+     1. Read [`./md/chromium-sync.md`](./md/chromium-sync.md) completely (both Section 2 and Section 3).
+     2. Port every unchecked `- [ ]` item faithfully into `chromium/src/velvy/`, `chromium/bridge/`, and `chromium/patches/` (missing zero items).
+     3. Flip each completed item in `md/chromium-sync.md` from `- [ ]` to `- [x]`, and verify `npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status`.
 
 ---
 
@@ -28,16 +53,22 @@
 # Inspect exact live versions of Electron, Chromium, V8, React, Tailwind, Vite, TS, etc.
 ./tech-stack.sh
 
-# Run Velvy in development mode with Vite HMR
+# Run Velvy in fast Electron development mode with Vite HMR
 npm run dev
 
-# Typecheck (TypeScript 7) & production build (electron-vite 6 / Vite 8)
+# Typecheck (TypeScript 7), Electron build & Chromium WebUI bundle build
 npm run typecheck
 npm run build
+npm run build:ui:chromium
+npm run chromium:status
 
-# Package standalone macOS Apple Silicon Velvy.app (no host Node.js required)
+# Package standalone macOS Apple Silicon Velvy.app (Electron fallback)
 npm run package:dir   # -> release/mac-arm64/Velvy.app
 npm run package:mac   # -> release/mac-arm64/Velvy.app + release/Velvy-<ver>-arm64.dmg
+
+# Chromium host release build (with interactive sync guard via ./.taskfile build)
+npm run chromium:fetch
+./.taskfile build
 ```
 
 ---
@@ -48,31 +79,41 @@ npm run package:mac   # -> release/mac-arm64/Velvy.app + release/Velvy-<ver>-arm
 velvy/
 ├── AGENTS.md                   # Always-on project rule & entry point for AI agents
 ├── README.md                   # User overview & quick start
-├── .taskfile                   # Personal task runner (check / run / build)
+├── .taskfile                   # Personal task runner (check / run / build / build-electron)
 ├── tech-stack.sh               # Executable script showing all technologies & exact versions
 ├── .agents/skills/             # Portable Antigravity workspace skills (verification, themes/icons)
 ├── md/                         # Categorized project documentation (READ THESE FIRST!)
+│   ├── chromium-sync.md        # Dual-host Electron -> Chromium backend sync ledger (MANDATORY)
 │   ├── architecture.md
 │   ├── design.md
 │   ├── development.md
 │   ├── extensions.md
 │   ├── internal-apps.md
 │   └── technology.md
-├── electron.vite.config.ts     # Main / Preload / Renderer Vite 8 build + production CSP plugin
-├── electron-builder.yml        # macOS arm64 standalone packaging & asarUnpack rules
 ├── tsconfig.json               # TypeScript 7 strict config (no baseUrl; relative paths)
 ├── resources/
 │   ├── icon.icns               # Default native macOS Retina app icon (Warm Sunset)
 │   └── icons/*.png             # 512px Dock icon PNGs (warm-sunset, velvet-ribbon, luminous-glass)
-└── src/
-    ├── shared/                 # Shared types, IPC channels, layout math, shortcuts, tab-order, URL helpers
-    ├── preload/ui-preload.ts   # Sandboxed contextBridge + <browser-action-list> injection
-    ├── main/                   # Electron Main Process managers & BrowserController
-    └── renderer/
-        ├── shared/             # Tailwind v4 Dark/Light styles, 160px icons/*.png, env.d.ts, useSnapshot
-        ├── shell/              # Layer 1: Arc sidebar, Spaces, Favorites, Downloads, Welcome
-        └── overlay/            # Layer 3: Command Bar, Find, Tab Switcher, Glance chrome, Extensions,
-                                #          Security/Permission/Password modals, Workspace modals, Settings
+├── src/                        # SINGLE SHARED UI & CONTRACT (never duplicated!)
+│   ├── shared/                 # VelvyApi contract, types, IPC channels, layout math, shortcuts, URL/DNS
+│   └── renderer/
+│       ├── shared/             # Tailwind v4 Dark/Light styles, 160px icons/*.png, env.d.ts, useSnapshot
+│       ├── shell/              # Layer 1: Arc sidebar, Spaces, Favorites, Pinned, Downloads, Welcome
+│       └── overlay/            # Layer 3: Command Bar, Find, Tab Switcher, Glance chrome, Extensions,
+│                               #          Security/Permission/Password modals, Workspace modals, Settings
+├── electron/                   # ELECTRON HOST (fast daily dev + HMR + Electron fallback packaging)
+│   ├── electron.vite.config.ts # Main / Preload / Renderer Vite 8 build + production CSP plugin
+│   ├── electron-builder.yml    # macOS arm64 standalone packaging & asarUnpack rules
+│   ├── main/                   # Electron Main Process managers & BrowserController
+│   └── preload/ui-preload.ts   # Sandboxed contextBridge implementing VelvyApi + <browser-action-list>
+└── chromium/                   # CHROMIUM HOST (direct Chromium arm64 fork for Google Sign-In & full parity)
+    ├── CHROMIUM_VERSION        # Pinned upstream Chromium release tag
+    ├── args.gn                 # Apple Silicon arm64 GN build flags
+    ├── vite.chromium-ui.config.mts # Builds shared src/renderer + Chromium bridge -> out/chromium-ui/
+    ├── bridge/                 # velvy-chromium-bridge.ts implementing VelvyApi via chrome.send
+    ├── src/velvy/              # Native Chromium C++ WebUI handler & browser host integration
+    ├── patches/                # Ordered patch queue applied on upstream Chromium src
+    └── scripts/                # env.sh, fetch-chromium.sh, build-chromium.sh, check-sync-status.mjs
 ```
 
 ---
@@ -95,7 +136,7 @@ velvy/
    - `BaseWindow` uses `backgroundColor: '#00000000'` with `vibrancy: 'under-window'` (never set an opaque `win.setBackgroundColor` that blocks translucency), and `ShellApp` returns `null` until `snapshot` loads so Light Mode never flashes dark on boot.
    - Light Mode surfaces in `src/renderer/shared/styles.css` (`--velvy-surface-glass: #ffffff`, `--velvy-sidebar: #eef1f7`, `--velvy-sidebar-solid: #f3f5fa`) **must remain solid opaque** to prevent Chromium subpixel text fringing on transparent `WebContentsView`s.
    - Solid primary CTAs (`bg-indigo-600`, `bg-emerald-700`) and `[role="switch"] > span` must keep pure white ink overrides in Light Mode.
-4. **Minimal macOS Menu + `before-input-event` Shortcut Routing** — Never add global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, or `Cmd+K` accelerators to the Electron `Menu`. Route all shortcuts through `src/main/shortcut-manager.ts` so `code-server` IDE Mode passes editor keys untouched while `Cmd+Opt+<key>` chords control Velvy.
+4. **Minimal macOS Menu + `before-input-event` Shortcut Routing** — Never add global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, or `Cmd+K` accelerators to the Electron `Menu`. Route all shortcuts through `electron/main/shortcut-manager.ts` so `code-server` IDE Mode passes editor keys untouched while `Cmd+Opt+<key>` chords control Velvy.
 5. **Strict Web Navigation, IPC & Permission Boundaries** —
    - Every web-initiated target (`setWindowOpenHandler`, page/Glance context menus, child popups via `did-create-window`) must pass `isAllowedWebOriginTarget(targetUrl, openerUrl)` in `src/shared/url.ts`. *(Note: WHATWG `new URL('chrome-extension://...').origin` is `"null"`, so compare `.host` + `/^[a-p]{32}$/`.)*
    - All `ipcMain.handle` calls must enforce BOTH `windowManager.getControllerForUiWebContents(event.sender)` (routing to the exact owning window) AND `event.senderFrame === event.sender.mainFrame`.
@@ -104,12 +145,12 @@ velvy/
    - `"Allow Once"` is strictly one-shot; `openExternal` prompts always show exact `targetUrl` + `externalScheme`, never coalesce distinct targets, and never persist blanket `allow-always`.
 6. **Keychain, Isolated Worlds & Electron 45 APIs** —
    - Always use async `safeStorage` APIs (`isAsyncEncryptionAvailable`, `encryptStringAsync`, `decryptStringAsync`) on demand only — **never** unlock Keychain at startup.
-   - Isolated worlds: `991` for password detection/capture/autofill (`src/main/password-autofill.ts`, with in-world `window.location.host` + `https:` TOCTOU verification), `992` for visual element picker (`src/main/element-picker.ts`), and `993` for the non-interactive closed Shadow DOM link hover URL preview pill (`src/main/link-preview.ts`, `textContent` only).
+   - Isolated worlds: `991` for password detection/capture/autofill (`electron/main/password-autofill.ts`, with in-world `window.location.host` + `https:` TOCTOU verification), `992` for visual element picker (`electron/main/element-picker.ts`), and `993` for the non-interactive closed Shadow DOM link hover URL preview pill (`electron/main/link-preview.ts`, `textContent` only).
    - Electron 45 `clipboard` is async W3C-aligned (`await clipboard.write([new ClipboardItem(...)])`, `await clipboard.readText()`); password copies attach macOS `org.nspasteboard.ConcealedType`/`TransientType` and auto-clear after 30s.
 7. **WebContents Teardown, Focus & Extension Packaging** —
    - Cache `webContentsId` and maintain `wcToTabIdWeak` in `BrowserController` so destroyed `WebContents` never crash reading `wc.id`; **always delete from BOTH `webContentsToTabId` and `wcToTabIdWeak`** on `sleepTab`, `closeTab`, stale-view replacement, and `destroyed` so `sleepTab` never triggers `extensionManager.removeTab` → `closeTab`.
    - Preserve the `window-added` `WeakSet` guard in `ExtensionManager` (prevents upstream `electron-chrome-extensions` `BaseWindow` listener leaks), load extensions with `allowFileAccess: false`, and validate IDs with `/^[a-p]{32}$/` + `resolveSafeChildPath`.
-   - `electron-builder.yml` must keep `resources/icons/**/*` in `files` and `node_modules/electron-chrome-extensions/dist/**/*` + `node_modules/electron-chrome-web-store/dist/**/*` in `asarUnpack`; `electron.vite.config.ts` must externalize both in `main` and keep `isolatedEntries: true` + `externalizeDeps: false` in `preload`.
+   - `electron/electron-builder.yml` must keep `resources/icons/**/*` in `files` and `node_modules/electron-chrome-extensions/dist/**/*` + `node_modules/electron-chrome-web-store/dist/**/*` in `asarUnpack`; `electron/electron.vite.config.ts` must externalize both in `main` and keep `isolatedEntries: true` + `externalizeDeps: false` in `preload`.
    - When Built-in Ad Blocker is disabled, detach `ses.webRequest.onBeforeRequest(null)` so Chrome Web Store blockers (`uBlock Origin`, etc.) have full control.
 8. **Single Source of Truth Config (`~/.config/velvy/config.json`) & TypeScript 7** —
    - All config writes go through `ConfigStore.update()` using atomic write-to-temp + rename (`0o600`). Never store plaintext passwords in `config.json`.

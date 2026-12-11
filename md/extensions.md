@@ -6,7 +6,7 @@ Velvy supports installing and running Chrome extensions using **`electron-chrome
 
 ## 1. How Extensions Are Installed & Stored
 
-Extensions are managed via [`src/main/extension-manager.ts`](../src/main/extension-manager.ts) and stored under `~/.config/velvy/extensions/`:
+Extensions are managed via [`electron/main/extension-manager.ts`](../electron/main/extension-manager.ts) and stored under `~/.config/velvy/extensions/`:
 
 1. **Direct from Chrome Web Store**:
    - Click **Extensions (`⌘⌥E`) → Open Chrome Web Store** (or open `https://chromewebstore.google.com/`).
@@ -35,7 +35,7 @@ Extensions are managed via [`src/main/extension-manager.ts`](../src/main/extensi
 
 ## 3. Toolbar Icons, Popups, Context Menus & Ad Blocker Handoff
 
-- **Toolbar Icons**: [`src/preload/ui-preload.ts`](../src/preload/ui-preload.ts) calls `injectBrowserAction()` from `electron-chrome-extensions/browser-action`, exposing `<browser-action-list>` inside `shellView`.
+- **Toolbar Icons**: [`electron/preload/ui-preload.ts`](../electron/preload/ui-preload.ts) calls `injectBrowserAction()` from `electron-chrome-extensions/browser-action`, exposing `<browser-action-list>` inside `shellView`.
 - **`crx://` Icon Protocol**: `ExtensionManager.registerShellCRXProtocol()` registers `ElectronChromeExtensions.handleCRXProtocol(session.defaultSession)` so extension icons render in the sidebar.
 - **Space Switch Remount**: `<browser-action-list>` in `src/renderer/shell/App.tsx` carries `key={snapshot.activePartition}` so switching Spaces cleanly rebinds to the active partition.
 - **Action Popups & Context Menus**: Clicking an extension button opens its `chrome.action` popup anchored to the icon; page and Glance right-click menus append `extensionManager.getContextMenuItems()`.
@@ -48,8 +48,8 @@ Extensions are managed via [`src/main/extension-manager.ts`](../src/main/extensi
 Both `electron-chrome-extensions` and `electron-chrome-web-store` register preload scripts inside `node_modules/.../dist/`. When packaged into an ASAR archive by `electron-builder`, Electron cannot load preload scripts from inside `.asar` unless unpacked.
 
 Always preserve these settings:
-- **[`electron.vite.config.ts`](../electron.vite.config.ts)**: `main.build.externalizeDeps.include` includes `electron-chrome-extensions` and `electron-chrome-web-store`; `preload.build` sets `externalizeDeps: false` and `isolatedEntries: true`.
-- **[`electron-builder.yml`](../electron-builder.yml)**: `asarUnpack` includes `node_modules/electron-chrome-extensions/dist/**/*` and `node_modules/electron-chrome-web-store/dist/**/*`.
+- **[`electron/electron.vite.config.ts`](../electron/electron.vite.config.ts)**: `main.build.externalizeDeps.include` includes `electron-chrome-extensions` and `electron-chrome-web-store`; `preload.build` sets `externalizeDeps: false` and `isolatedEntries: true`.
+- **[`electron/electron-builder.yml`](../electron/electron-builder.yml)**: `asarUnpack` includes `node_modules/electron-chrome-extensions/dist/**/*` and `node_modules/electron-chrome-web-store/dist/**/*`.
 
 ---
 

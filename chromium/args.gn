@@ -1,0 +1,23 @@
+# Velvy Chromium macOS Apple Silicon (arm64) GN Build Arguments
+# Tuned for Apple M2 Max / 32 GB RAM: fast linking, low disk overhead, full codecs & extensions.
+
+target_os = "mac"
+target_cpu = "arm64"
+
+is_debug = false
+is_component_build = false
+is_official_build = false
+dcheck_always_on = false
+
+# Strip heavy DWARF debug symbols to keep RAM & disk usage fast and light
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+
+# Browser media & standards parity (H.264/AAC/HEVC, Widevine DRM hook)
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+enable_widevine = true
+
+# Skip PGO training phase for local/CI builds
+chrome_pgo_phase = 0

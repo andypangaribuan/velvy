@@ -18,15 +18,19 @@ npm install
 
 | Command | Description |
 | :--- | :--- |
-| `npm run dev` | Launches Velvy in development mode with Vite 8 HMR for Shell & Overlay views. |
-| `npm run typecheck` | Runs TypeScript 7 (`tsc --noEmit`) strict typechecking across Main, Preload, Shared, and Renderers. |
-| `npm run build` | Builds production bundles into `out/main/`, `out/preload/`, and `out/renderer/`. |
-| `npm run package:dir` | Builds standalone macOS arm64 app bundle at `release/mac-arm64/Velvy.app`. |
-| `npm run package:mac` | Builds `release/mac-arm64/Velvy.app`, `release/Velvy-<ver>-arm64.dmg`, and `release/Velvy-<ver>-arm64.zip`. |
+| `npm run dev` | Launches Velvy in Electron development mode with Vite 8 HMR for Shell & Overlay views. |
+| `npm run typecheck` | Runs TypeScript 7 (`tsc --noEmit`) strict typechecking across Shared, Renderers, Electron, and Chromium bridge. |
+| `npm run build` | Builds Electron production bundles into `out/main/`, `out/preload/`, and `out/renderer/`. |
+| `npm run build:ui:chromium` | Builds the shared React UI + Chromium `VelvyApi` bridge into `out/chromium-ui/`. |
+| `npm run chromium:status` | Checks Electron ↔ Chromium `VelvyApi` bridge parity and lists pending items in `md/chromium-sync.md`. |
+| `npm run chromium:fetch` | Fetches the pinned upstream Chromium checkout once into `~/ark/velvy-chromium` (outside `velvy/`). |
+| `npm run chromium:build` | Compiles Velvy Chromium (`arm64`) and packages `.dmg`, `.zip`, `latest.json`, and `SHA256SUMS.txt`. |
+| `npm run package:dir` | Builds standalone Electron macOS arm64 app bundle at `release/mac-arm64/Velvy.app`. |
+| `npm run package:mac` | Builds Electron `release/mac-arm64/Velvy.app`, `release/Velvy-<ver>-arm64.dmg`, and `release/Velvy-<ver>-arm64.zip`. |
 | `npm run release:manifest` | Generates `release/latest.json` and `release/SHA256SUMS.txt` with SHA-256 digests for GitHub Releases. |
-| `npm run package:release` | Runs `package:mac` + `release:manifest` (full set of GitHub Release assets). |
+| `npm run package:release` | Runs Electron `package:mac` + `release:manifest` (full set of GitHub Release assets). |
 | `npm run tech` | Alias for `./tech-stack.sh`. |
-| `./.taskfile check \| run \| build` | Interactive/CLI task wrapper for typecheck, dev run, or `.dmg` build. |
+| `./.taskfile check \| run \| build \| build-electron` | Interactive/CLI task wrapper (sync check + Chromium release on `build`, Electron fallback on `build-electron`). |
 
 ---
 
@@ -39,7 +43,7 @@ cp -R release/mac-arm64/Velvy.app /Applications/
 
 You can then launch **Velvy** from Spotlight or `/Applications/Velvy.app` with zero Node.js or terminal dependencies.
 
-> **Personal Ad-Hoc Signing Note:** `electron-builder.yml` sets `identity: null` (`CFBundleIdentifier: studio.supervise.velvy`) for local personal builds without a paid Apple Developer certificate. If macOS Gatekeeper warns after copying or downloading a build, strip the quarantine attribute once:
+> **Personal Ad-Hoc Signing Note:** `electron/electron-builder.yml` sets `identity: null` (`CFBundleIdentifier: studio.supervise.velvy`) for local personal builds without a paid Apple Developer certificate. If macOS Gatekeeper warns after copying or downloading a build, strip the quarantine attribute once:
 > ```bash
 > xattr -cr /Applications/Velvy.app
 > ```
@@ -48,7 +52,7 @@ You can then launch **Velvy** from Spotlight or `/Applications/Velvy.app` with z
 
 Velvy checks `https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json` for updates (and falls back cleanly to the GitHub Releases API if `latest.json` is absent). To build and publish a new version locally:
 
-1. Run `./.taskfile build` — it displays the latest GitHub release, suggests the next version, prompts for your target version and optional release notes, syncs `package.json` / `package-lock.json`, runs typecheck + full macOS `arm64` packaging, verifies SHA-256 checksums, and stages all 4 upload-ready files into `.github-release/` (gitignored):
+1. Run `./.taskfile build` (Chromium release with interactive sync prompt) or `./.taskfile build-electron` (Electron fallback) — it displays the latest GitHub release, suggests the next version, prompts for your target version and optional release notes, syncs `package.json` / `package-lock.json`, runs typecheck + full macOS `arm64` packaging, verifies SHA-256 checksums, and stages all 4 upload-ready files into `.github-release/` (gitignored):
    - `Velvy-<ver>-arm64.dmg`
    - `Velvy-<ver>-arm64.zip`
    - `latest.json`
@@ -62,9 +66,9 @@ In-app updates verify SHA-256 (`timingSafeEqual`), extract via `/usr/bin/ditto`,
 ## 4. Build System Notes (TypeScript 7 + Vite 8 + electron-vite 6)
 
 - **TypeScript 7**: `baseUrl` is removed in TS 7; path aliases in [`tsconfig.json`](../tsconfig.json) use relative targets (`"@shared/*": ["./src/shared/*"]`).
-- **Sandboxed Preload Bundling**: [`electron.vite.config.ts`](../electron.vite.config.ts) sets `preload.build.externalizeDeps = false` and `isolatedEntries = true` so `out/preload/ui.js` emits as a single self-contained CommonJS bundle compatible with Electron `sandbox: true`.
-- **Main Process Externals & ASAR Unpack**: `electron-chrome-extensions` and `electron-chrome-web-store` stay externalized in `main` and unpacked via `asarUnpack` in [`electron-builder.yml`](../electron-builder.yml) so their runtime preload paths resolve inside packaged `Velvy.app`. `resources/icons/**/*` must remain in `electron-builder.yml` `files` so all 3 selectable Dock icons work in production.
-- **Production UI CSP**: `productionUiCspPlugin()` in `electron.vite.config.ts` injects a strict CSP `<meta>` tag during `npm run build` (disabled during `npm run dev` for Vite HMR).
+- **Sandboxed Preload Bundling**: [`electron/electron.vite.config.ts`](../electron/electron.vite.config.ts) sets `preload.build.externalizeDeps = false` and `isolatedEntries = true` so `out/preload/ui.js` emits as a single self-contained CommonJS bundle compatible with Electron `sandbox: true`.
+- **Main Process Externals & ASAR Unpack**: `electron-chrome-extensions` and `electron-chrome-web-store` stay externalized in `main` and unpacked via `asarUnpack` in [`electron/electron-builder.yml`](../electron/electron-builder.yml) so their runtime preload paths resolve inside packaged `Velvy.app`. `resources/icons/**/*` must remain in `electron/electron-builder.yml` `files` so all 3 selectable Dock icons work in production.
+- **Production UI CSP**: `productionUiCspPlugin()` in `electron/electron.vite.config.ts` (and `chromium/vite.chromium-ui.config.mts`) injects a strict CSP `<meta>` tag during production builds (disabled during `npm run dev` for Vite HMR).
 
 ---
 

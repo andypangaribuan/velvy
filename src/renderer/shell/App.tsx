@@ -314,25 +314,31 @@ export const ShellApp: React.FC = () => {
     copyUrlTimerRef.current = setTimeout(() => setCopiedUrl(false), 1200);
   };
 
-  const renderFavoriteTile = (fav: FavoriteApp, idx: number): React.ReactNode => {
+  const renderFavoriteTile = (
+    fav: FavoriteApp,
+    idx: number,
+    allowDrag = true
+  ): React.ReactNode => {
     const rt = findRuntimeTabForFavorite(fav.id);
     const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
     const isMounted = Boolean(rt && !rt.isSleeping);
     const isSleeping = Boolean(rt && rt.isSleeping);
-    const isDragOver = dragItem?.kind === 'favorite' && dragOverId === fav.id && dragItem.id !== fav.id;
+    const isDragOver =
+      allowDrag && dragItem?.kind === 'favorite' && dragOverId === fav.id && dragItem.id !== fav.id;
     const isAutoSleepProtected = Boolean(snapshot.config.autoSleepFavorites && fav.preventAutoSleep);
 
     return (
       <div
         key={fav.id}
-        draggable
+        draggable={allowDrag}
         onDragStart={(e) => {
+          if (!allowDrag) return;
           e.dataTransfer.effectAllowed = 'move';
           e.dataTransfer.setData('text/plain', fav.id);
           setDragItem({ kind: 'favorite', id: fav.id });
         }}
         onDragOver={(e) => {
-          if (dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
+          if (!allowDrag || dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = 'move';
           setDragOverId(fav.id);
@@ -342,7 +348,7 @@ export const ShellApp: React.FC = () => {
           if (dragOverId === fav.id) setDragOverId(null);
         }}
         onDrop={(e) => {
-          if (dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
+          if (!allowDrag || dragItem?.kind !== 'favorite' || dragItem.id === fav.id) return;
           e.preventDefault();
           void window.velvy.reorderFavorites(activeSpace.id, dragItem.id, fav.id);
           setDragItem(null);
@@ -555,6 +561,7 @@ export const ShellApp: React.FC = () => {
 
     const rt = findRuntimeTabForPinned(item.id);
     const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
+    const isMounted = Boolean(rt && !rt.isSleeping);
     const isRenaming = renaming?.targetType === 'pinned' && renaming.id === item.id;
     const displayTitle = rt?.customTitle || item.customTitle || rt?.title || item.title;
 
@@ -592,6 +599,12 @@ export const ShellApp: React.FC = () => {
         onClick={(e) => {
           if (isRenaming) return;
           void window.velvy.openPinned(activeSpace.id, item.id, e.altKey);
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1 && !isRenaming && rt) {
+            e.preventDefault();
+            void window.velvy.closeTab(rt.id);
+          }
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -716,10 +729,22 @@ export const ShellApp: React.FC = () => {
             );
           })()}
 
-        {!isRenaming && (
+        {!isRenaming && isMounted && (
+          <span
+            data-velvy-pinned-dot={isActive ? 'active' : 'open'}
+            title={isActive ? 'Active pinned tab' : 'Open pinned tab'}
+            className={`w-1.5 h-1.5 rounded-full shrink-0 group-hover:hidden ${
+              isActive ? 'bg-emerald-400' : ''
+            }`}
+            style={isActive ? undefined : { backgroundColor: accent }}
+          />
+        )}
+
+        {!isRenaming && rt && (
           <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
-            {rt && rt.url !== item.url && (
+            {rt.url !== item.url && (
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   void window.velvy.resetPinnedTab(rt.id);
@@ -730,13 +755,29 @@ export const ShellApp: React.FC = () => {
                 <RotateCw className="w-3 h-3" />
               </button>
             )}
+            {!rt.isSleeping && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void window.velvy.sleepTab(rt.id);
+                }}
+                title="Sleep tab to free RAM"
+                aria-label="Sleep pinned tab"
+                className="p-0.5 rounded hover:bg-white/15 text-white/55 hover:text-amber-300"
+              >
+                <Moon className="w-3 h-3" />
+              </button>
+            )}
             <button
+              type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                void window.velvy.deletePinned(activeSpace.id, item.id);
+                void window.velvy.closeTab(rt.id);
               }}
-              title="Unpin"
-              className="p-0.5 rounded hover:bg-white/15 text-white/60 hover:text-rose-400"
+              title="Close Tab"
+              aria-label="Close pinned tab"
+              className="p-0.5 rounded hover:bg-white/15 text-white/55 hover:text-rose-400"
             >
               <X className="w-3 h-3" />
             </button>
@@ -1608,11 +1649,66 @@ export const ShellApp: React.FC = () => {
                 )}
 
                 {/* Favorites Grid (Arc Top Tiles — Normal windows only) */}
-                {!isPrivateWindow && activeSpace.favorites.length > 0 && (
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {activeSpace.favorites.map((fav, idx) => renderFavoriteTile(fav, idx))}
-                  </div>
-                )}
+                {!isPrivateWindow &&
+                  activeSpace.favorites.length > 0 &&
+                  (() => {
+                    const favoritesCollapsed = Boolean(activeSpace.favoritesCollapsed);
+                    const indexedFavorites = activeSpace.favorites.map((fav, idx) => ({
+                      fav,
+                      idx
+                    }));
+                    // When collapsed, hide ONLY unopened Favorites (keep both awake AND sleeping Favorites visible)
+                    const visibleFavorites = favoritesCollapsed
+                      ? indexedFavorites.filter(({ fav }) =>
+                          Boolean(findRuntimeTabForFavorite(fav.id))
+                        )
+                      : indexedFavorites;
+                    const hiddenFavoritesCount = favoritesCollapsed
+                      ? Math.max(0, indexedFavorites.length - visibleFavorites.length)
+                      : 0;
+
+                    return (
+                      <div>
+                        <div className="flex items-center justify-between px-1 mb-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void window.velvy.toggleFavoritesSection(activeSpace.id)
+                            }
+                            title={
+                              favoritesCollapsed
+                                ? `Expand Favorites${hiddenFavoritesCount > 0 ? ` (${hiddenFavoritesCount} unopened hidden)` : ''}`
+                                : 'Collapse Favorites (hide unopened tabs)'
+                            }
+                            aria-expanded={!favoritesCollapsed}
+                            aria-label={
+                              favoritesCollapsed ? 'Expand Favorites' : 'Collapse Favorites'
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] uppercase tracking-wider font-semibold text-white/40 hover:text-white/80 transition-colors rounded px-0.5 -ml-0.5 py-0.5"
+                          >
+                            {favoritesCollapsed ? (
+                              <ChevronRight className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>Favorites</span>
+                            {favoritesCollapsed && hiddenFavoritesCount > 0 && (
+                              <span className="normal-case font-mono text-[9px] px-1 rounded bg-white/[0.06] text-white/45 leading-tight tabular-nums">
+                                +{hiddenFavoritesCount}
+                              </span>
+                            )}
+                          </button>
+                        </div>
+                        {visibleFavorites.length > 0 && (
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {visibleFavorites.map(({ fav, idx }) =>
+                              renderFavoriteTile(fav, idx, !favoritesCollapsed)
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                 {/* Active Split View Control Strip */}
                 {leftTab && rightTab && (
@@ -1675,17 +1771,18 @@ export const ShellApp: React.FC = () => {
                         allPinnedTabs.push(...item.children);
                       }
                     }
-                    const awakePinnedTabs = pinnedCollapsed
+                    // When collapsed, hide ONLY unopened Pinned tabs (keep both awake AND sleeping Pinned tabs visible)
+                    const openPinnedTabs = pinnedCollapsed
                       ? allPinnedTabs.filter((entry) => {
                           const rt = findRuntimeTabForPinned(entry.id);
-                          const isAwake = Boolean(rt && !rt.isSleeping);
+                          const isOpened = Boolean(rt);
                           const isRenamingThis =
                             renaming?.targetType === 'pinned' && renaming.id === entry.id;
-                          return isAwake || isRenamingThis;
+                          return isOpened || isRenamingThis;
                         })
                       : allPinnedTabs;
                     const hiddenPinnedCount = pinnedCollapsed
-                      ? Math.max(0, allPinnedTabs.length - awakePinnedTabs.length)
+                      ? Math.max(0, allPinnedTabs.length - openPinnedTabs.length)
                       : 0;
 
                     return (
@@ -1696,8 +1793,8 @@ export const ShellApp: React.FC = () => {
                             onClick={() => void window.velvy.togglePinnedSection(activeSpace.id)}
                             title={
                               pinnedCollapsed
-                                ? `Expand Pinned tabs${hiddenPinnedCount > 0 ? ` (${hiddenPinnedCount} hidden)` : ''}`
-                                : 'Collapse Pinned tabs (show active pages only)'
+                                ? `Expand Pinned tabs${hiddenPinnedCount > 0 ? ` (${hiddenPinnedCount} unopened hidden)` : ''}`
+                                : 'Collapse Pinned tabs (hide unopened tabs)'
                             }
                             aria-expanded={!pinnedCollapsed}
                             aria-label={
@@ -1730,7 +1827,7 @@ export const ShellApp: React.FC = () => {
                         </div>
                         <div className="space-y-0.5">
                           {pinnedCollapsed
-                            ? awakePinnedTabs.map((entry) => renderPinnedItem(entry, 0, false))
+                            ? openPinnedTabs.map((entry) => renderPinnedItem(entry, 0, false))
                             : activeSpace.pinned.map((item) => renderPinnedItem(item))}
                         </div>
                       </div>

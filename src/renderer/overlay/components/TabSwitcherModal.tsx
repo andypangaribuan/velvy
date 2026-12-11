@@ -107,7 +107,7 @@ export const TabSwitcherModal: React.FC<Props> = ({ snapshot, entries, selectedI
             <div>
               <h2 className="text-xs font-semibold text-white">{activeSpace.name} — Switch Page</h2>
               <p className="text-[10px] text-white/45">
-                Active Favorites, Pinned &amp; Today pages (sidebar order)
+                Open pages &amp; sleeping Favorites/Pinned (sidebar order)
               </p>
             </div>
           </div>

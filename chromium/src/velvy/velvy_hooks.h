@@ -1,0 +1,109 @@
+// Copyright (c) 2026 Velvy Browser. All rights reserved.
+
+#ifndef VELVY_HOST_VELVY_HOOKS_H_
+#define VELVY_HOST_VELVY_HOOKS_H_
+
+#include <memory>
+#include <string>
+
+#include "base/functional/callback.h"
+#include "content/public/browser/certificate_request_result_type.h"
+#include "content/public/browser/login_delegate.h"
+#include "content/public/browser/media_stream_request.h"
+#include "net/base/auth.h"
+#include "net/ssl/ssl_info.h"
+#include "services/network/public/cpp/url_loader_factory_builder.h"
+#include "third_party/blink/public/common/loader/url_loader_throttle.h"
+#include "url/gurl.h"
+#include "url/origin.h"
+
+namespace content {
+class RenderFrameHost;
+class WebContents;
+}  // namespace content
+
+namespace network {
+struct ResourceRequest;
+}  // namespace network
+
+namespace velvy {
+
+// Lightweight leaf hook registry bridging upstream Chromium browser hooks
+// (`ChromeContentBrowserClient`, `BrowserWebContentsDelegate`) to
+// `VelvyBrowserHost` & `VelvyAdBlocker` without circular GN dependencies.
+class VelvyHooks {
+ public:
+  using ThrottleFactory =
+      base::RepeatingCallback<std::unique_ptr<blink::URLLoaderThrottle>(
+          const network::ResourceRequest& request,
+          const base::RepeatingCallback<content::WebContents*()>& wc_getter)>;
+
+  using SubresourceProxyHandler = base::RepeatingCallback<void(
+      content::RenderFrameHost* frame,
+      const url::Origin& request_initiator,
+      network::URLLoaderFactoryBuilder& factory_builder)>;
+
+  using CertErrorHandler = base::RepeatingCallback<bool(
+      content::WebContents* web_contents,
+      int cert_error,
+      const net::SSLInfo& ssl_info,
+      const GURL& request_url,
+      base::OnceCallback<void(content::CertificateRequestResultType)>*
+          callback)>;
+
+  using LoginDelegateFactory =
+      base::RepeatingCallback<std::unique_ptr<content::LoginDelegate>(
+          const net::AuthChallengeInfo& auth_info,
+          content::WebContents* web_contents,
+          const GURL& url,
+          content::LoginDelegate::LoginAuthRequiredCallback* callback)>;
+
+  using TargetUrlHandler =
+      base::RepeatingCallback<void(content::WebContents* source,
+                                   const GURL& url)>;
+
+  using MediaPermissionHandler = base::RepeatingCallback<bool(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback* callback)>;
+
+  static void SetThrottleFactory(ThrottleFactory factory);
+  static std::unique_ptr<blink::URLLoaderThrottle> MaybeCreateAdBlockThrottle(
+      const network::ResourceRequest& request,
+      const base::RepeatingCallback<content::WebContents*()>& wc_getter);
+
+  static void SetSubresourceProxyHandler(SubresourceProxyHandler handler);
+  static void MaybeProxySubresourceFactory(
+      content::RenderFrameHost* frame,
+      const url::Origin& request_initiator,
+      network::URLLoaderFactoryBuilder& factory_builder);
+
+  static void SetCertErrorHandler(CertErrorHandler handler);
+  static bool MaybeHandleCertError(
+      content::WebContents* web_contents,
+      int cert_error,
+      const net::SSLInfo& ssl_info,
+      const GURL& request_url,
+      base::OnceCallback<void(content::CertificateRequestResultType)>*
+          callback);
+
+  static void SetLoginDelegateFactory(LoginDelegateFactory factory);
+  static std::unique_ptr<content::LoginDelegate> MaybeCreateLoginDelegate(
+      const net::AuthChallengeInfo& auth_info,
+      content::WebContents* web_contents,
+      const GURL& url,
+      content::LoginDelegate::LoginAuthRequiredCallback* callback);
+
+  static void SetTargetUrlHandler(TargetUrlHandler handler);
+  static void NotifyTargetUrl(content::WebContents* source, const GURL& url);
+
+  static void SetMediaPermissionHandler(MediaPermissionHandler handler);
+  static bool MaybeHandleMediaPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback* callback);
+};
+
+}  // namespace velvy
+
+#endif  // VELVY_HOST_VELVY_HOOKS_H_

@@ -4,13 +4,13 @@ import {
   ArrowUpCircle,
   Clock,
   Columns2,
-  Command,
   CornerDownLeft,
   EyeOff,
   FileJson,
   Globe,
   Keyboard,
   KeyRound,
+  Pin,
   Printer,
   Puzzle,
   RotateCcw,
@@ -52,6 +52,7 @@ export const CommandBarModal: React.FC<Props> = ({
   target,
   openNonce
 }) => {
+  const isSplitPicker = target === 'split-right';
   const safeInitialQuery = typeof initialQuery === 'string' ? initialQuery : '';
   const [query, setQuery] = useState(safeInitialQuery);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -71,10 +72,11 @@ export const CommandBarModal: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [safeInitialQuery, target, openNonce]);
 
-  // Live optional search suggestions fetched strictly in Main Process (never for URLs, credentials, or Private windows)
+  // Live optional search suggestions fetched strictly in Main Process (never for URLs, credentials, Split Picker, or Private windows)
   useEffect(() => {
     const trimmed = query.trim();
     if (
+      isSplitPicker ||
       snapshot.isPrivateWindow ||
       !snapshot.config.searchSuggestionsEnabled ||
       trimmed.length < 2 ||
@@ -103,7 +105,13 @@ export const CommandBarModal: React.FC<Props> = ({
       clearTimeout(timer);
       suggestSeqRef.current += 1;
     };
-  }, [query, snapshot.config.searchEngine, snapshot.config.searchSuggestionsEnabled, snapshot.isPrivateWindow]);
+  }, [
+    isSplitPicker,
+    query,
+    snapshot.config.searchEngine,
+    snapshot.config.searchSuggestionsEnabled,
+    snapshot.isPrivateWindow
+  ]);
 
   const activeSpace = useMemo<SpaceConfig | undefined>(() => {
     if (snapshot.isPrivateWindow) {
@@ -130,6 +138,95 @@ export const CommandBarModal: React.FC<Props> = ({
     const q = query.trim().toLowerCase();
     const list: CommandItem[] = [];
 
+    // Split View Picker: show ONLY currently opened (awake) pages in the active Space
+    // ordered Favorite -> Pinned -> Today (no commands, no closed/sleeping tabs, no search suggestions).
+    if (isSplitPicker) {
+      const favOrder = new Map<string, number>();
+      activeSpace.favorites.forEach((f, idx) => favOrder.set(f.id, idx));
+
+      const pinOrder = new Map<string, number>();
+      let pinIdx = 0;
+      for (const item of activeSpace.pinned) {
+        if (item.type === 'tab') {
+          pinOrder.set(item.id, pinIdx++);
+        } else {
+          for (const child of item.children) {
+            pinOrder.set(child.id, pinIdx++);
+          }
+        }
+      }
+
+      const kindRank: Record<'favorite' | 'pinned' | 'today', number> = {
+        favorite: 0,
+        pinned: 1,
+        today: 2
+      };
+
+      const openTabs = snapshot.tabs
+        .map((tab, originalIdx) => ({ tab, originalIdx }))
+        .filter(
+          ({ tab }) =>
+            tab.spaceId === activeSpace.id &&
+            !tab.isSleeping &&
+            tab.id !== snapshot.activeTabId
+        )
+        .sort((a, b) => {
+          const rankDiff = kindRank[a.tab.kind] - kindRank[b.tab.kind];
+          if (rankDiff !== 0) return rankDiff;
+          if (a.tab.kind === 'favorite') {
+            const ao = a.tab.favoriteId ? (favOrder.get(a.tab.favoriteId) ?? 9999) : 9999;
+            const bo = b.tab.favoriteId ? (favOrder.get(b.tab.favoriteId) ?? 9999) : 9999;
+            if (ao !== bo) return ao - bo;
+          } else if (a.tab.kind === 'pinned') {
+            const ao = a.tab.pinnedId ? (pinOrder.get(a.tab.pinnedId) ?? 9999) : 9999;
+            const bo = b.tab.pinnedId ? (pinOrder.get(b.tab.pinnedId) ?? 9999) : 9999;
+            if (ao !== bo) return ao - bo;
+          }
+          return a.originalIdx - b.originalIdx;
+        });
+
+      for (const { tab } of openTabs) {
+        const displayTitle = tab.customTitle || tab.title || getDisplayHost(tab.url);
+        const hay = `${displayTitle} ${tab.title} ${tab.url}`.toLowerCase();
+        if (!q || hay.includes(q)) {
+          const kindLabel =
+            tab.kind === 'favorite' ? 'Favorite' : tab.kind === 'pinned' ? 'Pinned' : 'Today';
+          const fallbackIcon =
+            tab.kind === 'favorite' ? (
+              <Star className="w-4 h-4 text-amber-300" />
+            ) : tab.kind === 'pinned' ? (
+              <Pin className="w-4 h-4 text-indigo-300" />
+            ) : (
+              <Globe className="w-4 h-4 text-emerald-300" />
+            );
+          list.push({
+            id: `tab-${tab.id}`,
+            label: displayTitle,
+            subtitle: `${activeSpace.icon} ${activeSpace.name} • ${tab.url}`,
+            badge: tab.appMode ? `${kindLabel} • IDE` : kindLabel,
+            icon: tab.favicon ? (
+              <img
+                src={tab.favicon}
+                alt=""
+                className="w-4 h-4 rounded-sm object-contain"
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
+              />
+            ) : (
+              fallbackIcon
+            ),
+            run: () => {
+              void window.velvy.hideOverlay();
+              void window.velvy.openSplitView(tab.id);
+            }
+          });
+        }
+      }
+
+      return list;
+    }
+
     // 1. Direct URL / Search action when user typed something
     if (query.trim().length > 0) {
       const trimmed = query.trim();
@@ -144,12 +241,10 @@ export const CommandBarModal: React.FC<Props> = ({
         id: 'direct-nav',
         label: isUrl ? trimmed : `Search ${engineLabel} for "${trimmed}"`,
         subtitle:
-          target === 'split-right'
-            ? `Open in Split View → ${normalized}`
-            : target === 'current-tab'
-              ? `Navigate current tab → ${normalized}`
-              : `Open in new tab → ${normalized}`,
-        badge: target === 'split-right' ? 'Split' : isUrl ? 'Go' : engineLabel,
+          target === 'current-tab'
+            ? `Navigate current tab → ${normalized}`
+            : `Open in new tab → ${normalized}`,
+        badge: isUrl ? 'Go' : engineLabel,
         icon: isUrl ? (
           <Globe className="w-4 h-4 text-indigo-300" />
         ) : (
@@ -180,29 +275,7 @@ export const CommandBarModal: React.FC<Props> = ({
       }
     }
 
-    // 2. Open tabs in current Space (only when picking a tab for Split View — Cmd+T / Cmd+L omit open tabs)
-    if (target === 'split-right') {
-      for (const tab of snapshot.tabs) {
-        if (tab.spaceId !== activeSpace.id) continue;
-        const displayTitle = tab.customTitle || tab.title || getDisplayHost(tab.url);
-        const hay = `${displayTitle} ${tab.title} ${tab.url}`.toLowerCase();
-        if (!q || hay.includes(q)) {
-          list.push({
-            id: `tab-${tab.id}`,
-            label: displayTitle,
-            subtitle: `${activeSpace.icon} ${activeSpace.name} • ${tab.url}`,
-            badge: tab.appMode ? 'Tab • IDE' : 'Open Tab',
-            icon: <Command className="w-4 h-4 text-emerald-300" />,
-            run: () => {
-              void window.velvy.hideOverlay();
-              void window.velvy.openSplitView(tab.id);
-            }
-          });
-        }
-      }
-    }
-
-    // 3. Favorites for the active Space only
+    // 2. Favorites for the active Space only
     for (const fav of activeSpace.favorites) {
       const hay = `${fav.title} ${fav.url}`.toLowerCase();
       if (!q || hay.includes(q)) {
@@ -214,11 +287,7 @@ export const CommandBarModal: React.FC<Props> = ({
           icon: <Star className="w-4 h-4 text-amber-300" />,
           run: (inSplit) => {
             void window.velvy.hideOverlay();
-            void window.velvy.openFavorite(
-              activeSpace.id,
-              fav.id,
-              inSplit || target === 'split-right'
-            );
+            void window.velvy.openFavorite(activeSpace.id, fav.id, inSplit);
           }
         });
       }
@@ -448,7 +517,7 @@ export const CommandBarModal: React.FC<Props> = ({
     }
 
     return list.slice(0, 14);
-  }, [activeSpace, query, snapshot, suggestions, target]);
+  }, [activeSpace, isSplitPicker, query, snapshot, suggestions, target]);
 
   const clampedIdx = Math.min(selectedIndex, Math.max(0, items.length - 1));
 
@@ -483,7 +552,7 @@ export const CommandBarModal: React.FC<Props> = ({
         const picked = items[clampedIdx];
         if (picked) {
           picked.run(e.shiftKey || e.altKey);
-        } else if (query.trim()) {
+        } else if (!isSplitPicker && query.trim()) {
           void window.velvy.openUrl(
             query.trim(),
             e.shiftKey || e.altKey ? 'split-right' : target
@@ -493,7 +562,7 @@ export const CommandBarModal: React.FC<Props> = ({
     };
     window.addEventListener('keydown', handleWindowKeyDown);
     return () => window.removeEventListener('keydown', handleWindowKeyDown);
-  }, [clampedIdx, items, query, target]);
+  }, [clampedIdx, isSplitPicker, items, query, target]);
 
   if (!activeSpace) return null;
 
@@ -515,53 +584,74 @@ export const CommandBarModal: React.FC<Props> = ({
               setSelectedIndex(0);
             }}
             placeholder={
-              target === 'split-right'
-                ? 'Choose tab or enter URL to open in Split View…'
+              isSplitPicker
+                ? `Choose an open page in ${activeSpace.name} for Split View…`
                 : `Enter internal URL (e.g. localhost:8080, sftp.local) or search ${activeSpace.name}…`
             }
             className="flex-1 bg-transparent text-sm text-white placeholder-white/40 outline-none select-text"
           />
           <span className="text-[10px] px-2 py-0.5 rounded-md bg-white/8 text-white/60 shrink-0">
-            {target === 'split-right' ? 'Split Pane' : target === 'current-tab' ? 'Navigate' : 'New Tab'}
+            {isSplitPicker ? 'Split View' : target === 'current-tab' ? 'Navigate' : 'New Tab'}
           </span>
         </div>
 
         <div className="max-h-[52vh] overflow-y-auto velvy-scroll py-1.5">
-          {items.map((item, idx) => {
-            const active = idx === clampedIdx;
-            return (
-              <button
-                key={item.id}
-                ref={(el) => {
-                  itemRefs.current[idx] = el;
-                }}
-                onMouseEnter={() => setSelectedIndex(idx)}
-                onClick={(e) => item.run(e.shiftKey || e.altKey)}
-                className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors ${
-                  active ? 'bg-indigo-500/22 text-white' : 'text-white/80 hover:bg-white/[0.05]'
-                }`}
-              >
-                <div className="shrink-0">{item.icon}</div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium truncate">{item.label}</div>
-                  <div className="text-[11px] text-white/45 truncate">{item.subtitle}</div>
-                </div>
-                {item.badge && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-white/55 shrink-0">
-                    {item.badge}
-                  </span>
-                )}
-                {active && <CornerDownLeft className="w-3.5 h-3.5 text-white/55 shrink-0" />}
-              </button>
-            );
-          })}
+          {items.length === 0 && isSplitPicker ? (
+            <div className="px-4 py-8 text-center">
+              <div className="text-xs font-medium text-white/70">
+                {query.trim()
+                  ? `No matching open pages in ${activeSpace.name}`
+                  : `No other open pages in ${activeSpace.name}`}
+              </div>
+              <div className="text-[11px] text-white/40 mt-1">
+                {query.trim()
+                  ? 'Try another search term to filter open pages.'
+                  : 'Open another page first to view it side-by-side in Split View.'}
+              </div>
+            </div>
+          ) : (
+            items.map((item, idx) => {
+              const active = idx === clampedIdx;
+              return (
+                <button
+                  key={item.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onClick={(e) => item.run(e.shiftKey || e.altKey)}
+                  className={`w-full flex items-center gap-3 px-4 py-2.5 text-left transition-colors ${
+                    active ? 'bg-indigo-500/22 text-white' : 'text-white/80 hover:bg-white/[0.05]'
+                  }`}
+                >
+                  <div className="shrink-0">{item.icon}</div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium truncate">{item.label}</div>
+                    <div className="text-[11px] text-white/45 truncate">{item.subtitle}</div>
+                  </div>
+                  {item.badge && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/8 text-white/55 shrink-0">
+                      {item.badge}
+                    </span>
+                  )}
+                  {active && <CornerDownLeft className="w-3.5 h-3.5 text-white/55 shrink-0" />}
+                </button>
+              );
+            })
+          )}
         </div>
 
         <div className="px-4 py-2 border-t border-white/[0.08] bg-[var(--velvy-input)] flex items-center justify-between text-[10px] text-white/45">
-          <span>
-            <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">↵</kbd> Open &nbsp;&bull;&nbsp;{' '}
-            <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">⇧↵</kbd> Open in Split View
-          </span>
+          {isSplitPicker ? (
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">↵</kbd> Open in Split View
+            </span>
+          ) : (
+            <span>
+              <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">↵</kbd> Open &nbsp;&bull;&nbsp;{' '}
+              <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">⇧↵</kbd> Open in Split View
+            </span>
+          )}
           <span>
             <kbd className="px-1 py-0.5 rounded bg-white/10 text-white/70">Esc</kbd> Dismiss
           </span>

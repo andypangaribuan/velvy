@@ -4,8 +4,10 @@ import { defineConfig } from 'electron-vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+const ROOT_DIR = resolve(__dirname, '..');
+
 function readInstalledPackageVersions(): Record<string, string> {
-  const rootPkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
+  const rootPkg = JSON.parse(readFileSync(resolve(ROOT_DIR, 'package.json'), 'utf8')) as {
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
   };
@@ -16,7 +18,7 @@ function readInstalledPackageVersions(): Record<string, string> {
   const versions: Record<string, string> = {};
 
   for (const [name, fallbackRange] of Object.entries(allDeps)) {
-    const nmPkgPath = resolve(__dirname, 'node_modules', ...name.split('/'), 'package.json');
+    const nmPkgPath = resolve(ROOT_DIR, 'node_modules', ...name.split('/'), 'package.json');
     if (existsSync(nmPkgPath)) {
       try {
         const nmPkg = JSON.parse(readFileSync(nmPkgPath, 'utf8')) as { version?: string };
@@ -67,43 +69,52 @@ export default defineConfig({
     },
     resolve: {
       alias: {
-        '@shared': resolve(__dirname, 'src/shared')
+        '@shared': resolve(ROOT_DIR, 'src/shared')
       }
     },
     build: {
+      outDir: resolve(ROOT_DIR, 'out/main'),
       externalizeDeps: {
         include: ['electron-chrome-extensions', 'electron-chrome-web-store']
+      },
+      rollupOptions: {
+        input: {
+          index: resolve(ROOT_DIR, 'electron/main/index.ts')
+        }
       }
     }
   },
   preload: {
     resolve: {
       alias: {
-        '@shared': resolve(__dirname, 'src/shared')
+        '@shared': resolve(ROOT_DIR, 'src/shared')
       }
     },
     build: {
+      outDir: resolve(ROOT_DIR, 'out/preload'),
       externalizeDeps: false,
       isolatedEntries: true,
       rollupOptions: {
         input: {
-          ui: resolve(__dirname, 'src/preload/ui-preload.ts')
+          ui: resolve(ROOT_DIR, 'electron/preload/ui-preload.ts')
         }
       }
     }
   },
   renderer: {
+    root: resolve(ROOT_DIR, 'src/renderer'),
     resolve: {
       alias: {
-        '@shared': resolve(__dirname, 'src/shared')
+        '@shared': resolve(ROOT_DIR, 'src/shared')
       }
     },
     plugins: [react(), tailwindcss(), productionUiCspPlugin()],
     build: {
+      outDir: resolve(ROOT_DIR, 'out/renderer'),
       rollupOptions: {
         input: {
-          shell: resolve(__dirname, 'src/renderer/shell/index.html'),
-          overlay: resolve(__dirname, 'src/renderer/overlay/index.html')
+          shell: resolve(ROOT_DIR, 'src/renderer/shell/index.html'),
+          overlay: resolve(ROOT_DIR, 'src/renderer/overlay/index.html')
         }
       }
     }

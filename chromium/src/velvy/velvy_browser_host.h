@@ -1,0 +1,404 @@
+// Copyright (c) 2026 Velvy Browser. All rights reserved.
+
+#ifndef VELVY_HOST_VELVY_BROWSER_HOST_H_
+#define VELVY_HOST_VELVY_BROWSER_HOST_H_
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
+#include "base/values.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "content/public/browser/certificate_request_result_type.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
+#include "content/public/browser/login_delegate.h"
+#include "content/public/browser/media_stream_request.h"
+#include "content/public/browser/web_contents_delegate.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "net/base/auth.h"
+#include "net/ssl/ssl_info.h"
+#include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+#include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/rect.h"
+#include "url/gurl.h"
+
+class BrowserView;
+
+namespace content {
+class WebContents;
+}
+
+namespace input {
+struct NativeWebKeyboardEvent;
+}
+
+namespace network {
+class SimpleURLLoader;
+}
+
+namespace views {
+class WebView;
+}
+
+namespace velvy {
+
+class VelvyWebUIHandler;
+
+// Owns Velvy's 3+1 Layer WebUI chrome (`shell_web_view_`, native tab
+// `multi_contents_view_` + optional `split_right_web_view_`, transparent
+// `overlay_web_view_`, floating `glance_web_view_`) attached to a Chromium
+// `BrowserView`.
+class VelvyBrowserHost : public TabStripModelObserver {
+ public:
+  static bool IsVelvyModeEnabled();
+  static VelvyBrowserHost* FromUIWebContents(content::WebContents* contents);
+
+  explicit VelvyBrowserHost(BrowserView* browser_view);
+  ~VelvyBrowserHost() override;
+
+  VelvyBrowserHost(const VelvyBrowserHost&) = delete;
+  VelvyBrowserHost& operator=(const VelvyBrowserHost&) = delete;
+
+  // Called by BrowserView::Layout() to hide stock Chrome chrome and lay out
+  // Velvy's 3+1 layer hierarchy with concentric bezel geometry.
+  void LayoutBrowserView();
+
+  // Called by BrowserView::NonClientHitTest() so `.app-drag` regions in the
+  // top bezel and sidebar header drag the macOS window natively.
+  int NonClientHitTest(const gfx::Point& point) const;
+
+  // Called by BrowserView::PreHandleKeyboardEvent() to route Velvy shortcuts
+  // while respecting per-tab IDE Mode (`code-server`) passthrough.
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      const input::NativeWebKeyboardEvent& event);
+
+  // Called by BrowserCommandController::IsReservedCommandOrKey() so macOS
+  // shortcut recording & `code-server` IDE Mode passthrough work cleanly.
+  std::optional<bool> OverrideReservedCommand(int command_id) const;
+
+  // Called by BrowserCommandController::HandleCommandWithDisposition() to
+  // intercept macOS NSMenu accelerators (`Ctrl+Tab`, `Cmd+T`, `Cmd+L`,
+  // `Cmd+W`, `Cmd+F`, `Cmd+,`, `Cmd+.`, `Cmd+Y`, etc.) before stock Chrome.
+  bool HandleChromeCommand(int command_id);
+
+  // Returns true if automatic web-initiated new tabs/popups should be blocked
+  // for `opener_url` (respecting global + per-site allow/block overrides).
+  bool ShouldBlockWebPopup(const std::string& opener_url);
+
+  // Called by VelvyWebUIHandler for `chrome.send('velvy.invoke', ...)`.
+  void RegisterUIHandler(VelvyWebUIHandler* handler);
+  void UnregisterUIHandler(VelvyWebUIHandler* handler);
+  void HandleInvoke(VelvyWebUIHandler* handler,
+                    int call_id,
+                    const std::string& channel,
+                    const base::ListValue& args);
+
+  // Builds the exact `BrowserSnapshot` dict consumed by `src/renderer/`.
+  base::DictValue BuildSnapshot() const;
+
+  // TabStripModelObserver:
+  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
+                              const TabStripModelChange& change,
+                              const TabStripSelectionChange& selection) override;
+
+ private:
+  class TabObserver;
+  class UiWebContentsDelegate;
+  class GlanceWebContentsDelegate;
+
+  struct TabRecord {
+    std::string id;
+    std::string space_id;
+    std::string kind = "today";  // "favorite" | "pinned" | "today"
+    std::string favorite_id;
+    std::string pinned_id;
+    std::string pinned_url;
+    std::string title;
+    std::string custom_title;
+    std::string url;
+    std::string favicon;
+    bool is_sleeping = false;
+    bool app_mode = false;
+    bool keep_alive = false;
+    bool prevent_auto_sleep = false;
+    bool has_password_form = false;
+    int blocked_count = 0;
+    int blocked_popups_count = 0;
+    base::TimeTicks last_activated_at;
+    raw_ptr<content::WebContents> web_contents = nullptr;
+    std::unique_ptr<TabObserver> observer;
+  };
+
+  struct PendingCertPrompt {
+    std::string host;
+    std::string fingerprint;
+    std::string issuer_name;
+    std::string subject_name;
+    double valid_expiry = 0;
+    base::OnceCallback<void(content::CertificateRequestResultType)> callback;
+  };
+
+  struct PendingAuthPrompt {
+    std::string host;
+    std::string url;
+    content::LoginDelegate::LoginAuthRequiredCallback callback;
+  };
+
+  struct PendingPermissionPrompt {
+    std::string host;
+    std::string permission;
+    base::WeakPtr<content::WebContents> web_contents;
+    std::optional<content::MediaStreamRequest> media_request;
+    content::MediaResponseCallback media_callback;
+  };
+
+  struct PendingPasswordSave {
+    std::string host;
+    std::string origin;
+    std::string username;
+    std::string password;
+    std::string existing_id;
+  };
+
+  struct ClosedTabRecord {
+    std::string space_id;
+    std::string url;
+    std::string title;
+    bool app_mode = false;
+  };
+
+  // Layout & appearance helpers
+  void ApplyThemeAndWindowAppearance();
+  void ApplyScrollbarsToWebContents(content::WebContents* wc) const;
+  void ApplyScrollbarsToAllTabs();
+  gfx::Rect ComputeContentAreaBounds(const gfx::Rect& total_bounds) const;
+  void UpdateDraggableRegions(
+      const std::vector<blink::mojom::DraggableRegionPtr>& regions);
+  void SyncActiveWebContentsToTabStrip();
+  void ScheduleSnapshotBroadcast();
+  void BroadcastSnapshotNow();
+  static void BroadcastAllHosts();
+
+  // Focus & Overlay helpers
+  bool IsIdeModeActive() const;
+  void ShowOverlayState(base::DictValue ov);
+  void DismissOverlay();
+  void EmitInlineRename(const std::string& target_type,
+                        const std::string& id,
+                        const std::string& space_id);
+
+  // Tab & Space helpers
+  std::string ResolveUrlOrSearch(const std::string& raw_input) const;
+  bool MatchesAppModePattern(const std::string& url) const;
+  TabRecord* FindTabById(const std::string& tab_id);
+  const TabRecord* FindTabById(const std::string& tab_id) const;
+  TabRecord* FindTabByWebContents(content::WebContents* wc);
+  TabRecord* GetFocusedTab();
+  const TabRecord* GetFocusedTab() const;
+  content::WebContents* GetActiveTabWebContents() const;
+  content::WebContents* GetSplitRightTabWebContents() const;
+  content::WebContents* GetFocusedTabWebContents() const;
+  std::string FindClosestAwakeTabId(const std::string& space_id,
+                                    const std::string& closing_tab_id) const;
+  std::string CreateOrNavigateTab(const std::string& url,
+                                  const std::string& kind,
+                                  const std::string& favorite_id,
+                                  const std::string& pinned_id,
+                                  const std::string& title,
+                                  bool app_mode,
+                                  bool keep_alive,
+                                  bool activate);
+  void WakeTab(TabRecord& tab, bool activate);
+  void SleepTab(const std::string& tab_id);
+  void CloseTabById(const std::string& tab_id);
+  void ReopenClosedTab(const std::string& space_id);
+  void AdoptWebContents(content::WebContents* wc, bool activate);
+  void OnTabContentsUpdated(content::WebContents* wc);
+  void OnTabDidFinishNavigation(content::WebContents* wc,
+                                const std::string& url);
+
+  // Split View helpers
+  void OpenSplitView(const std::string& tab_id_or_url);
+  void CloseSplitView(const std::string& pane);
+  void SwapSplitPanes();
+  void OpenFavoriteItem(const std::string& space_id,
+                        const std::string& fav_id,
+                        bool in_split);
+  void OpenPinnedItem(const std::string& space_id,
+                      const std::string& pin_id,
+                      bool in_split);
+  void ToggleFavoritePreventAutoSleep(const std::string& space_id,
+                                      const std::string& fav_id);
+  void TogglePinnedPreventAutoSleep(const std::string& space_id,
+                                    const std::string& pin_id);
+
+  // Context menus (native macOS NSMenu)
+  void ShowTabContextMenu(const base::DictValue& payload);
+  void ShowBookmarkContextMenu(const std::string& space_id,
+                               const std::string& bookmark_id);
+  void ShowBlockNewTabsMenu();
+  void ShowAdBlockerMenu();
+  void ShowPasswordMenu();
+
+  // Password Vault helpers
+  void StartTouchIdUnlock(VelvyWebUIHandler* handler, int call_id);
+  void OnTouchIdUnlockFinished(VelvyWebUIHandler* handler,
+                               int call_id,
+                               uint64_t generation,
+                               bool ok,
+                               bool cancelled,
+                               std::string error);
+  bool AutofillPasswordOnActivePage(const std::string& password_id);
+
+  // Overlay / Switcher / Glance helpers
+  void OpenTabSwitcher(bool reverse);
+  void CommitTabSwitcher(std::optional<int> explicit_index, bool in_split);
+  void OpenGlance(const std::string& url);
+  void CloseGlance();
+  base::DictValue BuildGlanceInfo() const;
+  base::ListValue BuildExtensionsList() const;
+  base::ListValue BuildDownloadsList() const;
+  base::DictValue BuildRuntimeVersions() const;
+  base::DictValue BuildAppUpdateState() const;
+  base::ListValue BuildTechStackItems() const;
+
+  // Auto-sleep & session restore
+  void RunAutoSleepSweep();
+  void SchedulePersistSession();
+  void PersistSessionNow();
+  void RestoreSessionFromConfig();
+
+  // Space routing, Ad Blocker, Page Zapper, Link Preview & Inline Autofill
+  static void EnsureGlobalHooksRegistered();
+  static VelvyBrowserHost* FindHostForWebContents(content::WebContents* wc);
+  std::string MatchSpaceRoutingRule(const std::string& url) const;
+  void OnAdBlockedInWebContents(content::WebContents* wc);
+  bool HandleCertError(
+      content::WebContents* wc,
+      int cert_error,
+      const net::SSLInfo& ssl_info,
+      const GURL& request_url,
+      base::OnceCallback<void(content::CertificateRequestResultType)>* cb);
+  std::unique_ptr<content::LoginDelegate> HandleHttpAuthRequest(
+      const net::AuthChallengeInfo& auth_info,
+      content::WebContents* wc,
+      const GURL& url,
+      content::LoginDelegate::LoginAuthRequiredCallback* cb);
+  bool HandleMediaPermissionRequest(content::WebContents* wc,
+                                    const content::MediaStreamRequest& request,
+                                    content::MediaResponseCallback* cb);
+  void OnLinkHoverTargetUrl(content::WebContents* wc, const GURL& url);
+  void ApplyPageModificationsToWebContents(content::WebContents* wc,
+                                           const std::string& url) const;
+  void ApplyPageModificationsToAllTabs();
+  void StartElementPickerOnFocusedTab();
+  void PollElementPickerResult();
+  void InjectInlinePasswordHelper(content::WebContents* wc,
+                                  const std::string& url);
+  void RefreshInlinePasswordHelpers();
+  void PollPasswordCaptureOnActiveTab();
+  void FetchSearchSuggestions(VelvyWebUIHandler* handler,
+                              int call_id,
+                              const std::string& query);
+  void ClearSiteBrowsingData(const std::string& url_or_host);
+  void ClearSpaceBrowsingData(const std::string& scope);
+  void RefreshTabFaviconDataUrl(TabRecord* tab, content::WebContents* wc);
+
+  // Blocking helpers
+  bool IsHostBlockedForNewTabs(const std::string& host) const;
+  void ToggleHostBlockNewTabs(const std::string& host);
+
+  raw_ptr<BrowserView> browser_view_;
+  std::string window_id_;
+  bool is_private_window_ = false;
+  std::string active_space_id_;
+
+  // Layer 1, 2-right, 3, 4 WebViews (owned by BrowserView's view hierarchy)
+  raw_ptr<views::WebView> shell_web_view_ = nullptr;
+  raw_ptr<views::WebView> split_right_web_view_ = nullptr;
+  raw_ptr<views::WebView> overlay_web_view_ = nullptr;
+  raw_ptr<views::WebView> glance_web_view_ = nullptr;
+
+  std::unique_ptr<UiWebContentsDelegate> shell_delegate_;
+  std::unique_ptr<UiWebContentsDelegate> overlay_delegate_;
+  std::unique_ptr<GlanceWebContentsDelegate> glance_delegate_;
+
+  // Draggable regions reported by shell_web_view_
+  struct DragRegionRect {
+    gfx::Rect bounds;
+    bool draggable = false;
+  };
+  std::vector<DragRegionRect> drag_regions_;
+
+  // Active UI & Split View state per space
+  std::vector<std::unique_ptr<TabRecord>> tabs_;
+  std::map<std::string, std::string> space_active_tab_id_;
+  std::map<std::string, std::string> space_split_right_tab_id_;
+  std::map<std::string, double> space_split_ratio_;
+  std::map<std::string, std::string> space_focused_pane_;
+  std::vector<ClosedTabRecord> closed_tabs_;
+
+  std::optional<base::DictValue> overlay_state_;
+  std::string dragging_resize_;  // "", "sidebar", or "split"
+  bool sidebar_peeking_ = false;
+  bool shortcut_recording_ = false;
+  std::string secure_dns_error_;
+
+  // Glance state
+  bool glance_active_ = false;
+  std::string glance_url_;
+  std::string glance_title_;
+  std::string glance_favicon_;
+  bool glance_loading_ = false;
+  int glance_blocked_count_ = 0;
+  std::unique_ptr<content::WebContents> glance_contents_;
+
+  // Security / Permission / Auth / Password-Save interactive prompt queues
+  std::map<std::string, PendingCertPrompt> pending_cert_prompts_;
+  std::map<std::string, PendingAuthPrompt> pending_auth_prompts_;
+  std::map<std::string, PendingPermissionPrompt> pending_permission_prompts_;
+  std::map<std::string, PendingPasswordSave> pending_password_saves_;
+  std::set<std::string> session_trusted_certs_;  // "host|fingerprint"
+
+  // Visual element picker, inline password watcher & Command Bar suggestions
+  bool element_picker_active_ = false;
+  base::WeakPtr<content::WebContents> element_picker_wc_;
+  base::RepeatingTimer element_picker_poll_timer_;
+  base::RepeatingTimer password_capture_poll_timer_;
+  std::unique_ptr<network::SimpleURLLoader> suggestions_loader_;
+  std::string last_hover_url_;
+
+  // Private-window memory-only popup-blocker overrides
+  std::set<std::string> private_block_new_tabs_hosts_;
+  std::set<std::string> private_allow_new_tabs_hosts_;
+
+  // Connected WebUI handlers (shell + overlay)
+  std::set<raw_ptr<VelvyWebUIHandler>> ui_handlers_;
+  bool snapshot_broadcast_scheduled_ = false;
+  bool session_persist_scheduled_ = false;
+
+  // Timers (auto-sleep sweep + 30s concealed password clipboard clear)
+  base::RepeatingTimer auto_sleep_timer_;
+  base::OneShotTimer clipboard_clear_timer_;
+  std::string last_copied_secret_;
+
+  // Cached macOS window frame states to avoid redundant Cocoa / CALayer work
+  // on every 120Hz resize frame.
+  std::optional<bool> last_traffic_lights_visible_;
+  float last_inner_radius_ = -1.0f;
+  float last_split_inner_radius_ = -1.0f;
+
+  base::WeakPtrFactory<VelvyBrowserHost> weak_factory_{this};
+};
+
+}  // namespace velvy
+
+#endif  // VELVY_HOST_VELVY_BROWSER_HOST_H_

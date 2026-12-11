@@ -18,5 +18,10 @@
       "@shared/*": ["./src/shared/*"]
     }
   },
-  "include": ["src/**/*", "electron.vite.config.ts"]
+  "include": [
+    "src/**/*",
+    "electron/**/*",
+    "chromium/bridge/**/*",
+    "chromium/vite.chromium-ui.config.mts"
+  ]
 }

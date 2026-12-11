@@ -7214,12 +7214,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   }
 
   if (channel == "velvy:check-app-update") {
-    auto* factory = browser_view_->GetProfile()
-                        ->GetDefaultStoragePartition()
-                        ->GetURLLoaderFactoryForBrowserProcess()
-                        .get();
+    auto factory = browser_view_->GetProfile()
+                       ->GetDefaultStoragePartition()
+                       ->GetURLLoaderFactoryForBrowserProcess();
     VelvyUpdater::GetInstance()->CheckForUpdates(
-        factory,
+        std::move(factory),
         base::BindOnce(
             [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
                int cid, base::DictValue state) {
@@ -7232,12 +7231,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   }
 
   if (channel == "velvy:download-app-update") {
-    auto* factory = browser_view_->GetProfile()
-                        ->GetDefaultStoragePartition()
-                        ->GetURLLoaderFactoryForBrowserProcess()
-                        .get();
+    auto factory = browser_view_->GetProfile()
+                       ->GetDefaultStoragePartition()
+                       ->GetURLLoaderFactoryForBrowserProcess();
     VelvyUpdater::GetInstance()->DownloadUpdate(
-        factory,
+        std::move(factory),
         base::BindOnce(
             [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
                int cid, base::DictValue state) {
@@ -7275,12 +7273,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   }
 
   if (channel == "velvy:check-tech-stack-updates") {
-    auto* factory = browser_view_->GetProfile()
-                        ->GetDefaultStoragePartition()
-                        ->GetURLLoaderFactoryForBrowserProcess()
-                        .get();
+    auto factory = browser_view_->GetProfile()
+                       ->GetDefaultStoragePartition()
+                       ->GetURLLoaderFactoryForBrowserProcess();
     VelvyUpdater::GetInstance()->CheckTechStackUpdates(
-        factory,
+        std::move(factory),
         base::BindOnce(
             [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
                int cid, base::DictValue res) {

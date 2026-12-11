@@ -11,14 +11,13 @@
 
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/no_destructor.h"
 #include "base/values.h"
 
 namespace network {
+class SharedURLLoaderFactory;
 class SimpleURLLoader;
-namespace mojom {
-class URLLoaderFactory;
-}
 }  // namespace network
 
 namespace velvy {
@@ -37,9 +36,9 @@ class VelvyUpdater {
   base::DictValue BuildStateDict() const;
   std::string GetReleasePageUrl(bool prefer_dmg) const;
 
-  void CheckForUpdates(network::mojom::URLLoaderFactory* loader_factory,
+  void CheckForUpdates(scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
                        base::OnceCallback<void(base::DictValue)> callback);
-  void DownloadUpdate(network::mojom::URLLoaderFactory* loader_factory,
+  void DownloadUpdate(scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
                       base::OnceCallback<void(base::DictValue)> callback);
   base::DictValue CancelDownload();
   base::DictValue InstallDownloadedUpdate();
@@ -50,7 +49,7 @@ class VelvyUpdater {
     return tech_stack_checked_at_;
   }
   void CheckTechStackUpdates(
-      network::mojom::URLLoaderFactory* loader_factory,
+      scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
       base::OnceCallback<void(base::DictValue)> callback);
 
  private:
@@ -71,8 +70,20 @@ class VelvyUpdater {
     bool can_auto_install = false;
   };
 
-  void OnManifestFetched(base::OnceCallback<void(base::DictValue)> callback,
-                         std::optional<std::string> body);
+  void OnManifestFetched(
+      scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+      bool allow_api_fallback,
+      base::OnceCallback<void(base::DictValue)> callback,
+      std::optional<std::string> body);
+  void FetchGithubApiFallback(
+      scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+      bool manifest_failed,
+      base::OnceCallback<void(base::DictValue)> callback);
+  void OnGithubApiFetched(
+      scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+      bool manifest_failed,
+      base::OnceCallback<void(base::DictValue)> callback,
+      std::optional<std::string> body);
   void OnDownloadProgress(uint64_t current);
   void OnDownloadComplete(base::OnceCallback<void(base::DictValue)> callback,
                           base::FilePath path);

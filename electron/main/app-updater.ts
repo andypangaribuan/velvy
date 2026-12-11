@@ -353,9 +353,12 @@ export class AppUpdater {
       const req = net.request({
         method: 'GET',
         url: startUrl,
-        redirect: 'manual'
+        redirect: 'manual',
+        cache: 'no-store'
       });
       req.setHeader('Accept', acceptHeader);
+      req.setHeader('Cache-Control', 'no-cache, no-store, max-age=0');
+      req.setHeader('Pragma', 'no-cache');
       req.setHeader('User-Agent', `Velvy/${this.state.currentVersion}`);
 
       const cleanup = (): void => {
@@ -561,9 +564,11 @@ export class AppUpdater {
     const res = await net.fetch(GITHUB_API_LATEST_URL, {
       method: 'GET',
       redirect: 'follow',
+      cache: 'no-store',
       signal,
       headers: {
         Accept: 'application/vnd.github+json',
+        'Cache-Control': 'no-cache',
         'User-Agent': `Velvy/${this.state.currentVersion}`
       }
     });
@@ -693,6 +698,22 @@ export class AppUpdater {
           manifest = parseReleaseManifest(JSON.parse(res.text), allowLocalDev);
           if (!manifest) {
             throw new Error('Release manifest (latest.json) is invalid');
+          }
+          // If latest.json matches or is older than currentVersion (e.g. GitHub CDN redirect lag
+          // right after publishing a new release), cross-check the live GitHub Releases API.
+          if (!allowLocalDev && !isNewerVersion(manifest.version, this.state.currentVersion)) {
+            try {
+              const apiFallback = await this.fetchGithubApiFallback(false, signal);
+              if (
+                apiFallback &&
+                apiFallback !== 'no-releases' &&
+                isNewerVersion(apiFallback.version, manifest.version)
+              ) {
+                manifest = apiFallback;
+              }
+            } catch {
+              // keep latest.json result
+            }
           }
         }
 

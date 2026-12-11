@@ -596,6 +596,13 @@ try {
     const updateState = await shell.eval('window.velvy.checkAppUpdate()');
     const techStack = await shell.eval('window.velvy.checkTechStackUpdates()');
     const chromiumTech = techStack?.items?.find((x) => x.id === 'chromium');
+    const updateStatusOk =
+      updateState?.status === 'up-to-date' ||
+      (updateState?.status === 'available' &&
+        Boolean(updateState.available?.zipUrl) &&
+        /^[0-9a-f]{64}$/i.test(updateState.available?.sha256 || '') &&
+        Number(updateState.available?.size || 0) > 0 &&
+        updateState.available?.canAutoInstall === true);
     record(
       '18. Search Suggestions privacy guard + live GitHub Updater + Tech Stack Checker',
       Array.isArray(localSug) &&
@@ -603,6 +610,7 @@ try {
         Array.isArray(liveSug) &&
         liveSug.length >= 1 &&
         updateState?.currentVersion === PKG_VERSION &&
+        updateStatusOk &&
         Boolean(chromiumTech && (chromiumTech.status === 'latest' || chromiumTech.status === 'update-available')),
       `liveSug=${liveSug.length}, update=${updateState?.status}`
     );

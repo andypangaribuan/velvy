@@ -24,6 +24,7 @@
 #include "base/files/file_util.h"
 #include "base/no_destructor.h"
 #include "base/rand_util.h"
+#include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
@@ -230,8 +231,23 @@ bool CanSelfReplaceAppBundle(std::string* reason_out) {
     if (reason_out) *reason_out = "Running outside a packaged .app bundle.";
     return false;
   }
+  const std::string& app_path = app.value();
+  if (app_path.find("/AppTranslocation/") != std::string::npos) {
+    if (reason_out) {
+      *reason_out = "Move Velvy.app into /Applications to enable 1-click updates.";
+    }
+    return false;
+  }
+  if (base::StartsWith(app_path, "/Volumes/", base::CompareCase::SENSITIVE)) {
+    if (reason_out) {
+      *reason_out =
+          "Velvy is running from a disk image — copy it to /Applications first.";
+    }
+    return false;
+  }
   base::FilePath parent = app.DirName();
-  if (access(parent.value().c_str(), W_OK) != 0) {
+  if (access(parent.value().c_str(), W_OK) != 0 ||
+      access(app_path.c_str(), W_OK) != 0) {
     if (reason_out) {
       *reason_out = "App directory is not writable (" + parent.value() + ").";
     }
@@ -266,14 +282,19 @@ bool SpawnSelfUpdateHelper(const base::FilePath& zip_path,
            "ZIP=%@\n"
            "TARGET=%@\n"
            "STAGE=$(mktemp -d /tmp/velvy-stage-XXXXXX)\n"
-           "for i in $(seq 1 60); do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.25; done\n"
-           "ditto -x -k \"$ZIP\" \"$STAGE\" || exit 1\n"
+           "for i in $(seq 1 120); do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.25; done\n"
+           "if kill -0 \"$PID\" 2>/dev/null; then rm -rf \"$STAGE\"; exit 1; fi\n"
+           "ditto -x -k \"$ZIP\" \"$STAGE\" || { rm -rf \"$STAGE\"; exit 1; }\n"
            "NEW_APP=$(find \"$STAGE\" -maxdepth 2 -name '*.app' -print -quit)\n"
-           "[ -d \"$NEW_APP\" ] || exit 1\n"
+           "[ -d \"$NEW_APP\" ] || { rm -rf \"$STAGE\"; exit 1; }\n"
+           "BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$NEW_APP/Contents/Info.plist\" 2>/dev/null || true)\n"
+           "[ \"$BID\" = 'studio.supervise.velvy' ] || { rm -rf \"$STAGE\" \"$ZIP\"; exit 1; }\n"
            "BACKUP=\"${TARGET}.bak.$$\"\n"
-           "mv \"$TARGET\" \"$BACKUP\" && mv \"$NEW_APP\" \"$TARGET\" && rm -rf \"$BACKUP\" \"$STAGE\" \"$ZIP\"\n"
-           "xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n"
-           "open \"$TARGET\"\n",
+           "mv \"$TARGET\" \"$BACKUP\" || { rm -rf \"$STAGE\" \"$ZIP\"; exit 1; }\n"
+           "if ! mv \"$NEW_APP\" \"$TARGET\"; then mv \"$BACKUP\" \"$TARGET\" 2>/dev/null || true; rm -rf \"$STAGE\" \"$ZIP\"; exit 1; fi\n"
+           "/usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n"
+           "/usr/bin/open -n \"$TARGET\"\n"
+           "sleep 1; rm -rf \"$BACKUP\" \"$STAGE\" \"$ZIP\"\n",
           pid,
           base::SysUTF8ToNSString(shell_quote(zip_path.value())),
           base::SysUTF8ToNSString(shell_quote(target_app_path.value()))];
@@ -281,6 +302,10 @@ bool SpawnSelfUpdateHelper(const base::FilePath& zip_path,
   NSTask* task = [[NSTask alloc] init];
   task.executableURL = [NSURL fileURLWithPath:@"/bin/bash"];
   task.arguments = @[ @"-c", script ];
+  NSFileHandle* dev_null = [NSFileHandle fileHandleWithNullDevice];
+  task.standardInput = dev_null;
+  task.standardOutput = dev_null;
+  task.standardError = dev_null;
   NSError* err = nil;
   if (![task launchAndReturnError:&err]) {
     if (error_out) {

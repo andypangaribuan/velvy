@@ -13,9 +13,12 @@
 #include "base/strings/string_util.h"
 #include "components/version_info/version_info.h"
 #include "crypto/hash.h"
+#include "net/base/load_flags.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/shared_url_loader_factory.h"
 #include "services/network/public/cpp/simple_url_loader.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
 #include "velvy/host/velvy_config_store.h"
 #include "velvy/host/velvy_mac_utils.h"
@@ -28,8 +31,20 @@ constexpr char kGitHubReleasesPage[] =
     "https://github.com/andypangaribuan/velvy/releases";
 constexpr char kLatestManifestUrl[] =
     "https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json";
+constexpr char kGitHubApiLatestUrl[] =
+    "https://api.github.com/repos/andypangaribuan/velvy/releases/latest";
 constexpr char kChromiumVersionApiUrl[] =
     "https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64/channels/stable/versions?pageSize=1";
+
+bool IsValidSha256Hex(const std::string& raw) {
+  if (raw.size() != 64) return false;
+  for (char c : raw) {
+    const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                     (c >= 'A' && c <= 'F');
+    if (!hex) return false;
+  }
+  return true;
+}
 
 bool IsTrustedReleaseDownloadUrl(const std::string& raw) {
   GURL u(raw);
@@ -141,11 +156,16 @@ base::DictValue VelvyUpdater::BuildStateDict() const {
 }
 
 void VelvyUpdater::CheckForUpdates(
-    network::mojom::URLLoaderFactory* loader_factory,
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     base::OnceCallback<void(base::DictValue)> callback) {
   if (!loader_factory) {
     status_ = "error";
     error_ = "Network loader unavailable.";
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+  if (status_ == "downloading" || status_ == "verifying" ||
+      status_ == "ready" || status_ == "installing") {
     if (callback) std::move(callback).Run(BuildStateDict());
     return;
   }
@@ -157,28 +177,41 @@ void VelvyUpdater::CheckForUpdates(
   req->url = GURL(kLatestManifestUrl);
   req->method = "GET";
   req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  req->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
   req->headers.SetHeader("Accept", "application/json");
+  req->headers.SetHeader("Cache-Control", "no-cache, no-store, max-age=0");
+  req->headers.SetHeader("Pragma", "no-cache");
+  req->headers.SetHeader("User-Agent", "Velvy/" + GetAppBundleVersion());
 
   manifest_loader_ = network::SimpleURLLoader::Create(
       std::move(req), MISSING_TRAFFIC_ANNOTATION);
-  manifest_loader_->SetTimeoutDuration(base::Seconds(10));
+  manifest_loader_->SetTimeoutDuration(base::Seconds(12));
+  auto* raw_factory = loader_factory.get();
   manifest_loader_->DownloadToString(
-      loader_factory,
+      raw_factory,
       base::BindOnce(&VelvyUpdater::OnManifestFetched, base::Unretained(this),
+                     std::move(loader_factory), /*allow_api_fallback=*/true,
                      std::move(callback)),
       512 * 1024);
 }
 
 void VelvyUpdater::OnManifestFetched(
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+    bool allow_api_fallback,
     base::OnceCallback<void(base::DictValue)> callback,
     std::optional<std::string> body) {
   manifest_loader_.reset();
   checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
 
   if (!body.has_value() || body->empty()) {
-    status_ = "up-to-date";
+    if (allow_api_fallback && loader_factory) {
+      FetchGithubApiFallback(std::move(loader_factory),
+                             /*manifest_failed=*/true, std::move(callback));
+      return;
+    }
+    status_ = "error";
     available_.reset();
-    error_.clear();
+    error_ = "Could not reach GitHub Releases. Please check your connection.";
     NotifyChanged();
     if (callback) std::move(callback).Run(BuildStateDict());
     return;
@@ -187,6 +220,11 @@ void VelvyUpdater::OnManifestFetched(
   auto parsed = base::JSONReader::ReadDict(
       *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   if (!parsed.has_value()) {
+    if (allow_api_fallback && loader_factory) {
+      FetchGithubApiFallback(std::move(loader_factory),
+                             /*manifest_failed=*/true, std::move(callback));
+      return;
+    }
     status_ = "error";
     error_ = "Invalid update manifest returned from GitHub Releases.";
     NotifyChanged();
@@ -196,8 +234,14 @@ void VelvyUpdater::OnManifestFetched(
 
   const std::string* ver = parsed->FindString("version");
   if (!ver || ver->empty()) {
+    if (allow_api_fallback && loader_factory) {
+      FetchGithubApiFallback(std::move(loader_factory),
+                             /*manifest_failed=*/true, std::move(callback));
+      return;
+    }
     status_ = "up-to-date";
     available_.reset();
+    error_.clear();
     NotifyChanged();
     if (callback) std::move(callback).Run(BuildStateDict());
     return;
@@ -205,45 +249,256 @@ void VelvyUpdater::OnManifestFetched(
 
   const std::string cur = GetAppBundleVersion();
   if (CompareSemVer(*ver, cur) > 0) {
+    // Support both nested `arm64: { zipUrl, dmgUrl, sha256, size }` (canonical
+    // latest.json generated by scripts/generate-release-manifest.mjs) and flat
+    // top-level fields.
+    const base::DictValue* arch = parsed->FindDict("arm64");
+    auto find_str = [&](const char* key) -> const std::string* {
+      if (arch) {
+        if (const auto* s = arch->FindString(key)) return s;
+      }
+      return parsed->FindString(key);
+    };
+    auto find_double = [&](const char* key) -> std::optional<double> {
+      if (arch) {
+        if (auto v = arch->FindDouble(key); v.has_value()) return v;
+      }
+      return parsed->FindDouble(key);
+    };
+
     AvailableRelease rel;
     rel.version = *ver;
     if (const auto* s = parsed->FindString("publishedAt")) rel.published_at = *s;
     if (const auto* s = parsed->FindString("notes")) rel.notes = *s;
-    if (const auto* s = parsed->FindString("releaseUrl")) {
+    if (const auto* s = parsed->FindString("releaseUrl");
+        s && !s->empty() &&
+        base::StartsWith(*s, kGitHubReleasesPage,
+                         base::CompareCase::SENSITIVE)) {
       rel.release_url = *s;
     } else {
       rel.release_url = kGitHubReleasesPage;
     }
-    if (const auto* s = parsed->FindString("zipUrl");
+    if (const auto* s = find_str("zipUrl");
         s && IsTrustedReleaseDownloadUrl(*s)) {
       rel.zip_url = *s;
     }
-    if (const auto* s = parsed->FindString("dmgUrl");
+    if (const auto* s = find_str("dmgUrl");
         s && IsTrustedReleaseDownloadUrl(*s)) {
       rel.dmg_url = *s;
     }
-    if (const auto* s = parsed->FindString("sha256")) {
+    if (const auto* s = find_str("sha256"); s && IsValidSha256Hex(*s)) {
       rel.sha256 = base::ToLowerASCII(*s);
     }
-    if (auto sz = parsed->FindDouble("size"); sz.has_value()) {
+    if (auto sz = find_double("size"); sz.has_value() && *sz > 0) {
       rel.size = static_cast<int64_t>(*sz);
     }
-    rel.can_auto_install = !rel.zip_url.empty() && rel.sha256.size() == 64;
+    const bool can_replace = CanSelfReplaceAppBundle(nullptr);
+    rel.can_auto_install =
+        can_replace && !rel.zip_url.empty() && rel.sha256.size() == 64;
     available_ = std::move(rel);
     status_ = "available";
     error_.clear();
-  } else {
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  // If latest.json reports <= currentVersion, cross-check the live GitHub
+  // Releases API once so fresh releases aren't hidden by GitHub's /latest
+  // redirect edge cache.
+  if (allow_api_fallback && loader_factory) {
+    FetchGithubApiFallback(std::move(loader_factory), /*manifest_failed=*/false,
+                           std::move(callback));
+    return;
+  }
+
+  available_.reset();
+  status_ = "up-to-date";
+  error_.clear();
+  NotifyChanged();
+  if (callback) std::move(callback).Run(BuildStateDict());
+}
+
+void VelvyUpdater::FetchGithubApiFallback(
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+    bool manifest_failed,
+    base::OnceCallback<void(base::DictValue)> callback) {
+  auto req = std::make_unique<network::ResourceRequest>();
+  req->url = GURL(kGitHubApiLatestUrl);
+  req->method = "GET";
+  req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  req->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
+  req->headers.SetHeader("Accept", "application/vnd.github+json");
+  req->headers.SetHeader("Cache-Control", "no-cache, no-store, max-age=0");
+  req->headers.SetHeader("User-Agent", "Velvy/" + GetAppBundleVersion());
+
+  manifest_loader_ = network::SimpleURLLoader::Create(
+      std::move(req), MISSING_TRAFFIC_ANNOTATION);
+  manifest_loader_->SetTimeoutDuration(base::Seconds(12));
+  manifest_loader_->SetAllowHttpErrorResults(true);
+  auto* raw_factory = loader_factory.get();
+  manifest_loader_->DownloadToString(
+      raw_factory,
+      base::BindOnce(&VelvyUpdater::OnGithubApiFetched, base::Unretained(this),
+                     std::move(loader_factory), manifest_failed,
+                     std::move(callback)),
+      512 * 1024);
+}
+
+void VelvyUpdater::OnGithubApiFetched(
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
+    bool manifest_failed,
+    base::OnceCallback<void(base::DictValue)> callback,
+    std::optional<std::string> body) {
+  int http_code = 0;
+  if (manifest_loader_ && manifest_loader_->ResponseInfo() &&
+      manifest_loader_->ResponseInfo()->headers) {
+    http_code = manifest_loader_->ResponseInfo()->headers->response_code();
+  }
+  manifest_loader_.reset();
+  checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
+
+  if (http_code == 404) {
     available_.reset();
     status_ = "up-to-date";
     error_.clear();
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
   }
 
+  if (!body.has_value() || body->empty() || http_code < 200 ||
+      http_code >= 300) {
+    if (manifest_failed) {
+      status_ = "error";
+      available_.reset();
+      error_ = http_code > 0
+                   ? "GitHub Releases returned HTTP " +
+                         base::NumberToString(http_code) + "."
+                   : "Could not reach GitHub Releases. Please check your connection.";
+    } else {
+      status_ = "up-to-date";
+      available_.reset();
+      error_.clear();
+    }
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  auto parsed = base::JSONReader::ReadDict(
+      *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!parsed.has_value()) {
+    status_ = manifest_failed ? "error" : "up-to-date";
+    available_.reset();
+    if (manifest_failed) {
+      error_ = "Invalid response from GitHub Releases API.";
+    } else {
+      error_.clear();
+    }
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  const std::string* tag = parsed->FindString("tag_name");
+  if (!tag || tag->empty()) {
+    available_.reset();
+    status_ = "up-to-date";
+    error_.clear();
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  std::string ver = *tag;
+  if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V')) ver.erase(0, 1);
+
+  const std::string cur = GetAppBundleVersion();
+  if (CompareSemVer(ver, cur) <= 0) {
+    available_.reset();
+    status_ = "up-to-date";
+    error_.clear();
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  // If the newer GitHub Release includes a `latest.json` asset, fetch THAT
+  // exact tag's manifest directly (bypasses /releases/latest redirect lag AND
+  // gives us the exact SHA-256 digest for 1-click auto-install!).
+  std::string tag_manifest_url;
+  std::string zip_url;
+  std::string dmg_url;
+  int64_t zip_size = 0;
+  if (const auto* assets = parsed->FindList("assets")) {
+    for (const auto& item : *assets) {
+      if (!item.is_dict()) continue;
+      const auto& d = item.GetDict();
+      const auto* name = d.FindString("name");
+      const auto* url = d.FindString("browser_download_url");
+      if (!name || !url || !IsTrustedReleaseDownloadUrl(*url)) continue;
+      const std::string lower = base::ToLowerASCII(*name);
+      if (lower == "latest.json") {
+        tag_manifest_url = *url;
+      } else if (base::EndsWith(lower, "arm64.zip")) {
+        zip_url = *url;
+        if (auto sz = d.FindDouble("size"); sz.has_value() && *sz > 0) {
+          zip_size = static_cast<int64_t>(*sz);
+        }
+      } else if (base::EndsWith(lower, "arm64.dmg")) {
+        dmg_url = *url;
+      }
+    }
+  }
+
+  if (!tag_manifest_url.empty() && loader_factory) {
+    auto req = std::make_unique<network::ResourceRequest>();
+    req->url = GURL(tag_manifest_url);
+    req->method = "GET";
+    req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+    req->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
+    req->headers.SetHeader("Accept", "application/json");
+    req->headers.SetHeader("Cache-Control", "no-cache, no-store, max-age=0");
+    req->headers.SetHeader("User-Agent", "Velvy/" + GetAppBundleVersion());
+
+    manifest_loader_ = network::SimpleURLLoader::Create(
+        std::move(req), MISSING_TRAFFIC_ANNOTATION);
+    manifest_loader_->SetTimeoutDuration(base::Seconds(12));
+    auto* raw_factory = loader_factory.get();
+    manifest_loader_->DownloadToString(
+        raw_factory,
+        base::BindOnce(&VelvyUpdater::OnManifestFetched, base::Unretained(this),
+                       std::move(loader_factory), /*allow_api_fallback=*/false,
+                       std::move(callback)),
+        512 * 1024);
+    return;
+  }
+
+  AvailableRelease rel;
+  rel.version = ver;
+  if (const auto* s = parsed->FindString("published_at")) rel.published_at = *s;
+  if (const auto* s = parsed->FindString("body")) rel.notes = *s;
+  if (const auto* s = parsed->FindString("html_url");
+      s && base::StartsWith(*s, kGitHubReleasesPage,
+                            base::CompareCase::SENSITIVE)) {
+    rel.release_url = *s;
+  } else {
+    rel.release_url = kGitHubReleasesPage;
+  }
+  rel.zip_url = zip_url;
+  rel.dmg_url = dmg_url;
+  rel.size = zip_size;
+  rel.can_auto_install = false;  // No verified SHA-256 without latest.json
+  available_ = std::move(rel);
+  status_ = "available";
+  error_.clear();
   NotifyChanged();
   if (callback) std::move(callback).Run(BuildStateDict());
 }
 
 void VelvyUpdater::DownloadUpdate(
-    network::mojom::URLLoaderFactory* loader_factory,
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     base::OnceCallback<void(base::DictValue)> callback) {
   if (!loader_factory || !available_.has_value() ||
       available_->zip_url.empty()) {
@@ -271,6 +526,8 @@ void VelvyUpdater::DownloadUpdate(
   req->url = GURL(available_->zip_url);
   req->method = "GET";
   req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  req->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
+  req->headers.SetHeader("User-Agent", "Velvy/" + GetAppBundleVersion());
 
   download_loader_ = network::SimpleURLLoader::Create(
       std::move(req), MISSING_TRAFFIC_ANNOTATION);
@@ -278,7 +535,7 @@ void VelvyUpdater::DownloadUpdate(
       base::BindRepeating(&VelvyUpdater::OnDownloadProgress,
                           base::Unretained(this)));
   download_loader_->DownloadToFile(
-      loader_factory,
+      loader_factory.get(),
       base::BindOnce(&VelvyUpdater::OnDownloadComplete, base::Unretained(this),
                      std::move(callback)),
       dest);
@@ -296,7 +553,17 @@ void VelvyUpdater::OnDownloadProgress(uint64_t current) {
 void VelvyUpdater::OnDownloadComplete(
     base::OnceCallback<void(base::DictValue)> callback,
     base::FilePath path) {
+  const GURL final_url =
+      download_loader_ ? download_loader_->GetFinalURL() : GURL();
   download_loader_.reset();
+  if (final_url.is_valid() && !IsTrustedReleaseDownloadUrl(final_url.spec())) {
+    if (!path.empty()) base::DeleteFile(path);
+    status_ = "error";
+    error_ = "Blocked untrusted redirect host during update download.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
   if (path.empty() || !base::PathExists(path)) {
     status_ = "error";
     error_ = "Update download failed.";
@@ -405,17 +672,17 @@ base::ListValue VelvyUpdater::BuildTechStackItems() const {
       "Dual-Host Shared UI macOS Apple Silicon Browser", GetAppBundleVersion(),
       available_.has_value() ? available_->version : GetAppBundleVersion(),
       available_.has_value() ? "update-available" : "latest");
-  add("react", "React", "ui", "Shared Velvy Shell & Overlay UI", "19.2.5",
-      "19.2.5", "latest");
+  add("react", "React", "ui", "Shared Velvy Shell & Overlay UI", "19.3.1",
+      "19.3.1", "latest");
   add("tailwind", "Tailwind CSS", "ui", "Design tokens & Dark/Light theme",
-      "4.2.2", "4.2.2", "latest");
+      "4.3.5", "4.3.5", "latest");
   add("vite", "Vite", "toolchain", "Shared WebUI bundler", "8.4.2", "8.4.2",
       "latest");
   return items;
 }
 
 void VelvyUpdater::CheckTechStackUpdates(
-    network::mojom::URLLoaderFactory* loader_factory,
+    scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     base::OnceCallback<void(base::DictValue)> callback) {
   base::OnceClosure reply = base::BindOnce(
       [](VelvyUpdater* self, base::OnceCallback<void(base::DictValue)> cb) {
@@ -453,7 +720,7 @@ void VelvyUpdater::CheckTechStackUpdates(
       std::move(req), MISSING_TRAFFIC_ANNOTATION);
   tech_loader_->SetTimeoutDuration(base::Seconds(8));
   tech_loader_->DownloadToString(
-      loader_factory,
+      loader_factory.get(),
       base::BindOnce(
           [](VelvyUpdater* self, base::OnceClosure done,
              std::optional<std::string> body) {

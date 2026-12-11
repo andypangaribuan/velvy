@@ -173,13 +173,17 @@ export class CdpClient {
     this.ws.send(JSON.stringify({ id, method, params }));
   }
 
-  async eval(expr, userGesture = false) {
-    const res = await this.send('Runtime.evaluate', {
-      expression: expr,
-      awaitPromise: true,
-      returnByValue: true,
-      userGesture
-    });
+  async eval(expr, userGesture = false, timeoutMs = 15000) {
+    const res = await this.send(
+      'Runtime.evaluate',
+      {
+        expression: expr,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture
+      },
+      timeoutMs
+    );
     if (res.exceptionDetails) {
       throw new Error(
         res.exceptionDetails.exception?.description ||

@@ -592,9 +592,9 @@ try {
     );
 
     const localSug = await shell.eval(`window.velvy.fetchSearchSuggestions('http://localhost:8080')`);
-    const liveSug = await shell.eval(`window.velvy.fetchSearchSuggestions('chromium browser')`);
-    const updateState = await shell.eval('window.velvy.checkAppUpdate()');
-    const techStack = await shell.eval('window.velvy.checkTechStackUpdates()');
+    const liveSug = await shell.eval(`window.velvy.fetchSearchSuggestions('chromium browser')`, false, 20000);
+    const updateState = await shell.eval('window.velvy.checkAppUpdate()', false, 25000);
+    const techStack = await shell.eval('window.velvy.checkTechStackUpdates()', false, 20000);
     const chromiumTech = techStack?.items?.find((x) => x.id === 'chromium');
     const updateStatusOk =
       updateState?.status === 'up-to-date' ||

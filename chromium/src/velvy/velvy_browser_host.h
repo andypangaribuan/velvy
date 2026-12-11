@@ -18,6 +18,7 @@
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/find_in_page/find_result_observer.h"
+#include "components/permissions/permission_prompt.h"
 #include "content/public/browser/certificate_request_result_type.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/login_delegate.h"
@@ -127,6 +128,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   class TabObserver;
   class UiWebContentsDelegate;
   class GlanceWebContentsDelegate;
+  class VelvyPermissionPrompt;
 
   struct TabRecord {
     std::string id;
@@ -167,9 +169,16 @@ class VelvyBrowserHost : public TabStripModelObserver,
   };
 
   struct PendingPermissionPrompt {
+    PendingPermissionPrompt();
+    ~PendingPermissionPrompt();
+    PendingPermissionPrompt(PendingPermissionPrompt&&);
+    PendingPermissionPrompt& operator=(PendingPermissionPrompt&&);
+
     std::string host;
     std::string permission;
     base::WeakPtr<content::WebContents> web_contents;
+    base::WeakPtr<permissions::PermissionPrompt::Delegate> permission_delegate;
+    bool uses_geo_options = false;
     std::optional<content::MediaStreamRequest> media_request;
     content::MediaResponseCallback media_callback;
   };
@@ -332,6 +341,25 @@ class VelvyBrowserHost : public TabStripModelObserver,
   bool HandleMediaPermissionRequest(content::WebContents* wc,
                                     const content::MediaStreamRequest& request,
                                     content::MediaResponseCallback* cb);
+  std::unique_ptr<permissions::PermissionPrompt> CreateVelvyPermissionPrompt(
+      content::WebContents* wc,
+      permissions::PermissionPrompt::Delegate* delegate);
+  void OnPermissionPromptDestroyed(const std::string& req_id);
+  void SyncSavedPermissionsToHostContentSettingsMap();
+  void ApplySitePermissionToHostContentSettingsMap(
+      const std::string& host,
+      const std::string& permission,
+      const std::optional<std::string>& decision);
+  void SetSitePermissionRule(const std::string& raw_host,
+                             const std::string& permission,
+                             const std::string& decision);
+  void RevokeSitePermissionRule(const std::string& raw_host,
+                                const std::string& permission);
+  void ResetSitePermissionRules(const std::string& raw_host);
+  std::optional<std::string> LookupEffectiveSitePermissionDecision(
+      const std::string& host,
+      const std::string& permission) const;
+  base::ListValue BuildPrivateSessionSitePermissions() const;
   void OnLinkHoverTargetUrl(content::WebContents* wc, const GURL& url);
   void ApplyPageModificationsToWebContents(content::WebContents* wc,
                                            const std::string& url) const;
@@ -413,9 +441,11 @@ class VelvyBrowserHost : public TabStripModelObserver,
   std::unique_ptr<network::SimpleURLLoader> suggestions_loader_;
   std::string last_hover_url_;
 
-  // Private-window memory-only popup-blocker overrides
+  // Private-window memory-only popup-blocker & site permission overrides
   std::set<std::string> private_block_new_tabs_hosts_;
   std::set<std::string> private_allow_new_tabs_hosts_;
+  std::map<std::string, base::DictValue> private_site_permissions_;
+  std::set<std::string> private_revoked_permissions_;
 
   // Connected WebUI handlers (shell + overlay)
   std::set<raw_ptr<VelvyWebUIHandler>> ui_handlers_;

@@ -25,6 +25,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
@@ -43,11 +44,17 @@
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/common/chrome_isolated_world_ids.h"
 #include "chrome/common/webui_url_constants.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
+#include "components/content_settings/core/common/content_settings_utils.h"
 #include "components/download/public/common/download_item.h"
 #include "components/favicon/content/content_favicon_driver.h"
 #include "components/find_in_page/find_tab_helper.h"
 #include "components/find_in_page/find_types.h"
 #include "components/input/native_web_keyboard_event.h"
+#include "components/permissions/permission_request.h"
+#include "components/permissions/request_type.h"
 #include "components/version_info/version_info.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -79,6 +86,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/hit_test.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/base/window_open_disposition.h"
 #include "ui/compositor/layer.h"
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/codec/png_codec.h"
@@ -154,6 +162,28 @@ std::string NormalizeHost(const std::string& url_or_host) {
   }
   if (!parsed.is_valid()) return "";
   return base::ToLowerASCII(parsed.host());
+}
+
+std::string NormalizeSiteHostWithPort(const std::string& url_or_host) {
+  std::string trimmed =
+      base::ToLowerASCII(base::TrimWhitespaceASCII(url_or_host, base::TRIM_ALL));
+  if (trimmed.empty()) return "";
+  GURL parsed(trimmed);
+  if (!parsed.is_valid() || !parsed.has_host()) {
+    parsed = GURL("https://" + trimmed);
+  }
+  if (!parsed.is_valid() || !parsed.has_host()) return "";
+  std::string host = base::ToLowerASCII(parsed.host());
+  if (parsed.has_port()) {
+    const int port = parsed.IntPort();
+    const bool is_default =
+        (parsed.SchemeIs("http") && port == 80) ||
+        (parsed.SchemeIs("https") && port == 443);
+    if (port > 0 && !is_default) {
+      host += ":" + base::NumberToString(port);
+    }
+  }
+  return host;
 }
 
 bool MatchesGlobOrSubstring(const std::string& pattern_raw,
@@ -634,6 +664,30 @@ class VelvyBrowserHost::UiWebContentsDelegate
       const input::NativeWebKeyboardEvent& event) override {
     return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
   }
+  content::WebContents* OpenURLFromTab(
+      content::WebContents* source,
+      const content::OpenURLParams& params,
+      base::OnceCallback<void(content::NavigationHandle&)>
+          navigation_handle_callback) override {
+    if (!params.url.is_valid()) return nullptr;
+    if (params.disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB ||
+        params.disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
+        params.disposition == WindowOpenDisposition::NEW_POPUP) {
+      host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
+                                 false, /*activate=*/false);
+      return nullptr;
+    }
+    if (source) {
+      content::NavigationController::LoadURLParams load_params(params.url);
+      load_params.referrer = params.referrer;
+      load_params.transition_type = params.transition;
+      load_params.extra_headers = params.extra_headers;
+      load_params.is_renderer_initiated = params.is_renderer_initiated;
+      source->GetController().LoadURLWithParams(load_params);
+      return source;
+    }
+    return nullptr;
+  }
 
   bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
                          const content::ContextMenuParams& params) override {
@@ -701,6 +755,30 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
     return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
+  }
+  content::WebContents* OpenURLFromTab(
+      content::WebContents* source,
+      const content::OpenURLParams& params,
+      base::OnceCallback<void(content::NavigationHandle&)>
+          navigation_handle_callback) override {
+    if (!params.url.is_valid()) return nullptr;
+    if (params.disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB ||
+        params.disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
+        params.disposition == WindowOpenDisposition::NEW_POPUP) {
+      host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
+                                 false, /*activate=*/false);
+      return nullptr;
+    }
+    if (source) {
+      content::NavigationController::LoadURLParams load_params(params.url);
+      load_params.referrer = params.referrer;
+      load_params.transition_type = params.transition;
+      load_params.extra_headers = params.extra_headers;
+      load_params.is_renderer_initiated = params.is_renderer_initiated;
+      source->GetController().LoadURLWithParams(load_params);
+      return source;
+    }
+    return nullptr;
   }
 
  private:
@@ -812,6 +890,7 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
                           base::Unretained(this)));
 
   EnsureGlobalHooksRegistered();
+  SyncSavedPermissionsToHostContentSettingsMap();
   ApplyThemeAndWindowAppearance();
 
   // Install per-window macOS AppKit local NSEvent monitor BEFORE Chromium's
@@ -866,6 +945,14 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   }
   pending_auth_prompts_.clear();
   for (auto& [id, p] : pending_permission_prompts_) {
+    if (p.permission_delegate) {
+      PromptOptions opts =
+          p.uses_geo_options
+              ? PromptOptions(GeolocationPromptOptions{
+                    .selected_accuracy = GeolocationAccuracy::kPrecise})
+              : PromptOptions(std::monostate());
+      p.permission_delegate->Dismiss(opts);
+    }
     if (p.media_callback) {
       std::move(p.media_callback)
           .Run(blink::mojom::StreamDevicesSet(),
@@ -1309,14 +1396,16 @@ bool VelvyBrowserHost::IsTabSwitcherOpen() const {
 bool VelvyBrowserHost::IsTransientBarOpen() const {
   if (!overlay_state_.has_value()) return false;
   const std::string* type = overlay_state_->FindString("type");
-  return type && (*type == "command-bar" || *type == "find");
+  return type &&
+         (*type == "command-bar" || *type == "find" || *type == "site-info");
 }
 
 bool VelvyBrowserHost::IsBlockingModalOpen() const {
   if (!overlay_state_.has_value()) return false;
   const std::string* type = overlay_state_->FindString("type");
   if (!type) return false;
-  return *type != "tab-switcher" && *type != "command-bar" && *type != "find";
+  return *type != "tab-switcher" && *type != "command-bar" && *type != "find" &&
+         *type != "site-info";
 }
 
 bool VelvyBrowserHost::IsOverlayFocused() const {
@@ -1678,10 +1767,22 @@ void VelvyBrowserHost::DismissOverlay() {
         if (it != pending_permission_prompts_.end()) {
           auto p = std::move(it->second);
           pending_permission_prompts_.erase(it);
+          // Clear overlay BEFORE calling delegate->Dismiss() so re-entrant
+          // ~VelvyPermissionPrompt() sees the request already resolved.
+          overlay_state_.reset();
+          if (p.permission_delegate) {
+            PromptOptions opts =
+                p.uses_geo_options
+                    ? PromptOptions(GeolocationPromptOptions{
+                          .selected_accuracy = GeolocationAccuracy::kPrecise})
+                    : PromptOptions(std::monostate());
+            p.permission_delegate->Dismiss(opts);
+          }
           if (p.media_callback) {
             std::move(p.media_callback)
                 .Run(blink::mojom::StreamDevicesSet(),
-                     blink::mojom::MediaStreamRequestResult::PERMISSION_DISMISSED,
+                     blink::mojom::MediaStreamRequestResult::
+                         PERMISSION_DISMISSED,
                      nullptr);
           }
         }
@@ -2963,14 +3064,20 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
   if (url.empty()) return "";
 
   // Auto-route matching URLs to their configured Space (never in Private window).
+  // Only switch the user's active Space when activating the tab in foreground;
+  // background tabs route silently to their target Space without stealing focus.
+  std::string target_space_id = active_space_id_;
   if (kind == "today" && !is_private_window_) {
     std::string routed_space = MatchSpaceRoutingRule(url);
-    if (!routed_space.empty() && routed_space != active_space_id_) {
-      if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-      active_space_id_ = routed_space;
-      auto* store = VelvyConfigStore::GetInstance();
-      store->mutable_config().Set("activeSpaceId", active_space_id_);
-      store->Save();
+    if (!routed_space.empty()) {
+      target_space_id = routed_space;
+      if (activate && routed_space != active_space_id_) {
+        if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+        active_space_id_ = routed_space;
+        auto* store = VelvyConfigStore::GetInstance();
+        store->mutable_config().Set("activeSpaceId", active_space_id_);
+        store->Save();
+      }
     }
   }
 
@@ -2987,7 +3094,7 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     rec = created.get();
     tabs_.push_back(std::move(created));
   }
-  rec->space_id = active_space_id_;
+  rec->space_id = target_space_id;
   rec->kind = kind;
   rec->favorite_id = favorite_id;
   rec->pinned_id = pinned_id;
@@ -5179,6 +5286,9 @@ base::DictValue VelvyBrowserHost::BuildSnapshot() const {
   }
   snap.Set("blockNewTabsHosts", std::move(blocked_hosts));
   snap.Set("blockNewTabsAllowedHosts", std::move(allowed_hosts));
+  if (is_private_window_) {
+    snap.Set("sessionSitePermissions", BuildPrivateSessionSitePermissions());
+  }
   if (!secure_dns_error_.empty()) {
     snap.Set("secureDnsApplyError", secure_dns_error_);
   } else {
@@ -6906,24 +7016,27 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       const bool allow =
           (decision == "allow-always" || decision == "allow-once");
       if ((decision == "allow-always" || decision == "deny-always") &&
-          !is_private_window_ && prompt.permission != "openExternal") {
-        if (auto* perms = store->mutable_config().FindList("sitePermissions")) {
-          perms->EraseIf([&prompt](const base::Value& v) {
-            return v.is_dict() && v.GetDict().FindString("host") &&
-                   *v.GetDict().FindString("host") == prompt.host &&
-                   v.GetDict().FindString("permission") &&
-                   *v.GetDict().FindString("permission") == prompt.permission;
-          });
-          base::DictValue rule;
-          rule.Set("host", prompt.host);
-          rule.Set("permission", prompt.permission);
-          rule.Set("decision", allow ? "allow" : "deny");
-          rule.Set("updatedAt", VelvyConfigStore::CurrentIsoTimestamp());
-          perms->Append(std::move(rule));
-          store->Save();
-        }
+          !(prompt.permission == "openExternal" && allow)) {
+        SetSitePermissionRule(prompt.host, prompt.permission,
+                              allow ? "allow" : "deny");
       }
-      if (prompt.media_callback) {
+      DismissOverlay();
+      if (prompt.permission_delegate) {
+        PromptOptions opts =
+            prompt.uses_geo_options
+                ? PromptOptions(GeolocationPromptOptions{
+                      .selected_accuracy = GeolocationAccuracy::kPrecise})
+                : PromptOptions(std::monostate());
+        if (decision == "allow-always") {
+          prompt.permission_delegate->Accept(opts);
+        } else if (decision == "allow-once") {
+          prompt.permission_delegate->AcceptThisTime(opts);
+        } else if (decision == "deny-always") {
+          prompt.permission_delegate->Deny(opts);
+        } else {
+          prompt.permission_delegate->Dismiss(opts);
+        }
+      } else if (prompt.media_callback) {
         if (allow && prompt.web_contents && prompt.media_request.has_value()) {
           MediaCaptureDevicesDispatcher::GetInstance()
               ->ProcessMediaAccessRequest(prompt.web_contents.get(),
@@ -6937,7 +7050,6 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
                    nullptr);
         }
       }
-      DismissOverlay();
       BroadcastAllHosts();
     }
     reply_ok();
@@ -7019,20 +7131,29 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     return;
   }
 
-  if (channel == "velvy:revoke-site-permission" && args.size() >= 2 &&
-      args[0].is_string() && args[1].is_string()) {
-    const std::string host = NormalizeHost(args[0].GetString());
-    const std::string perm = args[1].GetString();
-    if (auto* perms = store->mutable_config().FindList("sitePermissions")) {
-      perms->EraseIf([&host, &perm](const base::Value& v) {
-        return v.is_dict() && v.GetDict().FindString("host") &&
-               *v.GetDict().FindString("host") == host &&
-               v.GetDict().FindString("permission") &&
-               *v.GetDict().FindString("permission") == perm;
-      });
-      store->Save();
+  if (channel == "velvy:set-site-permission" && args.size() >= 3 &&
+      args[0].is_string() && args[1].is_string() && args[2].is_string()) {
+    const std::string decision = args[2].GetString();
+    if (decision == "allow" || decision == "deny") {
+      SetSitePermissionRule(args[0].GetString(), args[1].GetString(), decision);
       BroadcastAllHosts();
     }
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:revoke-site-permission" && args.size() >= 2 &&
+      args[0].is_string() && args[1].is_string()) {
+    RevokeSitePermissionRule(args[0].GetString(), args[1].GetString());
+    BroadcastAllHosts();
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:reset-site-permissions" && !args.empty() &&
+      args[0].is_string()) {
+    ResetSitePermissionRules(args[0].GetString());
+    BroadcastAllHosts();
     reply_ok();
     return;
   }
@@ -7335,6 +7456,16 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
         }
         return false;
       }));
+
+  VelvyHooks::SetPermissionPromptFactory(base::BindRepeating(
+      [](content::WebContents* wc,
+         permissions::PermissionPrompt::Delegate* delegate)
+          -> std::unique_ptr<permissions::PermissionPrompt> {
+        if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
+          return host->CreateVelvyPermissionPrompt(wc, delegate);
+        }
+        return nullptr;
+      }));
 }
 
 std::string VelvyBrowserHost::MatchSpaceRoutingRule(
@@ -7478,24 +7609,182 @@ VelvyBrowserHost::HandleHttpAuthRequest(
       weak_factory_.GetWeakPtr(), req_id));
 }
 
-bool VelvyBrowserHost::HandleMediaPermissionRequest(
-    content::WebContents* wc,
-    const content::MediaStreamRequest& request,
-    content::MediaResponseCallback* cb) {
-  if (!wc || !cb || !*cb) return false;
-  const std::string host = NormalizeHost(request.security_origin.spec());
-  if (host.empty()) return false;
+VelvyBrowserHost::PendingPermissionPrompt::PendingPermissionPrompt() = default;
+VelvyBrowserHost::PendingPermissionPrompt::~PendingPermissionPrompt() = default;
+VelvyBrowserHost::PendingPermissionPrompt::PendingPermissionPrompt(
+    PendingPermissionPrompt&&) = default;
+VelvyBrowserHost::PendingPermissionPrompt&
+VelvyBrowserHost::PendingPermissionPrompt::operator=(
+    PendingPermissionPrompt&&) = default;
 
-  const bool is_display =
-      request.video_type ==
-          blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
-      request.video_type ==
-          blink::mojom::MediaStreamType::GUM_DESKTOP_VIDEO_CAPTURE ||
-      request.video_type ==
-          blink::mojom::MediaStreamType::GUM_TAB_VIDEO_CAPTURE;
-  const std::string perm_type = is_display ? "display-capture" : "media";
+class VelvyBrowserHost::VelvyPermissionPrompt
+    : public permissions::PermissionPrompt {
+ public:
+  VelvyPermissionPrompt(base::WeakPtr<VelvyBrowserHost> host,
+                        std::string request_id)
+      : host_(std::move(host)), request_id_(std::move(request_id)) {}
 
-  // Check saved per-site permission rules first.
+  ~VelvyPermissionPrompt() override {
+    if (host_) {
+      host_->OnPermissionPromptDestroyed(request_id_);
+    }
+  }
+
+  bool UpdateAnchor() override { return true; }
+
+  TabSwitchingBehavior GetTabSwitchingBehavior() override {
+    return TabSwitchingBehavior::kDestroyPromptButKeepRequestPending;
+  }
+
+  permissions::PermissionPromptDisposition GetPromptDisposition()
+      const override {
+    return permissions::PermissionPromptDisposition::ANCHORED_BUBBLE;
+  }
+
+  bool IsAskPrompt() const override { return true; }
+
+  std::optional<gfx::Rect> GetViewBoundsInScreen() const override {
+    return std::nullopt;
+  }
+
+  std::vector<permissions::ElementAnchoredBubbleVariant> GetPromptVariants()
+      const override {
+    return {};
+  }
+
+  std::optional<permissions::feature_params::PermissionElementPromptPosition>
+  GetPromptPosition() const override {
+    return std::nullopt;
+  }
+
+ private:
+  base::WeakPtr<VelvyBrowserHost> host_;
+  std::string request_id_;
+};
+
+namespace {
+
+constexpr const char* kCanonicalSitePermissions[] = {
+    "geolocation",      "camera",            "microphone",
+    "notifications",    "display-capture",   "clipboard-read",
+    "midi",             "sensors",           "window-management",
+    "idle-detection",   "speaker-selection", "local-network",
+    "openExternal"};
+
+bool IsCanonicalSitePermission(const std::string& perm) {
+  for (const char* p : kCanonicalSitePermissions) {
+    if (perm == p) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void VelvyBrowserHost::ApplySitePermissionToHostContentSettingsMap(
+    const std::string& host,
+    const std::string& permission,
+    const std::optional<std::string>& decision) {
+  if (!browser_view_ || !browser_view_->GetProfile() || host.empty()) return;
+  auto* map =
+      HostContentSettingsMapFactory::GetForProfile(browser_view_->GetProfile());
+  if (!map) return;
+
+  std::vector<GURL> origins;
+  GURL https_url("https://" + host + "/");
+  GURL http_url("http://" + host + "/");
+  if (https_url.is_valid()) origins.push_back(https_url);
+  if (http_url.is_valid()) origins.push_back(http_url);
+
+  const ContentSetting cs =
+      !decision.has_value()
+          ? CONTENT_SETTING_DEFAULT
+          : (*decision == "allow" ? CONTENT_SETTING_ALLOW
+                                  : CONTENT_SETTING_BLOCK);
+
+  auto apply_type = [&](ContentSettingsType type) {
+    for (const GURL& origin : origins) {
+      if (type == ContentSettingsType::GEOLOCATION_WITH_OPTIONS) {
+        if (!decision.has_value()) {
+          map->SetPermissionSettingDefaultScope(origin, origin, type,
+                                                std::nullopt);
+        } else {
+          GeolocationSetting geo;
+          const PermissionOption opt = *decision == "allow"
+                                           ? PermissionOption::kAllowed
+                                           : PermissionOption::kDenied;
+          geo.approximate = opt;
+          geo.precise = opt;
+          map->SetPermissionSettingDefaultScope(origin, origin, type, geo);
+        }
+      } else {
+        map->SetContentSettingDefaultScope(origin, origin, type, cs);
+      }
+    }
+  };
+
+  if (permission == "geolocation") {
+    apply_type(content_settings::GeolocationContentSettingsType());
+  } else if (permission == "camera") {
+    apply_type(ContentSettingsType::MEDIASTREAM_CAMERA);
+  } else if (permission == "microphone") {
+    apply_type(ContentSettingsType::MEDIASTREAM_MIC);
+  } else if (permission == "media") {
+    apply_type(ContentSettingsType::MEDIASTREAM_CAMERA);
+    apply_type(ContentSettingsType::MEDIASTREAM_MIC);
+  } else if (permission == "notifications") {
+    apply_type(ContentSettingsType::NOTIFICATIONS);
+  } else if (permission == "clipboard-read") {
+    apply_type(ContentSettingsType::CLIPBOARD_READ_WRITE);
+  } else if (permission == "midi") {
+    apply_type(ContentSettingsType::MIDI_SYSEX);
+  } else if (permission == "sensors") {
+    apply_type(ContentSettingsType::SENSORS);
+  } else if (permission == "window-management") {
+    apply_type(ContentSettingsType::WINDOW_MANAGEMENT);
+  } else if (permission == "idle-detection") {
+    apply_type(ContentSettingsType::IDLE_DETECTION);
+  } else if (permission == "speaker-selection") {
+    apply_type(ContentSettingsType::SPEAKER_SELECTION);
+  } else if (permission == "local-network") {
+    apply_type(ContentSettingsType::LOCAL_NETWORK_ACCESS);
+    apply_type(ContentSettingsType::LOCAL_NETWORK);
+    apply_type(ContentSettingsType::LOOPBACK_NETWORK);
+  }
+}
+
+void VelvyBrowserHost::SyncSavedPermissionsToHostContentSettingsMap() {
+  const auto* perms =
+      VelvyConfigStore::GetInstance()->config().FindList("sitePermissions");
+  if (!perms) return;
+  for (const auto& item : *perms) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    const std::string* h = d.FindString("host");
+    const std::string* p = d.FindString("permission");
+    const std::string* dec = d.FindString("decision");
+    if (h && p && dec && (*dec == "allow" || *dec == "deny")) {
+      ApplySitePermissionToHostContentSettingsMap(*h, *p, *dec);
+    }
+  }
+}
+
+std::optional<std::string>
+VelvyBrowserHost::LookupEffectiveSitePermissionDecision(
+    const std::string& host,
+    const std::string& permission) const {
+  if (host.empty()) return std::nullopt;
+  const std::string key = host + "::" + permission;
+  if (is_private_window_) {
+    if (auto it = private_site_permissions_.find(key);
+        it != private_site_permissions_.end()) {
+      if (const auto* dec = it->second.FindString("decision")) {
+        return *dec;
+      }
+    }
+    if (private_revoked_permissions_.count(key)) {
+      return std::nullopt;
+    }
+  }
   if (const auto* perms = VelvyConfigStore::GetInstance()->config().FindList(
           "sitePermissions")) {
     for (const auto& item : *perms) {
@@ -7504,18 +7793,327 @@ bool VelvyBrowserHost::HandleMediaPermissionRequest(
       const auto* ph = d.FindString("host");
       const auto* pt = d.FindString("permission");
       const auto* dec = d.FindString("decision");
-      if (ph && pt && dec && *ph == host && *pt == perm_type) {
-        if (*dec == "allow") {
-          MediaCaptureDevicesDispatcher::GetInstance()
-              ->ProcessMediaAccessRequest(wc, request, std::move(*cb), nullptr);
-          return true;
-        }
-        std::move(*cb).Run(
-            blink::mojom::StreamDevicesSet(),
-            blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
-        return true;
+      if (ph && pt && dec && *ph == host && *pt == permission) {
+        return *dec;
       }
     }
+  }
+  return std::nullopt;
+}
+
+base::ListValue VelvyBrowserHost::BuildPrivateSessionSitePermissions() const {
+  std::map<std::string, base::DictValue> merged;
+  if (const auto* perms = VelvyConfigStore::GetInstance()->config().FindList(
+          "sitePermissions")) {
+    for (const auto& item : *perms) {
+      if (!item.is_dict()) continue;
+      const auto& d = item.GetDict();
+      const auto* ph = d.FindString("host");
+      const auto* pt = d.FindString("permission");
+      if (!ph || !pt) continue;
+      std::string key = *ph + "::" + *pt;
+      if (private_revoked_permissions_.count(key)) continue;
+      merged[key] = d.Clone();
+    }
+  }
+  for (const auto& [key, rule] : private_site_permissions_) {
+    merged[key] = rule.Clone();
+  }
+  base::ListValue out;
+  for (auto& [key, rule] : merged) {
+    out.Append(std::move(rule));
+  }
+  return out;
+}
+
+void VelvyBrowserHost::SetSitePermissionRule(const std::string& raw_host,
+                                             const std::string& permission,
+                                             const std::string& decision) {
+  const std::string host = NormalizeSiteHostWithPort(raw_host);
+  if (host.empty()) return;
+  if (decision != "allow" && decision != "deny") return;
+  if (permission != "media" && !IsCanonicalSitePermission(permission)) return;
+  // Security invariant: never persist blanket 'allow' for external apps.
+  if (permission == "openExternal" && decision == "allow") return;
+
+  std::vector<std::string> targets;
+  if (permission == "media") {
+    targets = {"camera", "microphone"};
+  } else {
+    targets = {permission};
+  }
+  const std::string now = VelvyConfigStore::CurrentIsoTimestamp();
+
+  if (is_private_window_) {
+    for (const auto& perm : targets) {
+      std::string key = host + "::" + perm;
+      private_revoked_permissions_.erase(key);
+      base::DictValue rule;
+      rule.Set("host", host);
+      rule.Set("permission", perm);
+      rule.Set("decision", decision);
+      rule.Set("updatedAt", now);
+      private_site_permissions_[key] = std::move(rule);
+      ApplySitePermissionToHostContentSettingsMap(host, perm, decision);
+    }
+    return;
+  }
+
+  auto* store = VelvyConfigStore::GetInstance();
+  if (auto* perms = store->mutable_config().FindList("sitePermissions")) {
+    for (const auto& perm : targets) {
+      perms->EraseIf([&host, &perm](const base::Value& v) {
+        if (!v.is_dict()) return false;
+        const auto* vh = v.GetDict().FindString("host");
+        const auto* vp = v.GetDict().FindString("permission");
+        if (!vh || !vp || *vh != host) return false;
+        return *vp == perm ||
+               ((perm == "camera" || perm == "microphone") && *vp == "media");
+      });
+      base::DictValue rule;
+      rule.Set("host", host);
+      rule.Set("permission", perm);
+      rule.Set("decision", decision);
+      rule.Set("updatedAt", now);
+      perms->Append(std::move(rule));
+      ApplySitePermissionToHostContentSettingsMap(host, perm, decision);
+    }
+    store->Save();
+  }
+}
+
+void VelvyBrowserHost::RevokeSitePermissionRule(const std::string& raw_host,
+                                                const std::string& permission) {
+  const std::string host = NormalizeSiteHostWithPort(raw_host);
+  if (host.empty()) return;
+
+  std::vector<std::string> drop_perms;
+  if (permission == "media") {
+    drop_perms = {"media", "camera", "microphone"};
+  } else if (permission == "camera" || permission == "microphone") {
+    drop_perms = {permission, "media"};
+  } else {
+    drop_perms = {permission};
+  }
+
+  if (is_private_window_) {
+    for (const auto& perm : drop_perms) {
+      std::string key = host + "::" + perm;
+      private_site_permissions_.erase(key);
+      private_revoked_permissions_.insert(key);
+      ApplySitePermissionToHostContentSettingsMap(host, perm, std::nullopt);
+    }
+    return;
+  }
+
+  auto* store = VelvyConfigStore::GetInstance();
+  if (auto* perms = store->mutable_config().FindList("sitePermissions")) {
+    perms->EraseIf([&host, &drop_perms](const base::Value& v) {
+      if (!v.is_dict()) return false;
+      const auto* vh = v.GetDict().FindString("host");
+      const auto* vp = v.GetDict().FindString("permission");
+      if (!vh || !vp || *vh != host) return false;
+      return std::find(drop_perms.begin(), drop_perms.end(), *vp) !=
+             drop_perms.end();
+    });
+    store->Save();
+  }
+  for (const auto& perm : drop_perms) {
+    ApplySitePermissionToHostContentSettingsMap(host, perm, std::nullopt);
+  }
+}
+
+void VelvyBrowserHost::ResetSitePermissionRules(const std::string& raw_host) {
+  const std::string host = NormalizeSiteHostWithPort(raw_host);
+  if (host.empty()) return;
+
+  if (is_private_window_) {
+    for (auto it = private_site_permissions_.begin();
+         it != private_site_permissions_.end();) {
+      if (base::StartsWith(it->first, host + "::")) {
+        it = private_site_permissions_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const char* perm : kCanonicalSitePermissions) {
+      private_revoked_permissions_.insert(host + "::" + perm);
+      ApplySitePermissionToHostContentSettingsMap(host, perm, std::nullopt);
+    }
+    private_revoked_permissions_.insert(host + "::media");
+    return;
+  }
+
+  auto* store = VelvyConfigStore::GetInstance();
+  if (auto* perms = store->mutable_config().FindList("sitePermissions")) {
+    perms->EraseIf([&host](const base::Value& v) {
+      return v.is_dict() && v.GetDict().FindString("host") &&
+             *v.GetDict().FindString("host") == host;
+    });
+    store->Save();
+  }
+  for (const char* perm : kCanonicalSitePermissions) {
+    ApplySitePermissionToHostContentSettingsMap(host, perm, std::nullopt);
+  }
+}
+
+std::unique_ptr<permissions::PermissionPrompt>
+VelvyBrowserHost::CreateVelvyPermissionPrompt(
+    content::WebContents* wc,
+    permissions::PermissionPrompt::Delegate* delegate) {
+  if (!wc || !delegate) return nullptr;
+  const auto& requests = delegate->Requests();
+  if (requests.empty()) return nullptr;
+
+  bool has_cam = false;
+  bool has_mic = false;
+  bool uses_geo_options = false;
+  std::string perm_type;
+
+  for (const auto& req : requests) {
+    if (!req) continue;
+    const auto rt = req->request_type();
+    switch (rt) {
+      case permissions::RequestType::kCameraStream:
+      case permissions::RequestType::kCameraPanTiltZoom:
+        has_cam = true;
+        break;
+      case permissions::RequestType::kMicStream:
+        has_mic = true;
+        break;
+      case permissions::RequestType::kGeolocation:
+        perm_type = "geolocation";
+        if (req->GetContentSettingsType() ==
+            ContentSettingsType::GEOLOCATION_WITH_OPTIONS) {
+          uses_geo_options = true;
+        }
+        break;
+      case permissions::RequestType::kNotifications:
+        perm_type = "notifications";
+        break;
+      case permissions::RequestType::kClipboard:
+        perm_type = "clipboard-read";
+        break;
+      case permissions::RequestType::kMidiSysex:
+        perm_type = "midi";
+        break;
+      case permissions::RequestType::kSensors:
+        perm_type = "sensors";
+        break;
+      case permissions::RequestType::kWindowManagement:
+        perm_type = "window-management";
+        break;
+      case permissions::RequestType::kIdleDetection:
+        perm_type = "idle-detection";
+        break;
+      case permissions::RequestType::kLocalNetwork:
+      case permissions::RequestType::kLoopbackNetwork:
+        perm_type = "local-network";
+        break;
+      default:
+        break;
+    }
+  }
+
+  base::ListValue media_types;
+  if (has_cam && has_mic) {
+    perm_type = "media";
+    media_types.Append("video");
+    media_types.Append("audio");
+  } else if (has_cam) {
+    perm_type = "camera";
+    media_types.Append("video");
+  } else if (has_mic) {
+    perm_type = "microphone";
+    media_types.Append("audio");
+  }
+
+  if (perm_type.empty()) {
+    return nullptr;
+  }
+
+  const GURL origin = delegate->GetRequestingOrigin();
+  const std::string origin_str =
+      origin.is_valid() ? origin.spec() : wc->GetLastCommittedURL().spec();
+  const std::string host = NormalizeSiteHostWithPort(origin_str);
+  if (host.empty()) return nullptr;
+
+  delegate->SetPromptShown();
+
+  const std::string req_id = VelvyConfigStore::GenerateId("perm");
+  PendingPermissionPrompt p;
+  p.host = host;
+  p.permission = perm_type;
+  p.web_contents = wc->GetWeakPtr();
+  p.permission_delegate = delegate->GetWeakPtr();
+  p.uses_geo_options = uses_geo_options;
+  pending_permission_prompts_[req_id] = std::move(p);
+
+  base::DictValue ov;
+  ov.Set("type", "permission-prompt");
+  ov.Set("requestId", req_id);
+  ov.Set("host", host);
+  ov.Set("url", origin_str);
+  ov.Set("permission", perm_type);
+  if (!media_types.empty()) {
+    ov.Set("mediaTypes", std::move(media_types));
+  }
+  ShowOverlayState(std::move(ov));
+
+  return std::make_unique<VelvyPermissionPrompt>(weak_factory_.GetWeakPtr(),
+                                                 req_id);
+}
+
+void VelvyBrowserHost::OnPermissionPromptDestroyed(const std::string& req_id) {
+  pending_permission_prompts_.erase(req_id);
+  if (overlay_state_.has_value()) {
+    const std::string* type = overlay_state_->FindString("type");
+    const std::string* active_req = overlay_state_->FindString("requestId");
+    if (type && *type == "permission-prompt" && active_req &&
+        *active_req == req_id) {
+      overlay_state_.reset();
+      LayoutBrowserView();
+      BroadcastSnapshotNow();
+    }
+  }
+}
+
+bool VelvyBrowserHost::HandleMediaPermissionRequest(
+    content::WebContents* wc,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback* cb) {
+  if (!wc || !cb || !*cb) return false;
+  const bool is_display =
+      request.video_type ==
+          blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
+      request.video_type ==
+          blink::mojom::MediaStreamType::GUM_DESKTOP_VIDEO_CAPTURE ||
+      request.video_type ==
+          blink::mojom::MediaStreamType::GUM_TAB_VIDEO_CAPTURE;
+
+  // Let Camera / Microphone flow through Chromium's MediaCaptureDevicesDispatcher
+  // -> PermissionRequestManager -> CreateVelvyPermissionPrompt so HostContentSettingsMap
+  // and `navigator.permissions.query({ name: 'camera' | 'microphone' })` stay in 100% sync.
+  if (!is_display) {
+    return false;
+  }
+
+  const std::string host = NormalizeSiteHostWithPort(request.security_origin.spec());
+  if (host.empty()) return false;
+  const std::string perm_type = "display-capture";
+
+  // Check saved per-site permission rules first.
+  if (auto saved = LookupEffectiveSitePermissionDecision(host, perm_type);
+      saved.has_value()) {
+    if (*saved == "allow") {
+      MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+          wc, request, std::move(*cb), nullptr);
+      return true;
+    }
+    std::move(*cb).Run(
+        blink::mojom::StreamDevicesSet(),
+        blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED, nullptr);
+    return true;
   }
 
   const std::string req_id = VelvyConfigStore::GenerateId("perm");

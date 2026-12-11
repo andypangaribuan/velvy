@@ -13,6 +13,7 @@ import type {
   SavePasswordInput,
   SearchEngineId,
   SecureDnsConfig,
+  SitePermissionDecision,
   SitePermissionType,
   SpaceRoutingRule,
   TechStackCheckResult,
@@ -209,7 +210,13 @@ export interface VelvyApi {
     decision: 'allow-always' | 'allow-once' | 'deny-always' | 'deny-once'
   ) => Promise<void>;
   respondExtensionPermissionPrompt: (requestId: string, granted: boolean) => Promise<void>;
+  setSitePermission: (
+    host: string,
+    permission: SitePermissionType,
+    decision: SitePermissionDecision
+  ) => Promise<void>;
   revokeSitePermission: (host: string, permission: SitePermissionType) => Promise<void>;
+  resetSitePermissions: (host: string) => Promise<void>;
   clearSiteData: (urlOrHost: string, spaceId?: string) => Promise<void>;
   clearSpaceData: (spaceId: string, scope: 'cache' | 'all') => Promise<void>;
 

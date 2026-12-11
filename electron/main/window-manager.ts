@@ -218,7 +218,7 @@ export class WindowManager {
         wc,
         permission,
         requestingOrigin,
-        details as { securityOrigin?: string }
+        details as { securityOrigin?: string; mediaType?: 'video' | 'audio' | 'unknown' }
       );
     });
 

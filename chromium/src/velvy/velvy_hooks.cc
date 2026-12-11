@@ -17,6 +17,7 @@ struct HookStorage {
   VelvyHooks::LoginDelegateFactory login_delegate_factory;
   VelvyHooks::TargetUrlHandler target_url_handler;
   VelvyHooks::MediaPermissionHandler media_permission_handler;
+  VelvyHooks::PermissionPromptFactory permission_prompt_factory;
 };
 
 HookStorage& Storage() {
@@ -123,6 +124,22 @@ bool VelvyHooks::MaybeHandleMediaPermission(
   }
   return Storage().media_permission_handler.Run(web_contents, request,
                                                 callback);
+}
+
+// static
+void VelvyHooks::SetPermissionPromptFactory(PermissionPromptFactory factory) {
+  Storage().permission_prompt_factory = std::move(factory);
+}
+
+// static
+std::unique_ptr<permissions::PermissionPrompt>
+VelvyHooks::MaybeCreatePermissionPrompt(
+    content::WebContents* web_contents,
+    permissions::PermissionPrompt::Delegate* delegate) {
+  if (!Storage().permission_prompt_factory) {
+    return nullptr;
+  }
+  return Storage().permission_prompt_factory.Run(web_contents, delegate);
 }
 
 }  // namespace velvy

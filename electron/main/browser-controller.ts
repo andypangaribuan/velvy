@@ -1331,9 +1331,12 @@ export class BrowserController {
         this.overlay !== null &&
         this.overlay.type !== 'command-bar' &&
         this.overlay.type !== 'find' &&
+        this.overlay.type !== 'site-info' &&
         this.overlay.type !== 'tab-switcher',
       isTransientBarOpen: () =>
-        this.overlay?.type === 'command-bar' || this.overlay?.type === 'find',
+        this.overlay?.type === 'command-bar' ||
+        this.overlay?.type === 'find' ||
+        this.overlay?.type === 'site-info',
       isDraggingResize: () => this.draggingResize !== null,
       endResizeDrag: () => this.setDraggingResize(null),
       isTabSwitcherOpen: () => this.overlay?.type === 'tab-switcher',
@@ -2191,12 +2194,7 @@ export class BrowserController {
             label: 'Open Link in New Tab',
             click: () => {
               const targetSpaceId = this.resolveTargetSpaceForUrl(params.linkURL, tab.info.spaceId);
-              void (async () => {
-                if (targetSpaceId !== this.activeSpaceId) {
-                  await this.switchSpace(targetSpaceId);
-                }
-                await this.createTab(targetSpaceId, params.linkURL, 'today', { activate: true });
-              })();
+              void this.createTab(targetSpaceId, params.linkURL, 'today', { activate: false });
             }
           },
           {
@@ -2231,7 +2229,7 @@ export class BrowserController {
         template.push({
           label: 'Open Image in New Tab',
           click: () =>
-            void this.createTab(tab.info.spaceId, params.srcURL, 'today', { activate: true })
+            void this.createTab(tab.info.spaceId, params.srcURL, 'today', { activate: false })
         });
       }
       template.push(
@@ -4972,13 +4970,7 @@ export class BrowserController {
             click: () => {
               const linkUrl = params.linkURL;
               const targetSpaceId = this.resolveTargetSpaceForUrl(linkUrl, glance.spaceId);
-              this.closeGlance();
-              void (async () => {
-                if (targetSpaceId !== this.activeSpaceId) {
-                  await this.switchSpace(targetSpaceId);
-                }
-                await this.createTab(targetSpaceId, linkUrl, 'today', { activate: true });
-              })();
+              void this.createTab(targetSpaceId, linkUrl, 'today', { activate: false });
             }
           },
           {
@@ -5022,8 +5014,7 @@ export class BrowserController {
           label: 'Open Image in New Tab',
           click: () => {
             const src = params.srcURL;
-            this.closeGlance();
-            void this.createTab(glance.spaceId, src, 'today', { activate: true });
+            void this.createTab(glance.spaceId, src, 'today', { activate: false });
           }
         });
       }
@@ -7897,6 +7888,9 @@ export class BrowserController {
       adBlockerStatus: this.adBlocker.getStatus(),
       blockNewTabsHosts: this.getEffectiveBlockNewTabsHosts(),
       blockNewTabsAllowedHosts: this.getEffectiveBlockNewTabsAllowedHosts(),
+      sessionSitePermissions: this.isPrivateWindow
+        ? this.certManager.getEffectiveSitePermissionsForPrivateWindow()
+        : undefined,
       secureDnsApplyError: this.services.getSecureDnsApplyError(),
       appUpdate: this.services.appUpdater.getState()
     };

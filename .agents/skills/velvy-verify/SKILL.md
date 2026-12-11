@@ -58,3 +58,15 @@ Verify the packaged bundle:
    - `$TMP_HOME/.config/velvy/config.json` exists with file mode `0600`.
    - Defaults: `theme === "dark"`, `appIcon === "warm-sunset"`, `windowBezel === true`, `windowBezelWidth === 6`, `showScrollbars === true`, `spaces[0].pinned` is `[]`.
    - Zero `Uncaught`, `ReferenceError`, `TypeError`, `SyntaxError`, or `Cannot find module` lines in stdout/stderr.
+
+## 5. Automated Chromium Regression Suite (`release/mac-arm64/Velvy.app`)
+
+After any Chromium sync or `npm run chromium:build` (also triggered automatically as a pre-release gate in `./.taskfile build`), run:
+
+```bash
+npm run build:ui:chromium && npm run chromium:status && npm run chromium:test
+```
+
+- Runs all 3 isolated suites in `chromium/tests/` (`test-shortcuts-and-peek.mjs`, `test-core-e2e.mjs`, `test-ui-behaviors.mjs`) using temp `HOME`, `--user-data-dir`, and `--use-mock-keychain` (never mutates `~/.config/velvy/` or macOS Keychain).
+- Use `npm run chromium:test -- --offline` (or `VELVY_OFFLINE=1`) if running without internet access, and `VELVY_APP_BIN=/path/to/Velvy` to target a custom bundle.
+- Whenever a new backend or UI workflow is synced to Chromium, add regression assertions to the relevant suite in `chromium/tests/` so future Chromium builds verify it automatically.

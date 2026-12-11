@@ -1,21 +1,28 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AppWindow,
   Bell,
   Camera,
   Clipboard,
+  Clock,
+  Compass,
   ExternalLink,
   Eye,
   EyeOff,
   Globe,
   KeyRound,
   MapPin,
+  Mic,
   Monitor,
+  Music,
   Puzzle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Volume2,
+  Wifi,
   X
 } from 'lucide-react';
 import type { BrowserSnapshot, OverlayState, SitePermissionType } from '@shared/types';
@@ -30,11 +37,60 @@ type ExtensionPermissionPromptState = Extract<
 type PasswordEditorState = Extract<NonNullable<OverlayState>, { type: 'password-editor' }>;
 type PasswordSavePromptState = Extract<NonNullable<OverlayState>, { type: 'password-save-prompt' }>;
 
+export function renderPermissionIcon(
+  permission: SitePermissionType,
+  className = 'w-4 h-4'
+): React.ReactNode {
+  switch (permission) {
+    case 'camera':
+    case 'media':
+      return <Camera className={`${className} text-sky-300`} />;
+    case 'microphone':
+      return <Mic className={`${className} text-cyan-300`} />;
+    case 'display-capture':
+      return <Monitor className={`${className} text-amber-300`} />;
+    case 'notifications':
+      return <Bell className={`${className} text-indigo-300`} />;
+    case 'clipboard-read':
+      return <Clipboard className={`${className} text-emerald-300`} />;
+    case 'geolocation':
+      return <MapPin className={`${className} text-rose-300`} />;
+    case 'midi':
+      return <Music className={`${className} text-purple-300`} />;
+    case 'sensors':
+      return <Compass className={`${className} text-sky-300`} />;
+    case 'window-management':
+      return <AppWindow className={`${className} text-indigo-300`} />;
+    case 'idle-detection':
+      return <Clock className={`${className} text-amber-300`} />;
+    case 'speaker-selection':
+      return <Volume2 className={`${className} text-emerald-300`} />;
+    case 'local-network':
+      return <Wifi className={`${className} text-amber-300`} />;
+    case 'openExternal':
+      return <ExternalLink className={`${className} text-amber-300`} />;
+    default:
+      return <Globe className={`${className} text-white/60`} />;
+  }
+}
+
 export function describePermission(
   permission: SitePermissionType,
   mediaTypes?: string[]
 ): { title: string; detail: string; icon: React.ReactNode } {
   switch (permission) {
+    case 'camera':
+      return {
+        title: 'Access Camera',
+        detail: 'wants to use your camera.',
+        icon: renderPermissionIcon('camera')
+      };
+    case 'microphone':
+      return {
+        title: 'Access Microphone',
+        detail: 'wants to use your microphone.',
+        icon: renderPermissionIcon('microphone')
+      };
     case 'media': {
       const wantsVideo = mediaTypes?.includes('video');
       const wantsAudio = mediaTypes?.includes('audio');
@@ -45,48 +101,78 @@ export function describePermission(
             ? 'Camera'
             : wantsAudio
               ? 'Microphone'
-              : 'Camera / Microphone';
+              : 'Camera & Microphone';
       return {
         title: `Access ${target}`,
         detail: `wants to use your ${target.toLowerCase()}.`,
-        icon: <Camera className="w-4 h-4 text-sky-300" />
+        icon: renderPermissionIcon(wantsAudio && !wantsVideo ? 'microphone' : 'camera')
       };
     }
     case 'display-capture':
       return {
         title: 'Share Your Screen',
         detail: 'wants to capture your screen or a window.',
-        icon: <Monitor className="w-4 h-4 text-amber-300" />
+        icon: renderPermissionIcon('display-capture')
       };
     case 'notifications':
       return {
         title: 'Show Notifications',
         detail: 'wants to send macOS desktop notifications.',
-        icon: <Bell className="w-4 h-4 text-indigo-300" />
+        icon: renderPermissionIcon('notifications')
       };
     case 'clipboard-read':
       return {
         title: 'Read Clipboard',
         detail: 'wants to read text or images copied to your clipboard.',
-        icon: <Clipboard className="w-4 h-4 text-emerald-300" />
+        icon: renderPermissionIcon('clipboard-read')
       };
     case 'geolocation':
       return {
         title: 'Access Your Location',
         detail: 'wants to know your physical location.',
-        icon: <MapPin className="w-4 h-4 text-rose-300" />
+        icon: renderPermissionIcon('geolocation')
+      };
+    case 'midi':
+      return {
+        title: 'Access MIDI Devices',
+        detail: 'wants to communicate with connected MIDI devices.',
+        icon: renderPermissionIcon('midi')
+      };
+    case 'sensors':
+      return {
+        title: 'Access Motion Sensors',
+        detail: 'wants to read motion and orientation sensors.',
+        icon: renderPermissionIcon('sensors')
+      };
+    case 'window-management':
+      return {
+        title: 'Manage Windows & Displays',
+        detail: 'wants to inspect connected screens and place windows across displays.',
+        icon: renderPermissionIcon('window-management')
+      };
+    case 'idle-detection':
+      return {
+        title: 'Detect Idle State',
+        detail: 'wants to know when your device is active or idle.',
+        icon: renderPermissionIcon('idle-detection')
+      };
+    case 'speaker-selection':
+      return {
+        title: 'Select Audio Output',
+        detail: 'wants to choose an audio output device.',
+        icon: renderPermissionIcon('speaker-selection')
       };
     case 'local-network':
       return {
         title: 'Access Local Network',
         detail: 'wants to connect to devices or services on localhost or your local network.',
-        icon: <Globe className="w-4 h-4 text-amber-300" />
+        icon: renderPermissionIcon('local-network')
       };
     case 'openExternal':
       return {
         title: 'Open External Application',
         detail: 'wants to launch an external macOS application.',
-        icon: <ExternalLink className="w-4 h-4 text-amber-300" />
+        icon: renderPermissionIcon('openExternal')
       };
   }
 }
@@ -351,12 +437,13 @@ export const PermissionPromptModal: React.FC<{
               <>
                 External protocol launches always ask before opening macOS apps. You can block this
                 site permanently anytime in{' '}
-                <strong className="text-white/80">Settings → Privacy &amp; Security</strong>.
+                <strong className="text-white/80">Site Settings</strong>.
               </>
             ) : (
               <>
-                Your choice can be changed anytime in{' '}
-                <strong className="text-white/80">Settings → Privacy &amp; Security</strong>.
+                You can change or reset this anytime via the URL bar{' '}
+                <strong className="text-white/80">Site Info</strong> button or{' '}
+                <strong className="text-white/80">Settings → Site Settings</strong>.
               </>
             )}
           </div>

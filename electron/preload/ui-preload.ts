@@ -17,6 +17,7 @@ import type {
   SavePasswordInput,
   SearchEngineId,
   SecureDnsConfig,
+  SitePermissionDecision,
   SitePermissionType,
   SpaceRoutingRule,
   TechStackCheckResult,
@@ -247,8 +248,15 @@ const api: VelvyApi = {
   ): Promise<void> => ipcRenderer.invoke(IPC.RESPOND_PERMISSION_PROMPT, requestId, decision),
   respondExtensionPermissionPrompt: (requestId: string, granted: boolean): Promise<void> =>
     ipcRenderer.invoke(IPC.RESPOND_EXTENSION_PERMISSION_PROMPT, requestId, granted),
+  setSitePermission: (
+    host: string,
+    permission: SitePermissionType,
+    decision: SitePermissionDecision
+  ): Promise<void> => ipcRenderer.invoke(IPC.SET_SITE_PERMISSION, host, permission, decision),
   revokeSitePermission: (host: string, permission: SitePermissionType): Promise<void> =>
     ipcRenderer.invoke(IPC.REVOKE_SITE_PERMISSION, host, permission),
+  resetSitePermissions: (host: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.RESET_SITE_PERMISSIONS, host),
   clearSiteData: (urlOrHost: string, spaceId?: string): Promise<void> =>
     ipcRenderer.invoke(IPC.CLEAR_SITE_DATA, urlOrHost, spaceId),
   clearSpaceData: (spaceId: string, scope: 'cache' | 'all'): Promise<void> =>

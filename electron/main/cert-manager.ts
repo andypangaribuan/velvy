@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import type { Certificate, AuthInfo, WebContents } from 'electron';
-import type { OverlayState, SitePermissionType } from '@shared/types';
+import type {
+  OverlayState,
+  SitePermissionDecision,
+  SitePermissionRule,
+  SitePermissionType
+} from '@shared/types';
+import { CANONICAL_SITE_PERMISSION_SET, normalizePermissionHost } from '@shared/permissions';
 import { isInternalOrLocalHostname } from '@shared/url';
 import type { ConfigStore } from './config-store';
 
@@ -19,15 +25,21 @@ const PNA_PERMISSIONS = new Set([
   'loopback-network'
 ]);
 
-const PROMPTABLE_PERMISSIONS = new Set<SitePermissionType>([
-  'media',
-  'display-capture',
-  'notifications',
-  'clipboard-read',
-  'geolocation',
-  'local-network',
-  'openExternal'
-]);
+const PROMPTABLE_RAW_PERMISSION_MAP: Record<string, SitePermissionType> = {
+  'display-capture': 'display-capture',
+  notifications: 'notifications',
+  'clipboard-read': 'clipboard-read',
+  'deprecated-sync-clipboard-read': 'clipboard-read',
+  geolocation: 'geolocation',
+  'geolocation-approximate': 'geolocation',
+  midi: 'midi',
+  midiSysex: 'midi',
+  sensors: 'sensors',
+  'window-management': 'window-management',
+  'idle-detection': 'idle-detection',
+  'speaker-selection': 'speaker-selection',
+  openExternal: 'openExternal'
+};
 
 interface PendingCertEntry {
   wc: WebContents | null;
@@ -123,7 +135,8 @@ function detachDestroyedListener(wc: WebContents | null, listener?: () => void):
 export class CertAndAuthManager {
   private pendingCerts = new Map<string, PendingCertRequest>();
   private sessionTrustedHosts = new Map<string, string>(); // host -> fingerprint (trust once / private)
-  private sessionPermissions = new Map<string, 'allow' | 'deny'>(); // `${host}::${permission}` (private window session-only)
+  private sessionPermissions = new Map<string, SitePermissionRule>(); // `${host}::${permission}` (private window session-only)
+  private sessionRevokedPermissions = new Set<string>(); // `${host}::${permission}` explicitly reset in private window
   private pendingAuths = new Map<string, PendingAuthRequest>();
   private pendingPermissions = new Map<string, PendingPermissionRequest>();
   private pendingExtensionPermissions = new Map<string, PendingExtensionPermissionRequest>();
@@ -166,29 +179,88 @@ export class CertAndAuthManager {
 
   private resolvePermissionPolicy(
     rawPermission: string,
-    url: string
-  ): { autoAllow: boolean; permission: SitePermissionType | null } {
+    url: string,
+    mediaHint?: { mediaTypes?: Array<'video' | 'audio'>; mediaType?: 'video' | 'audio' | 'unknown' }
+  ): { autoAllow: boolean; permissions: SitePermissionType[] } {
     if (AUTO_ALLOWED_PERMISSIONS.has(rawPermission)) {
-      return { autoAllow: true, permission: null };
+      return { autoAllow: true, permissions: [] };
     }
     if (PNA_PERMISSIONS.has(rawPermission)) {
       if (url.startsWith('chrome-extension://')) {
-        return { autoAllow: true, permission: null };
+        return { autoAllow: true, permissions: [] };
       }
       try {
         const parsed = new URL(url);
         if (parsed.hostname && isInternalOrLocalHostname(parsed.hostname)) {
-          return { autoAllow: true, permission: null };
+          return { autoAllow: true, permissions: [] };
         }
       } catch {
-        return { autoAllow: false, permission: null };
+        return { autoAllow: false, permissions: [] };
       }
-      return { autoAllow: false, permission: 'local-network' };
+      return { autoAllow: false, permissions: ['local-network'] };
     }
-    if (PROMPTABLE_PERMISSIONS.has(rawPermission as SitePermissionType)) {
-      return { autoAllow: false, permission: rawPermission as SitePermissionType };
+    if (rawPermission === 'media') {
+      if (mediaHint?.mediaTypes && mediaHint.mediaTypes.length > 0) {
+        const wantsVideo = mediaHint.mediaTypes.includes('video');
+        const wantsAudio = mediaHint.mediaTypes.includes('audio');
+        if (wantsVideo && wantsAudio) {
+          return { autoAllow: false, permissions: ['camera', 'microphone'] };
+        }
+        if (wantsVideo) return { autoAllow: false, permissions: ['camera'] };
+        if (wantsAudio) return { autoAllow: false, permissions: ['microphone'] };
+      }
+      if (mediaHint?.mediaType === 'video') {
+        return { autoAllow: false, permissions: ['camera'] };
+      }
+      if (mediaHint?.mediaType === 'audio') {
+        return { autoAllow: false, permissions: ['microphone'] };
+      }
+      return { autoAllow: false, permissions: ['camera', 'microphone'] };
     }
-    return { autoAllow: false, permission: null };
+    const mapped = PROMPTABLE_RAW_PERMISSION_MAP[rawPermission];
+    if (mapped) {
+      return { autoAllow: false, permissions: [mapped] };
+    }
+    return { autoAllow: false, permissions: [] };
+  }
+
+  private getEffectiveRule(host: string, permission: SitePermissionType): SitePermissionRule | undefined {
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return undefined;
+    const key = `${cleanHost}::${permission}`;
+    if (this.isPrivateWindow) {
+      const override = this.sessionPermissions.get(key);
+      if (override) return override;
+      if (this.sessionRevokedPermissions.has(key)) return undefined;
+    }
+    const persisted = this.configStore.getSitePermission(cleanHost, permission);
+    if (persisted) return persisted;
+    if (permission === 'camera' || permission === 'microphone') {
+      const legacyKey = `${cleanHost}::media`;
+      if (this.isPrivateWindow) {
+        const legacyOverride = this.sessionPermissions.get(legacyKey);
+        if (legacyOverride) return legacyOverride;
+        if (this.sessionRevokedPermissions.has(legacyKey)) return undefined;
+      }
+      return this.configStore.getSitePermission(cleanHost, 'media');
+    }
+    return undefined;
+  }
+
+  getEffectiveSitePermissionsForPrivateWindow(): SitePermissionRule[] {
+    if (!this.isPrivateWindow) return [];
+    const map = new Map<string, SitePermissionRule>();
+    for (const rule of this.configStore.get().sitePermissions) {
+      const host = normalizePermissionHost(rule.host) || rule.host.trim().toLowerCase();
+      if (!host) continue;
+      const key = `${host}::${rule.permission}`;
+      if (this.sessionRevokedPermissions.has(key)) continue;
+      map.set(key, { ...rule, host });
+    }
+    for (const [key, rule] of this.sessionPermissions) {
+      map.set(key, { ...rule });
+    }
+    return Array.from(map.values());
   }
 
   hasPendingPrompts(): boolean {
@@ -582,18 +654,19 @@ export class CertAndAuthManager {
     wc: WebContents | null,
     rawPermission: string,
     requestingOrigin: string,
-    details?: { securityOrigin?: string }
+    details?: { securityOrigin?: string; mediaType?: 'video' | 'audio' | 'unknown' }
   ): boolean {
     const url =
       details?.securityOrigin ||
       requestingOrigin ||
       (wc && !wc.isDestroyed() ? wc.getURL() : '');
 
-    const policy = this.resolvePermissionPolicy(rawPermission, url);
+    const policy = this.resolvePermissionPolicy(rawPermission, url, {
+      mediaType: details?.mediaType
+    });
     if (policy.autoAllow) return true;
-    if (!policy.permission) return false;
+    if (policy.permissions.length === 0) return false;
 
-    const permission = policy.permission;
     if (url.startsWith('chrome-extension://')) {
       return true;
     }
@@ -606,17 +679,15 @@ export class CertAndAuthManager {
     }
     if (!host) return false;
 
-    const sessionKey = `${host}::${permission}`;
-    if (this.isPrivateWindow && this.sessionPermissions.has(sessionKey)) {
-      return this.sessionPermissions.get(sessionKey) === 'allow';
+    // For unknown mediaType checks (e.g. enumerateDevices labels), grant if either camera or mic is allowed.
+    if (rawPermission === 'media' && (!details?.mediaType || details.mediaType === 'unknown')) {
+      return policy.permissions.some((p) => this.getEffectiveRule(host, p)?.decision === 'allow');
     }
 
-    const saved = this.configStore.getSitePermission(host, permission);
-    if (saved) {
-      return saved.decision === 'allow';
-    }
-
-    return false;
+    return policy.permissions.every((p) => {
+      if (p === 'openExternal') return false;
+      return this.getEffectiveRule(host, p)?.decision === 'allow';
+    });
   }
 
   handlePermissionRequest(
@@ -635,17 +706,18 @@ export class CertAndAuthManager {
       details?.requestingUrl ||
       (!wc.isDestroyed() ? wc.getURL() : '');
 
-    const policy = this.resolvePermissionPolicy(rawPermission, url);
+    const policy = this.resolvePermissionPolicy(rawPermission, url, {
+      mediaTypes: details?.mediaTypes
+    });
     if (policy.autoAllow) {
       callback(true);
       return;
     }
-    if (!policy.permission) {
+    if (policy.permissions.length === 0) {
       callback(false);
       return;
     }
 
-    const permission = policy.permission;
     if (url.startsWith('chrome-extension://')) {
       callback(true);
       return;
@@ -664,25 +736,41 @@ export class CertAndAuthManager {
       return;
     }
 
-    const sessionKey = `${host}::${permission}`;
-    if (this.isPrivateWindow && this.sessionPermissions.has(sessionKey)) {
-      const sessionDecision = this.sessionPermissions.get(sessionKey);
-      if (!(permission === 'openExternal' && sessionDecision === 'allow')) {
-        callback(sessionDecision === 'allow');
-        return;
+    // Evaluate all requested permissions (handles split camera / microphone cleanly)
+    const unresolved: SitePermissionType[] = [];
+    for (const perm of policy.permissions) {
+      const saved = this.getEffectiveRule(host, perm);
+      if (saved) {
+        // Never honor a broad persisted `allow` for external protocol launches
+        if (perm === 'openExternal' && saved.decision === 'allow') {
+          unresolved.push(perm);
+        } else if (saved.decision === 'deny') {
+          callback(false);
+          return;
+        }
+        // if saved.decision === 'allow', this permission is already satisfied
+      } else {
+        unresolved.push(perm);
       }
     }
 
-    const saved = this.configStore.getSitePermission(host, permission);
-    if (saved) {
-      // Never honor a broad persisted `allow` for external protocol launches
-      if (permission === 'openExternal' && saved.decision === 'allow') {
-        // fall through to explicit prompt showing the exact external URL/scheme
-      } else {
-        callback(saved.decision === 'allow');
-        return;
-      }
+    if (unresolved.length === 0) {
+      callback(true);
+      return;
     }
+
+    const permission: SitePermissionType =
+      unresolved.length > 1 ? 'media' : unresolved[0];
+    const effectiveMediaTypes: Array<'video' | 'audio'> | undefined =
+      permission === 'media'
+        ? ['video', 'audio']
+        : permission === 'camera'
+          ? ['video']
+          : permission === 'microphone'
+            ? ['audio']
+            : details?.mediaTypes
+              ? Array.from(new Set(details.mediaTypes))
+              : undefined;
 
     const targetUrl = permission === 'openExternal' ? details?.targetUrl : undefined;
     const externalScheme = permission === 'openExternal' ? extractSchemeLabel(targetUrl) : undefined;
@@ -718,9 +806,9 @@ export class CertAndAuthManager {
       const sameTarget = permission !== 'openExternal' || existing.targetUrl === targetUrl;
       if (existing.host === host && existing.permission === permission && sameTarget) {
         existing.entries.push(entry);
-        if (details?.mediaTypes?.length) {
+        if (effectiveMediaTypes?.length) {
           const mergedTypes = Array.from(
-            new Set([...(existing.mediaTypes ?? []), ...details.mediaTypes])
+            new Set([...(existing.mediaTypes ?? []), ...effectiveMediaTypes])
           );
           const changed = mergedTypes.length !== (existing.mediaTypes?.length ?? 0);
           existing.mediaTypes = mergedTypes;
@@ -748,7 +836,7 @@ export class CertAndAuthManager {
       host,
       url,
       permission,
-      mediaTypes: details?.mediaTypes ? Array.from(new Set(details.mediaTypes)) : undefined,
+      mediaTypes: effectiveMediaTypes,
       targetUrl,
       externalScheme,
       entries: [entry]
@@ -772,24 +860,14 @@ export class CertAndAuthManager {
     if (decision === 'allow-always') {
       // Never persist blanket `allow-always` for external protocol handlers (`ssh:`, `vscode:`, etc.)
       if (req.permission !== 'openExternal') {
-        if (this.isPrivateWindow) {
-          this.sessionPermissions.set(`${req.host}::${req.permission}`, 'allow');
-        } else {
-          this.configStore.upsertSitePermission(req.host, req.permission, 'allow');
-          this.onConfigChanged();
-        }
+        this.setSitePermission(req.host, req.permission, 'allow');
       }
       this.resolvePermissionEntries(req, true);
     } else if (decision === 'allow-once') {
       // Strictly one-time grant for this prompt only (no session-wide elevation)
       this.resolvePermissionEntries(req, true);
     } else if (decision === 'deny-always') {
-      if (this.isPrivateWindow) {
-        this.sessionPermissions.set(`${req.host}::${req.permission}`, 'deny');
-      } else {
-        this.configStore.upsertSitePermission(req.host, req.permission, 'deny');
-        this.onConfigChanged();
-      }
+      this.setSitePermission(req.host, req.permission, 'deny');
       this.resolvePermissionEntries(req, false);
     } else {
       this.resolvePermissionEntries(req, false);
@@ -798,9 +876,80 @@ export class CertAndAuthManager {
     this.presentNextPendingPrompt();
   }
 
+  setSitePermission(
+    host: string,
+    permission: SitePermissionType,
+    decision: SitePermissionDecision
+  ): void {
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return;
+    if (permission !== 'media' && !CANONICAL_SITE_PERMISSION_SET.has(permission)) return;
+    // Security invariant: never persist blanket 'allow' for external protocol handlers
+    if (permission === 'openExternal' && decision === 'allow') return;
+
+    if (this.isPrivateWindow) {
+      const targets: SitePermissionType[] =
+        permission === 'media' ? ['camera', 'microphone'] : [permission];
+      const now = new Date().toISOString();
+      for (const perm of targets) {
+        const key = `${cleanHost}::${perm}`;
+        this.sessionRevokedPermissions.delete(key);
+        this.sessionPermissions.set(key, {
+          host: cleanHost,
+          permission: perm,
+          decision,
+          updatedAt: now
+        });
+      }
+      this.onConfigChanged();
+      return;
+    }
+
+    this.configStore.upsertSitePermission(cleanHost, permission, decision);
+    this.onConfigChanged();
+  }
+
   revokeSitePermission(host: string, permission: SitePermissionType): void {
-    const cleanHost = host.toLowerCase();
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return;
+    if (this.isPrivateWindow) {
+      const dropList: SitePermissionType[] =
+        permission === 'media'
+          ? ['media', 'camera', 'microphone']
+          : permission === 'camera' || permission === 'microphone'
+            ? [permission, 'media']
+            : [permission];
+      for (const perm of dropList) {
+        const key = `${cleanHost}::${perm}`;
+        this.sessionPermissions.delete(key);
+        this.sessionRevokedPermissions.add(key);
+      }
+      this.onConfigChanged();
+      return;
+    }
+
     this.configStore.revokeSitePermission(cleanHost, permission);
+    this.onConfigChanged();
+  }
+
+  resetSitePermissions(host: string): void {
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return;
+    if (this.isPrivateWindow) {
+      for (const key of Array.from(this.sessionPermissions.keys())) {
+        if (key.startsWith(`${cleanHost}::`)) {
+          this.sessionPermissions.delete(key);
+        }
+      }
+      for (const perm of CANONICAL_SITE_PERMISSION_SET) {
+        this.sessionRevokedPermissions.add(`${cleanHost}::${perm}`);
+      }
+      this.sessionRevokedPermissions.add(`${cleanHost}::media`);
+      this.onConfigChanged();
+      return;
+    }
+
+    this.configStore.resetSitePermissions(cleanHost);
     this.onConfigChanged();
   }
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <utility>
 
 #include "base/containers/span.h"
@@ -231,6 +232,76 @@ void VelvyConfigStore::EnsureConfigDefaults(base::DictValue& cfg) {
   // Clamp bezel width 2..10
   int bw = cfg.FindInt("windowBezelWidth").value_or(6);
   cfg.Set("windowBezelWidth", std::clamp(bw, 2, 10));
+
+  // Normalize & migrate sitePermissions (expand legacy "media" -> "camera" +
+  // "microphone", strip invalid "openExternal":"allow", deduplicate).
+  if (auto* perms = cfg.FindList("sitePermissions")) {
+    static const char* const kCanonicalPerms[] = {
+        "geolocation",      "camera",            "microphone",
+        "notifications",    "display-capture",   "clipboard-read",
+        "midi",             "sensors",           "window-management",
+        "idle-detection",   "speaker-selection", "local-network",
+        "openExternal"};
+    auto is_canonical = [](const std::string& p) {
+      for (const char* c : kCanonicalPerms) {
+        if (p == c) return true;
+      }
+      return false;
+    };
+    std::map<std::string, base::DictValue> dedup;
+    // Pass 1: expand legacy "media" first so explicit camera/mic win.
+    for (const auto& item : *perms) {
+      if (!item.is_dict()) continue;
+      const auto& d = item.GetDict();
+      const std::string* h = d.FindString("host");
+      const std::string* p = d.FindString("permission");
+      const std::string* dec = d.FindString("decision");
+      if (!h || !p || !dec || *p != "media") continue;
+      if (*dec != "allow" && *dec != "deny") continue;
+      std::string host = base::ToLowerASCII(*h);
+      base::TrimWhitespaceASCII(host, base::TRIM_ALL, &host);
+      if (host.empty()) continue;
+      const std::string* ts = d.FindString("updatedAt");
+      std::string updated = ts ? *ts : CurrentIsoTimestamp();
+      for (const char* expanded : {"camera", "microphone"}) {
+        std::string key = host + "::" + expanded;
+        if (!dedup.count(key)) {
+          base::DictValue rule;
+          rule.Set("host", host);
+          rule.Set("permission", expanded);
+          rule.Set("decision", *dec);
+          rule.Set("updatedAt", updated);
+          dedup[key] = std::move(rule);
+        }
+      }
+    }
+    // Pass 2: apply explicit canonical rules.
+    for (const auto& item : *perms) {
+      if (!item.is_dict()) continue;
+      const auto& d = item.GetDict();
+      const std::string* h = d.FindString("host");
+      const std::string* p = d.FindString("permission");
+      const std::string* dec = d.FindString("decision");
+      if (!h || !p || !dec || !is_canonical(*p)) continue;
+      if (*dec != "allow" && *dec != "deny") continue;
+      if (*p == "openExternal" && *dec == "allow") continue;
+      std::string host = base::ToLowerASCII(*h);
+      base::TrimWhitespaceASCII(host, base::TRIM_ALL, &host);
+      if (host.empty()) continue;
+      const std::string* ts = d.FindString("updatedAt");
+      base::DictValue rule;
+      rule.Set("host", host);
+      rule.Set("permission", *p);
+      rule.Set("decision", *dec);
+      rule.Set("updatedAt", ts ? *ts : CurrentIsoTimestamp());
+      dedup[host + "::" + *p] = std::move(rule);
+    }
+    base::ListValue normalized;
+    for (auto& [k, v] : dedup) {
+      normalized.Append(std::move(v));
+    }
+    cfg.Set("sitePermissions", std::move(normalized));
+  }
 }
 
 void VelvyConfigStore::LoadConfig() {

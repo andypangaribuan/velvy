@@ -10,6 +10,7 @@ import type {
   SavePasswordInput,
   SearchEngineId,
   SecureDnsConfig,
+  SitePermissionDecision,
   SitePermissionType,
   SpaceRoutingRule,
   ThemeMode,
@@ -446,6 +447,24 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     }
   );
   handleUi(
+    IPC.SET_SITE_PERMISSION,
+    (
+      controller,
+      _e,
+      host: string,
+      permission: SitePermissionType,
+      decision: SitePermissionDecision
+    ) => {
+      if (
+        isNonEmptyString(host) &&
+        isNonEmptyString(permission) &&
+        (decision === 'allow' || decision === 'deny')
+      ) {
+        controller.certManager.setSitePermission(host, permission, decision);
+      }
+    }
+  );
+  handleUi(
     IPC.REVOKE_SITE_PERMISSION,
     (controller, _e, host: string, permission: SitePermissionType) => {
       if (isNonEmptyString(host) && isNonEmptyString(permission)) {
@@ -453,6 +472,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
       }
     }
   );
+  handleUi(IPC.RESET_SITE_PERMISSIONS, (controller, _e, host: string) => {
+    if (isNonEmptyString(host)) {
+      controller.certManager.resetSitePermissions(host);
+    }
+  });
   handleUi(IPC.CLEAR_SITE_DATA, (controller, _e, urlOrHost: string, spaceId?: string) =>
     isNonEmptyString(urlOrHost)
       ? controller.clearSiteData(urlOrHost, typeof spaceId === 'string' ? spaceId : undefined)

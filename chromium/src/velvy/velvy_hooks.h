@@ -7,6 +7,7 @@
 #include <string>
 
 #include "base/functional/callback.h"
+#include "components/permissions/permission_prompt.h"
 #include "content/public/browser/certificate_request_result_type.h"
 #include "content/public/browser/login_delegate.h"
 #include "content/public/browser/media_stream_request.h"
@@ -67,6 +68,11 @@ class VelvyHooks {
       const content::MediaStreamRequest& request,
       content::MediaResponseCallback* callback)>;
 
+  using PermissionPromptFactory =
+      base::RepeatingCallback<std::unique_ptr<permissions::PermissionPrompt>(
+          content::WebContents* web_contents,
+          permissions::PermissionPrompt::Delegate* delegate)>;
+
   static void SetThrottleFactory(ThrottleFactory factory);
   static std::unique_ptr<blink::URLLoaderThrottle> MaybeCreateAdBlockThrottle(
       const network::ResourceRequest& request,
@@ -102,6 +108,12 @@ class VelvyHooks {
       content::WebContents* web_contents,
       const content::MediaStreamRequest& request,
       content::MediaResponseCallback* callback);
+
+  static void SetPermissionPromptFactory(PermissionPromptFactory factory);
+  static std::unique_ptr<permissions::PermissionPrompt>
+  MaybeCreatePermissionPrompt(
+      content::WebContents* web_contents,
+      permissions::PermissionPrompt::Delegate* delegate);
 };
 
 }  // namespace velvy

@@ -32,6 +32,7 @@ import {
 } from '@shared/types';
 import { clampWindowBezelWidth } from '@shared/layout';
 import { normalizeSecureDnsConfig } from '@shared/dns';
+import { CANONICAL_SITE_PERMISSION_SET, normalizePermissionHost } from '@shared/permissions';
 import { normalizeBlockerHost, normalizeSiteHost } from '@shared/url';
 import { sanitizeCssSelector } from './element-picker';
 
@@ -307,17 +308,47 @@ export class ConfigStore {
                 )
             )
           : [],
-        sitePermissions: Array.isArray(parsed.sitePermissions)
-          ? parsed.sitePermissions.filter(
-              (r): r is SitePermissionRule =>
-                Boolean(
-                  r &&
-                    typeof r.host === 'string' &&
-                    typeof r.permission === 'string' &&
-                    (r.decision === 'allow' || r.decision === 'deny')
-                )
-            )
-          : [],
+        sitePermissions: (() => {
+          if (!Array.isArray(parsed.sitePermissions)) return [];
+          const valid = parsed.sitePermissions.filter(
+            (r): r is SitePermissionRule =>
+              Boolean(
+                r &&
+                  typeof r.host === 'string' &&
+                  typeof r.permission === 'string' &&
+                  (r.permission === 'media' || CANONICAL_SITE_PERMISSION_SET.has(r.permission)) &&
+                  (r.decision === 'allow' || r.decision === 'deny')
+              )
+          );
+          const map = new Map<string, SitePermissionRule>();
+          // Expand legacy 'media' entries first so explicit 'camera'/'microphone' entries take priority
+          for (const r of valid) {
+            if (r.permission !== 'media') continue;
+            const host = normalizePermissionHost(r.host) || r.host.trim().toLowerCase();
+            if (!host) continue;
+            const updatedAt = typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString();
+            for (const expanded of ['camera', 'microphone'] as const) {
+              const key = `${host}::${expanded}`;
+              if (!map.has(key)) {
+                map.set(key, { host, permission: expanded, decision: r.decision, updatedAt });
+              }
+            }
+          }
+          for (const r of valid) {
+            if (r.permission === 'media') continue;
+            if (r.permission === 'openExternal' && r.decision === 'allow') continue;
+            const host = normalizePermissionHost(r.host) || r.host.trim().toLowerCase();
+            if (!host) continue;
+            const updatedAt = typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString();
+            map.set(`${host}::${r.permission}`, {
+              host,
+              permission: r.permission,
+              decision: r.decision,
+              updatedAt
+            });
+          }
+          return Array.from(map.values());
+        })(),
         ignoredPasswordHosts: Array.isArray(parsed.ignoredPasswordHosts)
           ? Array.from(
               new Set(
@@ -477,7 +508,7 @@ export class ConfigStore {
     host: string,
     permission: SitePermissionType
   ): SitePermissionRule | undefined {
-    const cleanHost = host.trim().toLowerCase();
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
     return this.config.sitePermissions.find(
       (r) => r.host.toLowerCase() === cleanHost && r.permission === permission
     );
@@ -488,31 +519,63 @@ export class ConfigStore {
     permission: SitePermissionType,
     decision: SitePermissionDecision
   ): void {
-    const cleanHost = host.trim().toLowerCase();
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
     if (!cleanHost) return;
-    const rule: SitePermissionRule = {
-      host: cleanHost,
-      permission,
-      decision,
-      updatedAt: new Date().toISOString()
-    };
+    // Security invariant: never persist blanket 'allow' for external protocol launches
+    if (permission === 'openExternal' && decision === 'allow') return;
+
+    const targets: SitePermissionType[] =
+      permission === 'media' ? ['camera', 'microphone'] : [permission];
+    const now = new Date().toISOString();
+
     this.update((draft) => {
-      const idx = draft.sitePermissions.findIndex(
-        (r) => r.host.toLowerCase() === cleanHost && r.permission === permission
-      );
-      if (idx >= 0) {
-        draft.sitePermissions[idx] = rule;
-      } else {
-        draft.sitePermissions.push(rule);
+      if (permission === 'media' || permission === 'camera' || permission === 'microphone') {
+        draft.sitePermissions = draft.sitePermissions.filter(
+          (r) => !(r.host.toLowerCase() === cleanHost && r.permission === 'media')
+        );
+      }
+      for (const perm of targets) {
+        const rule: SitePermissionRule = {
+          host: cleanHost,
+          permission: perm,
+          decision,
+          updatedAt: now
+        };
+        const idx = draft.sitePermissions.findIndex(
+          (r) => r.host.toLowerCase() === cleanHost && r.permission === perm
+        );
+        if (idx >= 0) {
+          draft.sitePermissions[idx] = rule;
+        } else {
+          draft.sitePermissions.push(rule);
+        }
       }
     });
   }
 
   revokeSitePermission(host: string, permission: SitePermissionType): void {
-    const cleanHost = host.trim().toLowerCase();
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return;
+    const dropSet = new Set<SitePermissionType>(
+      permission === 'media'
+        ? ['media', 'camera', 'microphone']
+        : permission === 'camera' || permission === 'microphone'
+          ? [permission, 'media']
+          : [permission]
+    );
     this.update((draft) => {
       draft.sitePermissions = draft.sitePermissions.filter(
-        (r) => !(r.host.toLowerCase() === cleanHost && r.permission === permission)
+        (r) => !(r.host.toLowerCase() === cleanHost && dropSet.has(r.permission))
+      );
+    });
+  }
+
+  resetSitePermissions(host: string): void {
+    const cleanHost = normalizePermissionHost(host) || host.trim().toLowerCase();
+    if (!cleanHost) return;
+    this.update((draft) => {
+      draft.sitePermissions = draft.sitePermissions.filter(
+        (r) => r.host.toLowerCase() !== cleanHost
       );
     });
   }

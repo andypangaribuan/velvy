@@ -19,7 +19,6 @@ import {
   Globe,
   HelpCircle,
   KeyRound,
-  Lock,
   Moon,
   PanelLeftClose,
   Pin,
@@ -30,6 +29,7 @@ import {
   Settings,
   Shield,
   ShieldOff,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   Undo2,
@@ -48,6 +48,7 @@ import type {
   TabInfo
 } from '@shared/types';
 import { getWindowFrameInsets } from '@shared/layout';
+import { getEffectiveSitePermissions, getPermissionsForHost } from '@shared/permissions';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
 import {
   getDisplayHost,
@@ -1096,7 +1097,67 @@ export const ShellApp: React.FC = () => {
 
               {/* Arc-Style Address / URL Pill */}
               <div className="px-2.5 pb-2 shrink-0">
-                <div className="flex items-center gap-1 rounded-xl bg-white/[0.04] hover:bg-white/[0.075] border border-white/[0.07] px-2.5 py-1.5 transition-colors">
+                <div className="flex items-center gap-1 rounded-xl bg-white/[0.04] hover:bg-white/[0.075] border border-white/[0.07] px-2 py-1.5 transition-colors">
+                  {focusedTab &&
+                    (focusedTab.url.startsWith('http://') ||
+                      focusedTab.url.startsWith('https://')) &&
+                    (() => {
+                      const siteHost = normalizeSiteHost(focusedTab.url);
+                      if (!siteHost) return null;
+                      const effectivePerms = getEffectiveSitePermissions(snapshot);
+                      const hostPerms = getPermissionsForHost(effectivePerms, siteHost);
+                      const allowedCount = hostPerms.filter((r) => r.decision === 'allow').length;
+                      const deniedCount = hostPerms.filter((r) => r.decision === 'deny').length;
+                      const isHttps = focusedTab.url.startsWith('https://');
+                      const isLocal = isInternalOrLocalHostname(siteHost.split(':')[0] ?? '');
+                      const isSiteInfoOpen =
+                        snapshot.overlay?.type === 'site-info' &&
+                        snapshot.overlay.host === siteHost;
+                      const permSummary =
+                        hostPerms.length > 0
+                          ? ` • ${allowedCount} allowed, ${deniedCount} denied`
+                          : '';
+                      return (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isSiteInfoOpen) {
+                              void window.velvy.hideOverlay();
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            void window.velvy.showOverlay({
+                              type: 'site-info',
+                              host: siteHost,
+                              url: focusedTab.url,
+                              tabId: focusedTab.id,
+                              anchorX: Math.max(10, Math.round(rect.left - 8)),
+                              anchorY: Math.round(rect.bottom + 8)
+                            });
+                          }}
+                          title={`View site information & permissions (${isHttps ? 'Secure' : isLocal ? 'Local' : 'Not secure'}${permSummary})`}
+                          aria-label={`Site information and settings for ${siteHost}`}
+                          className={`relative w-5 h-5 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                            isSiteInfoOpen
+                              ? 'bg-indigo-500/25 text-indigo-200'
+                              : !isHttps && !isLocal
+                                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300'
+                                : 'bg-white/[0.09] hover:bg-white/[0.17] text-white/75 hover:text-white'
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3 h-3" />
+                          {hostPerms.length > 0 && (
+                            <span
+                              className={`absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ${
+                                deniedCount > 0 ? 'bg-rose-400' : 'bg-emerald-400'
+                              }`}
+                            />
+                          )}
+                        </button>
+                      );
+                    })()}
+
                   <button
                     onClick={() =>
                       void window.velvy.showOverlay({
@@ -1105,12 +1166,12 @@ export const ShellApp: React.FC = () => {
                         target: 'current-tab'
                       })
                     }
-                    className="flex items-center gap-1.5 flex-1 min-w-0 text-left text-xs text-white/80"
+                    className="flex items-center gap-1.5 flex-1 min-w-0 text-left text-xs text-white/80 pl-0.5"
                     title={focusedTab?.url || 'Open URL (⌘L)'}
                   >
-                    {focusedTab?.url.startsWith('https://') ? (
-                      <Lock className="w-3 h-3 text-emerald-400 shrink-0" />
-                    ) : (
+                    {(!focusedTab ||
+                      (!focusedTab.url.startsWith('http://') &&
+                        !focusedTab.url.startsWith('https://'))) && (
                       <Globe className="w-3 h-3 text-white/40 shrink-0" />
                     )}
                     <span className="truncate">

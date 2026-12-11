@@ -22,7 +22,7 @@ Velvy uses a **Shared UI + Dual Host** architecture so you can iterate fast in E
    - All Electron Main Process (`electron/main/`), preload (`electron/preload/ui-preload.ts`), Vite (`electron/electron.vite.config.ts`), and `electron-builder` (`electron/electron-builder.yml`) configs live under `electron/`.
    - `./.taskfile run` (and `npm run dev`) runs the fast Electron dev environment.
 3. **Chromium Host (`chromium/`) — Production Release Build:**
-   - Hosts the Chromium WebUI bridge (`chromium/bridge/velvy-chromium-bridge.ts`), C++ host integration (`chromium/src/velvy/`), ordered Chromium patches (`chromium/patches/`), Apple Silicon `args.gn`, and fetch/build/parity scripts (`chromium/scripts/`).
+   - Hosts the Chromium WebUI bridge (`chromium/bridge/velvy-chromium-bridge.ts`), C++ host integration (`chromium/src/velvy/`), ordered Chromium patches (`chromium/patches/`), Apple Silicon `args.gn`, fetch/build/parity scripts (`chromium/scripts/`), and the automated Chromium regression test suite (`chromium/tests/`).
    - The large upstream Chromium git checkout lives **outside** this repo at `~/ark/velvy-chromium` (`VELVY_CHROMIUM_ROOT`), using `~/depot_tools`.
 4. **Mandatory Sync Logging Rule (NEVER Skip):**
    - Whenever you implement or modify **any backend/engine behavior, `config.json` field, or `VelvyApi` / `IPC` channel** inside `electron/` or `src/shared/`:
@@ -30,8 +30,8 @@ Velvy uses a **Shared UI + Dual Host** architecture so you can iterate fast in E
      2. Append a concise, dated `- [ ]` entry under **Section 3 (Incremental Electron Change Log)** in [`./md/chromium-sync.md`](./md/chromium-sync.md) describing the exact files and backend behavior added/changed.
    - Whenever the user asks to **sync all progress from `electron/` into `chromium/`**:
      1. Read [`./md/chromium-sync.md`](./md/chromium-sync.md) completely (both Section 2 and Section 3).
-     2. Port every unchecked `- [ ]` item faithfully into `chromium/src/velvy/`, `chromium/bridge/`, and `chromium/patches/` (missing zero items).
-     3. Flip each completed item in `md/chromium-sync.md` from `- [ ]` to `- [x]`, and verify `npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status`.
+     2. Port every unchecked `- [ ]` item faithfully into `chromium/src/velvy/`, `chromium/bridge/`, and `chromium/patches/` (missing zero items), and add/update assertions in `chromium/tests/` for any new backend or UI behaviors.
+     3. Flip each completed item in `md/chromium-sync.md` from `- [ ]` to `- [x]`, and verify `npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status` (plus `npm run chromium:test` after compiling `Velvy.app`).
 
 ---
 
@@ -66,9 +66,10 @@ npm run chromium:status
 npm run package:dir   # -> release/mac-arm64/Velvy.app
 npm run package:mac   # -> release/mac-arm64/Velvy.app + release/Velvy-<ver>-arm64.dmg
 
-# Chromium host release build (with interactive sync guard via ./.taskfile build)
+# Chromium host release build & automated regression test gate
 npm run chromium:fetch
-./.taskfile build
+./.taskfile build      # sync guard -> chromium:build -> chromium:test -> .github-release/
+npm run chromium:test  # run isolated Chromium regression tests against release/mac-arm64/Velvy.app
 ```
 
 ---
@@ -79,7 +80,7 @@ npm run chromium:fetch
 velvy/
 ├── AGENTS.md                   # Always-on project rule & entry point for AI agents
 ├── README.md                   # User overview & quick start
-├── .taskfile                   # Personal task runner (check / run / build / build-electron)
+├── .taskfile                   # Personal task runner (check / run / test-chromium / build / build-electron)
 ├── tech-stack.sh               # Executable script showing all technologies & exact versions
 ├── .agents/skills/             # Portable Antigravity workspace skills (verification, themes/icons)
 ├── md/                         # Categorized project documentation (READ THESE FIRST!)
@@ -113,7 +114,8 @@ velvy/
     ├── bridge/                 # velvy-chromium-bridge.ts implementing VelvyApi via chrome.send
     ├── src/velvy/              # Native Chromium C++ WebUI handler & browser host integration
     ├── patches/                # Ordered patch queue applied on upstream Chromium src
-    └── scripts/                # env.sh, fetch-chromium.sh, build-chromium.sh, check-sync-status.mjs
+    ├── scripts/                # env.sh, fetch-chromium.sh, build-chromium.sh, check-sync-status.mjs
+    └── tests/                  # Automated isolated Chromium E2E & regression test suite (npm run chromium:test)
 ```
 
 ---

@@ -115,7 +115,9 @@ export const IPC = {
   RESPOND_AUTH_PROMPT: 'velvy:respond-auth-prompt',
   RESPOND_PERMISSION_PROMPT: 'velvy:respond-permission-prompt',
   RESPOND_EXTENSION_PERMISSION_PROMPT: 'velvy:respond-extension-permission-prompt',
+  SET_SITE_PERMISSION: 'velvy:set-site-permission',
   REVOKE_SITE_PERMISSION: 'velvy:revoke-site-permission',
+  RESET_SITE_PERMISSIONS: 'velvy:reset-site-permissions',
   CLEAR_SITE_DATA: 'velvy:clear-site-data',
   CLEAR_SPACE_DATA: 'velvy:clear-space-data',
 

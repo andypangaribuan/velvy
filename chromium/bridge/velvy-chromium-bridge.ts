@@ -17,6 +17,7 @@ import type {
   PasswordsTransferResult,
   SaveFavoriteInput,
   SavePasswordInput,
+  SitePermissionDecision,
   SitePermissionType,
   TechStackCheckResult,
   UpdateSpaceInput
@@ -286,8 +287,15 @@ export const chromiumVelvyApi: VelvyApi = {
   ): Promise<void> => invokeNative(IPC.RESPOND_PERMISSION_PROMPT, requestId, decision),
   respondExtensionPermissionPrompt: (requestId: string, granted: boolean): Promise<void> =>
     invokeNative(IPC.RESPOND_EXTENSION_PERMISSION_PROMPT, requestId, granted),
+  setSitePermission: (
+    host: string,
+    permission: SitePermissionType,
+    decision: SitePermissionDecision
+  ): Promise<void> => invokeNative(IPC.SET_SITE_PERMISSION, host, permission, decision),
   revokeSitePermission: (host: string, permission: SitePermissionType): Promise<void> =>
     invokeNative(IPC.REVOKE_SITE_PERMISSION, host, permission),
+  resetSitePermissions: (host: string): Promise<void> =>
+    invokeNative(IPC.RESET_SITE_PERMISSIONS, host),
   clearSiteData: (urlOrHost: string, spaceId?: string): Promise<void> =>
     invokeNative(IPC.CLEAR_SITE_DATA, urlOrHost, spaceId),
   clearSpaceData: (spaceId: string, scope: 'cache' | 'all'): Promise<void> =>

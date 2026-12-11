@@ -408,6 +408,43 @@ index 6c4807bbaa..855955eb69 100644
    mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
  };
  
+diff --git a/chrome/browser/ui/views/permissions/BUILD.gn b/chrome/browser/ui/views/permissions/BUILD.gn
+index 2a0221a8cf..1ec12ea307 100644
+--- a/chrome/browser/ui/views/permissions/BUILD.gn
++++ b/chrome/browser/ui/views/permissions/BUILD.gn
+@@ -158,6 +158,7 @@ if (toolkit_views) {
+       "//content/public/browser",
+       "//ui/base",
+       "//ui/views",
++      "//velvy/host:velvy_hooks",
+     ]
+ 
+     if (enable_extensions_core) {
+diff --git a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+index 12bb0ac5fb..b9b95445b4 100644
+--- a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+@@ -38,6 +38,7 @@
+ #include "content/public/common/content_switches.h"
+ #include "third_party/blink/public/common/features_generated.h"
+ #include "url/origin.h"
++#include "velvy/host/velvy_hooks.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/permissions/permission_prompt_notifications_mac.h"
+@@ -292,6 +293,12 @@ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
+ std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
+     content::WebContents* web_contents,
+     permissions::PermissionPrompt::Delegate* delegate) {
++  if (auto velvy_prompt =
++          velvy::VelvyHooks::MaybeCreatePermissionPrompt(web_contents,
++                                                         delegate)) {
++    return velvy_prompt;
++  }
++
+   if (delegate->ShouldDropCurrentRequestIfCannotShowQuietly() &&
+       IsFullScreenMode(web_contents)) {
+     return nullptr;
 diff --git a/chrome/browser/ui/views/session_crashed_bubble_view.cc b/chrome/browser/ui/views/session_crashed_bubble_view.cc
 index 3a0abc0d12..05ff861c51 100644
 --- a/chrome/browser/ui/views/session_crashed_bubble_view.cc

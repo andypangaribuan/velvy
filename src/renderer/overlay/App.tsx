@@ -15,6 +15,7 @@ import {
   PermissionPromptModal
 } from './components/SecurityModals';
 import { SettingsModal } from './components/SettingsModal';
+import { SiteInfoPopover } from './components/SiteInfoPopover';
 import { TabSwitcherModal } from './components/TabSwitcherModal';
 import {
   BookmarkEditorModal,
@@ -186,7 +187,15 @@ export const OverlayApp: React.FC = () => {
     case 'history':
       return <HistoryModal spaces={snapshot.config.spaces} />;
     case 'settings':
-      return <SettingsModal snapshot={snapshot} initialTab={ov.initialTab} />;
+      return (
+        <SettingsModal
+          snapshot={snapshot}
+          initialTab={ov.initialTab}
+          initialSiteHost={ov.initialSiteHost}
+        />
+      );
+    case 'site-info':
+      return <SiteInfoPopover key={`${ov.host}:${ov.tabId ?? ''}`} snapshot={snapshot} state={ov} />;
     case 'shortcuts':
       return <ShortcutsModal snapshot={snapshot} />;
     case 'favorite-editor':

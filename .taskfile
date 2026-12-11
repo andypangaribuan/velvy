@@ -8,9 +8,10 @@
 
 function main {
   local options=(
-    "check          check TypeScript & Electron/Chromium bridge parity"
+    "check          check TypeScript, Electron/Chromium builds & bridge parity"
     "run            run Electron dev app (fast UI/feature development)"
-    "build          build Chromium release into .github-release/ (with sync check)"
+    "test-chromium  run automated Chromium regression tests (Velvy.app)"
+    "build          build Chromium release into .github-release/ (with sync & test gate)"
     "build-electron build Electron fallback release into .github-release/"
   )
 
@@ -25,6 +26,7 @@ function main {
   case "$selected" in
     check) _check ;;
     run) _run "$@" ;;
+    test-chromium) _test_chromium "$@" ;;
     build) _build "$@" ;;
     build-electron) _build_electron "$@" ;;
     *) echo "unknown option: $selected" ;;
@@ -33,11 +35,15 @@ function main {
 
 
 function _check {
-  npm run typecheck && npm run chromium:status
+  npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status
 }
 
 function _run {
   npm run dev
+}
+
+function _test_chromium {
+  npm run chromium:test -- "$@"
 }
 
 
@@ -251,7 +257,7 @@ function _print_antigravity_sync_prompt {
   echo ""
   echo "------------------------------------------------------------------------"
   echo "Please sync all pending progress from \`electron/\` into \`chromium/\` by following \`AGENTS.md\` and \`md/chromium-sync.md\`."
-  echo "Check \`npm run chromium:status\`, implement every unchecked \`[ ]\` item in \`md/chromium-sync.md\` (plus any missing \`VelvyApi\` bridge channels) across \`chromium/src/velvy/\`, \`chromium/bridge/\`, and \`chromium/patches/\`, mark each completed item \`[x]\` in \`md/chromium-sync.md\`, and verify with \`npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status\`."
+  echo "Check \`npm run chromium:status\`, implement every unchecked \`[ ]\` item in \`md/chromium-sync.md\` (plus any missing \`VelvyApi\` bridge channels) across \`chromium/src/velvy/\`, \`chromium/bridge/\`, and \`chromium/patches/\`, add or update regression checks in \`chromium/tests/\` for any newly synced features, mark each completed item \`[x]\` in \`md/chromium-sync.md\`, and verify with \`npm run typecheck && npm run build && npm run build:ui:chromium && npm run chromium:status\` (plus \`npm run chromium:test\` after rebuilding)."
   echo "------------------------------------------------------------------------"
 
   node -e '
@@ -320,13 +326,27 @@ function _build {
   echo ""
   _prepare_release_version "${1:-}" || return $?
 
-  echo "Running TypeScript typecheck & bridge parity check..."
-  npm run typecheck && npm run chromium:status || return $?
+  echo "Running TypeScript typecheck, builds & bridge parity check..."
+  _check || return $?
 
   echo "Building Velvy Chromium macOS arm64 release (Velvy.app, .dmg, .zip, latest.json, SHA256SUMS.txt)..."
   VELVY_RELEASE_TAG="v${_RELEASE_NEXT_VER}" \
   VELVY_RELEASE_NOTES="$_RELEASE_NOTES" \
   npm run chromium:build || return $?
+
+  if [[ "${VELVY_SKIP_TESTS:-0}" != "1" ]]; then
+    echo ""
+    echo "Running automated Chromium regression tests against release/mac-arm64/Velvy.app..."
+    npm run chromium:test || {
+      echo "" >&2
+      echo "Error: Chromium regression tests failed — release NOT staged into .github-release/." >&2
+      echo "Fix the failing checks above and re-run, or bypass explicitly with VELVY_SKIP_TESTS=1." >&2
+      return 1
+    }
+  else
+    echo ""
+    echo "Skipping Chromium regression tests (VELVY_SKIP_TESTS=1)."
+  fi
 
   _finalize_github_release "$_RELEASE_NEXT_VER" "Chromium"
 }

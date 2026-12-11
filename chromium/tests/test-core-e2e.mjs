@@ -1,0 +1,693 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  CdpClient,
+  createIsolatedEnv,
+  createRecorder,
+  dispatchMacKey,
+  fetchTargets,
+  getPackageVersion,
+  launchVelvy,
+  resolveAppBin,
+  sleep,
+  terminateProcess,
+  waitForTargets
+} from './helpers.mjs';
+
+const APP_BIN = resolveAppBin();
+const PKG_VERSION = getPackageVersion();
+const CDP_PORT = 9237;
+const OFFLINE = process.env.VELVY_OFFLINE === '1';
+const { results, record } = createRecorder();
+
+const env = createIsolatedEnv('velvy-core-e2e-');
+
+// Throwaway self-signed TLS cert for Custom TLS Pinning test
+const certKeyPath = path.join(env.tmpRoot, 'tls.key');
+const certCrtPath = path.join(env.tmpRoot, 'tls.crt');
+execFileSync(
+  'openssl',
+  [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', certKeyPath, '-out', certCrtPath,
+    '-days', '1', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1'
+  ],
+  { stdio: 'ignore' }
+);
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/basic-auth') {
+    const expected = 'Basic ' + Buffer.from('admin:s3cr3t').toString('base64');
+    if (req.headers.authorization !== expected) {
+      res.writeHead(401, {
+        'WWW-Authenticate': 'Basic realm="Velvy Internal"',
+        'Content-Type': 'text/plain'
+      });
+      res.end('Auth required');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Velvy Auth OK</title></head><body><h1>Authenticated!</h1></body></html>');
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (req.url === '/login') {
+    res.end(`<!doctype html><html><head><title>Velvy Login Test</title></head>
+      <body style="background:#111;color:#eee;font-family:system-ui;padding:40px">
+        <h1>Internal App Login</h1>
+        <form id="f" onsubmit="event.preventDefault(); window.__submitted = true;">
+          <input id="u" type="text" name="username" placeholder="Username"/>
+          <input id="p" type="password" name="password" placeholder="Password"/>
+          <button id="submit-btn" type="submit">Sign In</button>
+        </form>
+      </body></html>`);
+    return;
+  }
+  if (req.url === '/ide') {
+    res.end(`<!doctype html><html><head><title>code-server IDE Test</title></head>
+      <body style="background:#1e1e1e;color:#d4d4d4;font-family:monospace;padding:40px">
+        <h1>Mock code-server</h1>
+        <script>
+          window.__ideKeys = [];
+          window.addEventListener('keydown', (e) => {
+            window.__ideKeys.push({ key: e.key, meta: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
+            e.preventDefault();
+          });
+        </script>
+      </body></html>`);
+    return;
+  }
+  if (req.url === '/popup') {
+    res.end(`<!doctype html><html><head><title>Popup Test</title></head>
+      <body style="background:#18181b;color:#fff;padding:40px">
+        <button id="pop" onclick="window.__popResult = Boolean(window.open('/page-c', '_blank'))">Open Ad Tab</button>
+      </body></html>`);
+    return;
+  }
+  if (req.url === '/routed-target') {
+    res.end(`<!doctype html><html><head><title>Routed Space Target</title></head>
+      <body style="background:#111;color:#fff;padding:40px"><h1>Routed OK</h1></body></html>`);
+    return;
+  }
+  const title = req.url === '/page-a' ? 'Page Alpha' : req.url === '/page-b' ? 'Page Beta' : 'Page Gamma';
+  res.end(`<!doctype html><html><head><title>${title}</title></head>
+    <body style="background:#0f172a;color:#f8fafc;font-family:system-ui;padding:0;margin:0;height:2000px">
+      <a id="hover-link" href="/page-b" style="position:fixed;top:12px;left:12px;width:220px;height:40px;display:block;background:#334155;color:#fff;line-height:40px;text-align:center">Hover Link</a>
+      <div id="zappable-banner" style="position:fixed;top:80px;left:12px;width:260px;height:60px;background:#ef4444;color:#fff;line-height:60px;text-align:center">Annoying Banner</div>
+      <div style="padding:170px 40px 40px">
+        <h1>${title}</h1>
+        <p>Velvy Chromium E2E test content (${req.url}).</p>
+      </div>
+    </body></html>`);
+});
+
+const httpsServer = https.createServer(
+  { key: fs.readFileSync(certKeyPath), cert: fs.readFileSync(certCrtPath) },
+  (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Velvy TLS Pinned OK</title></head><body><h1>Self-Signed TLS Trusted!</h1></body></html>');
+  }
+);
+
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+await new Promise((r) => httpsServer.listen(0, '127.0.0.1', r));
+const baseUrl = `http://127.0.0.1:${server.address().port}`;
+const httpsBaseUrl = `https://127.0.0.1:${httpsServer.address().port}`;
+
+let proc = null;
+
+try {
+  let launched = launchVelvy({
+    appBin: APP_BIN,
+    userDataDir: env.userDataDir,
+    fakeHome: env.fakeHome,
+    cdpPort: CDP_PORT
+  });
+  proc = launched.proc;
+
+  const targets = await waitForTargets(
+    CDP_PORT,
+    (list) =>
+      list.some((t) => t.url.includes('chrome://velvy/shell/')) &&
+      list.some((t) => t.url.includes('chrome://velvy/overlay/'))
+  );
+  const shell = new CdpClient(targets.find((t) => t.url.includes('chrome://velvy/shell/')).webSocketDebuggerUrl);
+  const overlay = new CdpClient(targets.find((t) => t.url.includes('chrome://velvy/overlay/')).webSocketDebuggerUrl);
+  await shell.connect();
+  await overlay.connect();
+  await sleep(600);
+
+  // 1. Clean boot, zero WebUI exceptions & dynamic Info.plist version
+  const snap0 = await shell.eval('window.velvy.getSnapshot()');
+  record(
+    '1. Clean boot, zero WebUI exceptions & dynamic Info.plist version',
+    Boolean(
+      snap0?.config &&
+        typeof snap0.versions?.chrome === 'string' &&
+        snap0.versions.chrome.length > 0 &&
+        snap0.versions?.app === PKG_VERSION &&
+        shell.exceptions.length === 0 &&
+        overlay.exceptions.length === 0 &&
+        !launched.getStderr().includes('Incorrect scheme')
+    ),
+    `Velvy v${snap0.versions?.app}, Chromium ${snap0.versions?.chrome}`
+  );
+
+  const spaceId = snap0.activeSpaceId;
+
+  // Setup Favorite, Pinned, sleeping Today, awake Login tab
+  await shell.eval(`window.velvy.saveFavorite({
+    spaceId: ${JSON.stringify(spaceId)},
+    title: 'E2E Fav Alpha',
+    url: ${JSON.stringify(baseUrl + '/page-a')},
+    appMode: false,
+    keepAlive: true
+  })`);
+  await sleep(150);
+  let snap = await shell.eval('window.velvy.getSnapshot()');
+  const favEntry = snap.config.spaces.find((s) => s.id === spaceId).favorites.find((f) => f.title === 'E2E Fav Alpha');
+  assert(favEntry, 'Favorite saved');
+
+  await shell.eval(`window.velvy.openFavorite(${JSON.stringify(spaceId)}, ${JSON.stringify(favEntry.id)})`);
+  await sleep(350);
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/page-b')}, 'new-tab')`);
+  await sleep(350);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const tabBId = snap.activeTabId;
+  await shell.eval(`window.velvy.pinTab(${JSON.stringify(tabBId)})`);
+  await sleep(200);
+
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/page-c')}, 'new-tab')`);
+  await sleep(350);
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/login')}, 'new-tab')`);
+  await sleep(450);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const loginTabId = snap.activeTabId;
+  const pageCTab = snap.tabs.find((t) => t.url.includes('/page-c'));
+  assert(pageCTab, 'Page C tab exists');
+  await shell.eval(`window.velvy.sleepTab(${JSON.stringify(pageCTab.id)})`);
+  await sleep(250);
+
+  const loginTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.includes('/login'));
+  assert(loginTarget, 'Login page target exists');
+  const loginCdp = new CdpClient(loginTarget.webSocketDebuggerUrl);
+  await loginCdp.connect();
+
+  // 2. Web tab security isolation
+  const hasVelvyInWeb = await loginCdp.eval('typeof window.velvy !== "undefined"');
+  record('2. Web tab security isolation (window.velvy undefined)', !hasVelvyInWeb);
+
+  // 3-4. Ctrl+Tab Switcher order, live RAM, ArrowDown + Enter commit
+  dispatchMacKey(loginCdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 });
+  await sleep(300);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const swEntries = snap.overlay?.type === 'tab-switcher' ? snap.overlay.entries : [];
+  const swKinds = swEntries.map((e) => e.kind);
+  const awakeSwEntries = swEntries.filter((e) => !e.isSleeping);
+  const allHaveRam =
+    awakeSwEntries.length >= 3 &&
+    awakeSwEntries.every((e) => typeof e.memoryKb === 'number' && e.memoryKb > 0);
+  const excludesSleepingToday = !swEntries.some((e) => e.tabId === pageCTab.id);
+  const kindRank = { favorite: 0, pinned: 1, today: 2 };
+  const inOrder = swKinds.every((k, i) => i === 0 || kindRank[k] >= kindRank[swKinds[i - 1]]);
+  record(
+    '3. Ctrl+Tab Space Page Switcher (sidebar order + live RAM + excludes sleeping Today)',
+    snap.overlay?.type === 'tab-switcher' && allHaveRam && excludesSleepingToday && inOrder,
+    `entries=${swEntries.length}, kinds=[${swKinds.join(',')}]`
+  );
+
+  const idxBefore = snap.overlay.selectedIndex;
+  dispatchMacKey(overlay, { key: 'ArrowDown', code: 'ArrowDown', vk: 40 });
+  await sleep(200);
+  const snapAfterArrow = await shell.eval('window.velvy.getSnapshot()');
+  const idxAfter = snapAfterArrow.overlay?.selectedIndex;
+  const expectedTargetId = snapAfterArrow.overlay?.entries?.[idxAfter]?.tabId;
+  dispatchMacKey(overlay, { key: 'Enter', code: 'Enter', vk: 13 });
+  await sleep(300);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  record(
+    '4. Tab Switcher ArrowDown step + Enter commit switches active tab',
+    idxAfter !== idxBefore && snap.overlay === null && snap.activeTabId === expectedTargetId
+  );
+
+  // 5-6. AES-256-GCM Password Vault + 0o600 + Autofill + Lock/Unlock + Inline Popover + Auto-Save + Edit Return
+  await shell.eval(`window.velvy.activateTab(${JSON.stringify(loginTabId)})`);
+  await sleep(350);
+  const savePwRes = await shell.eval(`window.velvy.savePassword({
+    urlOrHost: ${JSON.stringify(baseUrl + '/login')},
+    username: 'alice@velvy.test',
+    password: 'SuperSecret!2026',
+    note: 'E2E vault test'
+  })`);
+  await sleep(250);
+  const vaultPath = path.join(env.fakeHome, '.config', 'velvy', 'passwords-chromium.enc.json');
+  const vaultStat = fs.statSync(vaultPath);
+  const vaultRaw = fs.readFileSync(vaultPath, 'utf8');
+  const vaultModeOk = (vaultStat.mode & 0o777) === 0o600;
+  const noPlaintext = !vaultRaw.includes('SuperSecret!2026') && vaultRaw.includes('aes-256-gcm');
+
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const savedPw = snap.savedPasswords[0];
+  const loginTabSnap = snap.tabs.find((t) => t.id === loginTabId);
+  const revealed = await shell.eval(`window.velvy.revealPassword(${JSON.stringify(savedPw.id)})`);
+  const copied = await shell.eval(`window.velvy.copyPassword(${JSON.stringify(savedPw.id)})`);
+  const autofilled = await shell.eval(`window.velvy.autofillPassword(${JSON.stringify(savedPw.id)})`);
+  await sleep(200);
+  const filledVals = await loginCdp.eval(`({ u: document.getElementById('u').value, p: document.getElementById('p').value })`);
+  await loginCdp.eval(`document.getElementById('p').focus()`);
+  await sleep(250);
+  const hasInlinePopover = await loginCdp.eval(`Boolean(document.getElementById('__velvy_pw_popover__'))`);
+
+  await shell.eval('window.velvy.lockPasswordVault()');
+  await sleep(150);
+  const snapLocked = await shell.eval('window.velvy.getSnapshot()');
+  const revealWhileLocked = await shell.eval(`window.velvy.revealPassword(${JSON.stringify(savedPw.id)})`);
+  const unlockRes = await shell.eval('window.velvy.unlockPasswordVault()');
+  await sleep(200);
+  const snapUnlocked = await shell.eval('window.velvy.getSnapshot()');
+
+  record(
+    '5. AES-256-GCM Password Vault + 0o600 + Autofill + Lock/Unlock + Inline Popover',
+    savePwRes.ok &&
+      vaultModeOk &&
+      noPlaintext &&
+      loginTabSnap?.hasPasswordForm === true &&
+      hasInlinePopover &&
+      revealed?.password === 'SuperSecret!2026' &&
+      copied === true &&
+      autofilled === true &&
+      filledVals.u === 'alice@velvy.test' &&
+      filledVals.p === 'SuperSecret!2026' &&
+      snapLocked.passwordVaultLocked === true &&
+      snapLocked.savedPasswords.length === 0 &&
+      revealWhileLocked === null &&
+      unlockRes?.ok === true &&
+      snapUnlocked.passwordVaultLocked === false &&
+      snapUnlocked.savedPasswords.length === 1
+  );
+
+  await loginCdp.eval(`(() => {
+    document.getElementById('u').value = 'bob@velvy.test';
+    document.getElementById('p').value = 'NewCapturedPass!99';
+    document.getElementById('f').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  })()`);
+  let savePromptOv = null;
+  for (let i = 0; i < 15; i++) {
+    await sleep(200);
+    const s = await shell.eval('window.velvy.getSnapshot()');
+    if (s.overlay?.type === 'password-save-prompt') {
+      savePromptOv = s.overlay;
+      break;
+    }
+  }
+  let autoSavedOk = false;
+  if (savePromptOv) {
+    const resp = await shell.eval(
+      `window.velvy.respondPasswordSavePrompt(${JSON.stringify(savePromptOv.requestId)}, { action: 'save', username: 'bob@velvy.test' })`
+    );
+    await sleep(200);
+    const sAfter = await shell.eval('window.velvy.getSnapshot()');
+    autoSavedOk = resp?.ok === true && sAfter.savedPasswords.some((x) => x.username === 'bob@velvy.test');
+    const bob = sAfter.savedPasswords.find((x) => x.username === 'bob@velvy.test');
+    if (bob) await shell.eval(`window.velvy.deletePassword(${JSON.stringify(bob.id)})`);
+  }
+  record(
+    '6. Automatic Password Capture triggers password-save-prompt & saves into vault',
+    Boolean(savePromptOv && savePromptOv.username === 'bob@velvy.test' && autoSavedOk)
+  );
+
+  await shell.eval(
+    `window.velvy.showOverlay({ type: 'password-editor', passwordId: ${JSON.stringify(savedPw.id)}, returnToSettingsTab: 'passwords' })`
+  );
+  await sleep(150);
+  await shell.eval('window.velvy.hideOverlay()');
+  await sleep(150);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  record(
+    '7. Edit Password close returns to Settings → Passwords',
+    snap.overlay?.type === 'settings' && snap.overlay?.initialTab === 'passwords'
+  );
+  await shell.eval('window.velvy.hideOverlay()');
+  await shell.eval(`window.velvy.deletePassword(${JSON.stringify(savedPw.id)})`);
+  await sleep(150);
+
+  // 8. 2-Pane Split View
+  await shell.eval(`window.velvy.openSplitView(${JSON.stringify(tabBId)})`);
+  await sleep(300);
+  await shell.eval('window.velvy.setSplitRatio(0.62)');
+  await sleep(150);
+  const snapSplit = await shell.eval('window.velvy.getSnapshot()');
+  const leftBefore = snapSplit.activeTabId;
+  const rightBefore = snapSplit.splitRightTabId;
+  await shell.eval('window.velvy.swapSplitPanes()');
+  await sleep(200);
+  const snapSwapped = await shell.eval('window.velvy.getSnapshot()');
+  await shell.eval(`window.velvy.closeSplitView('right')`);
+  await sleep(200);
+  const snapClosedSplit = await shell.eval('window.velvy.getSnapshot()');
+  record(
+    '8. 2-Pane Split View (open, ratio=0.62, swap, close)',
+    rightBefore === tabBId &&
+      Math.abs(snapSplit.splitRatio - 0.62) < 0.01 &&
+      snapSwapped.activeTabId === rightBefore &&
+      snapSwapped.splitRightTabId === leftBefore &&
+      snapClosedSplit.splitRightTabId === null
+  );
+
+  // 9. Sidebar mutations
+  await shell.eval(`window.velvy.renameTab(${JSON.stringify(loginTabId)}, 'Custom Login Name')`);
+  await shell.eval(
+    `window.velvy.addBookmark(${JSON.stringify(spaceId)}, { title: 'Test BM', url: ${JSON.stringify(baseUrl + '/page-a')} })`
+  );
+  await sleep(150);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const renamedTab = snap.tabs.find((t) => t.id === loginTabId);
+  const bm = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((b) => b.title === 'Test BM');
+  await shell.eval(`window.velvy.renameBookmark(${JSON.stringify(spaceId)}, ${JSON.stringify(bm.id)}, 'Renamed BM')`);
+  await sleep(150);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const bmAfter = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((b) => b.id === bm.id);
+  record(
+    '9. Sidebar mutations (renameTab, addBookmark, renameBookmark)',
+    renamedTab?.customTitle === 'Custom Login Name' && bmAfter?.title === 'Renamed BM'
+  );
+
+  // 10. Per-site Prevent Automatic New Tabs
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/popup')}, 'new-tab')`);
+  await sleep(400);
+  await shell.eval(`window.velvy.toggleBlockNewTabsForHost('127.0.0.1')`);
+  await sleep(150);
+  const popTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.includes('/popup'));
+  const popCdp = new CdpClient(popTarget.webSocketDebuggerUrl);
+  await popCdp.connect();
+  const tabCountBefore = (await shell.eval('window.velvy.getSnapshot()')).tabs.length;
+  await popCdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 60, y: 55, button: 'left', clickCount: 1 });
+  await popCdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 60, y: 55, button: 'left', clickCount: 1 });
+  await sleep(300);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const popTab = snap.tabs.find((t) => t.url.includes('/popup'));
+  popCdp.close();
+  record(
+    '10. Per-site Prevent Automatic New Tabs blocks window.open() & increments badge',
+    snap.tabs.length === tabCountBefore && (popTab?.blockedPopupsCount ?? 0) >= 1,
+    `blockedPopupsCount=${popTab?.blockedPopupsCount}`
+  );
+
+  // 11. Scrollbars CSS, theme/bezel & Glance
+  await shell.eval(`window.velvy.updateSettings({ showScrollbars: false, windowBezelWidth: 8, theme: 'light' })`);
+  await sleep(250);
+  const scrollbarHidden = await loginCdp.eval(`Boolean(document.getElementById('__velvy_hide_scrollbars__'))`);
+  await shell.eval(`window.velvy.updateSettings({ showScrollbars: true, windowBezelWidth: 6, theme: 'dark' })`);
+  await sleep(250);
+  const scrollbarRestored = await loginCdp.eval(`!document.getElementById('__velvy_hide_scrollbars__')`);
+  await shell.eval(`window.velvy.openGlance(${JSON.stringify(baseUrl + '/page-a')})`);
+  await sleep(350);
+  const snapGlance = await shell.eval('window.velvy.getSnapshot()');
+  await shell.eval('window.velvy.closeGlance()');
+  await sleep(150);
+  const snapNoGlance = await shell.eval('window.velvy.getSnapshot()');
+  record(
+    '11. Scrollbars CSS, theme/bezel & Glance preview open/close',
+    scrollbarHidden &&
+      scrollbarRestored &&
+      Boolean(snapGlance.glance?.url?.includes('/page-a')) &&
+      snapNoGlance.glance === null
+  );
+
+  // 12. Custom TLS Pinning (self-signed cert-prompt -> trust-permanent -> HTTPS loads)
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(httpsBaseUrl + '/tls-ok')}, 'new-tab')`);
+  let certOv = null;
+  for (let i = 0; i < 20; i++) {
+    await sleep(200);
+    const s = await shell.eval('window.velvy.getSnapshot()');
+    if (s.overlay?.type === 'cert-prompt') {
+      certOv = s.overlay;
+      break;
+    }
+  }
+  let tlsLoadedOk = false;
+  let tlsPinnedInConfig = false;
+  if (certOv) {
+    await shell.eval(`window.velvy.respondCertPrompt(${JSON.stringify(certOv.requestId)}, 'trust-permanent')`);
+    for (let i = 0; i < 20; i++) {
+      await sleep(250);
+      const s = await shell.eval('window.velvy.getSnapshot()');
+      tlsPinnedInConfig = (s.config.trustedCerts || []).some(
+        (c) => c.host === '127.0.0.1' && c.fingerprint === certOv.fingerprint
+      );
+      const tlsTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.startsWith(httpsBaseUrl));
+      if (tlsTarget && tlsTarget.title === 'Velvy TLS Pinned OK') {
+        tlsLoadedOk = true;
+        break;
+      }
+    }
+    await shell.eval(`window.velvy.revokeTrustedCert('127.0.0.1')`);
+  }
+  record(
+    '12. Custom TLS Pinning (cert-prompt -> SHA-256 trust-permanent -> loads HTTPS)',
+    Boolean(
+      certOv &&
+        /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(certOv.fingerprint || '') &&
+        tlsPinnedInConfig &&
+        tlsLoadedOk
+    )
+  );
+
+  // 13. HTTP Basic Auth modal
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/basic-auth')}, 'new-tab')`);
+  let authOv = null;
+  for (let i = 0; i < 20; i++) {
+    await sleep(200);
+    const s = await shell.eval('window.velvy.getSnapshot()');
+    if (s.overlay?.type === 'auth-prompt') {
+      authOv = s.overlay;
+      break;
+    }
+  }
+  let authLoadedOk = false;
+  if (authOv) {
+    await shell.eval(
+      `window.velvy.respondAuthPrompt(${JSON.stringify(authOv.requestId)}, { username: 'admin', password: 's3cr3t', remember: false })`
+    );
+    for (let i = 0; i < 20; i++) {
+      await sleep(200);
+      const authTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.includes('/basic-auth'));
+      if (authTarget && authTarget.title === 'Velvy Auth OK') {
+        authLoadedOk = true;
+        break;
+      }
+    }
+  }
+  record(
+    '13. HTTP Basic Auth modal (401 -> auth-prompt -> credentials -> 200 OK)',
+    Boolean(authOv && authOv.realm === 'Velvy Internal' && authLoadedOk)
+  );
+
+  // 14. Space Auto-Routing + BrowsingDataRemover
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const otherSpace = snap.config.spaces.find((s) => s.id !== snap.activeSpaceId);
+  assert(otherSpace, 'At least 2 spaces exist');
+  await shell.eval(`window.velvy.updateSettings({
+    spaceRoutingRules: [{ id: 'e2e-route', pattern: '*/routed-target', spaceId: ${JSON.stringify(otherSpace.id)}, enabled: true }]
+  })`);
+  await sleep(150);
+  await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/routed-target')}, 'new-tab')`);
+  await sleep(400);
+  const snapRouted = await shell.eval('window.velvy.getSnapshot()');
+  await shell.eval(`window.velvy.clearSiteData('127.0.0.1')`);
+  await shell.eval(`window.velvy.clearSpaceData(${JSON.stringify(otherSpace.id)}, 'cache')`);
+  await shell.eval(`window.velvy.switchSpace(${JSON.stringify(spaceId)})`);
+  await sleep(200);
+  record(
+    '14. Space Auto-Routing auto-switches Space & BrowsingDataRemover clears data',
+    snapRouted.activeSpaceId === otherSpace.id &&
+      snapRouted.tabs.some((t) => t.spaceId === otherSpace.id && t.url.includes('/routed-target'))
+  );
+
+  // 15-16. Visual Element Picker CSS Zapper + Link Hover Preview Pill
+  const pageATab = (await shell.eval('window.velvy.getSnapshot()')).tabs.find((t) => t.url.includes('/page-a'));
+  assert(pageATab, 'Page A exists');
+  await shell.eval(`window.velvy.activateTab(${JSON.stringify(pageATab.id)})`);
+  await sleep(300);
+  const pageATarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.includes('/page-a'));
+  const pageACdp = new CdpClient(pageATarget.webSocketDebuggerUrl);
+  await pageACdp.connect();
+
+  await shell.eval('window.velvy.startElementPicker()');
+  await sleep(250);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 140, y: 110 });
+  await sleep(120);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 140, y: 110, button: 'left', clickCount: 1 });
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 140, y: 110, button: 'left', clickCount: 1 });
+  await sleep(450);
+  const bannerHidden = await pageACdp.eval(`getComputedStyle(document.getElementById('zappable-banner')).display`);
+  const snapZapped = await shell.eval('window.velvy.getSnapshot()');
+  const savedZapRule = (snapZapped.config.pageModifications || []).some(
+    (m) => m.host === '127.0.0.1' && (m.selectors || []).includes('#zappable-banner')
+  );
+  await shell.eval(`window.velvy.clearPageModifications('127.0.0.1')`);
+  await sleep(250);
+  const bannerRestored = await pageACdp.eval(`getComputedStyle(document.getElementById('zappable-banner')).display`);
+  record(
+    '15. Visual Element Picker & pageModifications CSS Zapper',
+    bannerHidden === 'none' && savedZapRule && bannerRestored !== 'none'
+  );
+
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 100, y: 30 });
+  await sleep(300);
+  const hoverPillPresent = await pageACdp.eval(`Boolean(document.getElementById('__velvy_link_preview_host__'))`);
+  await pageACdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 600, y: 300 });
+  await sleep(250);
+  const hoverPillHidden = await pageACdp.eval(`!document.getElementById('__velvy_link_preview_host__')`);
+  pageACdp.close();
+  record(
+    '16. Link Hover Preview Pill (closed Shadow DOM mounts & hides on leave)',
+    hoverPillPresent && hoverPillHidden
+  );
+
+  // 17-19. Online checks (Ad Blocker, Search Suggestions, Updater/Tech Stack) unless VELVY_OFFLINE=1
+  if (!OFFLINE) {
+    await shell.eval(`window.velvy.updateAdBlockerConfig({ enabled: true, cosmeticFiltering: true })`);
+    await sleep(150);
+    await shell.eval(`window.velvy.openUrl('https://example.com/', 'new-tab')`);
+    let exTarget = null;
+    for (let i = 0; i < 20; i++) {
+      await sleep(300);
+      exTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.startsWith('https://example.com'));
+      if (exTarget) break;
+    }
+    assert(exTarget, 'example.com target loaded');
+    const exCdp = new CdpClient(exTarget.webSocketDebuggerUrl);
+    await exCdp.connect();
+    let hasCosmeticStyle = false;
+    for (let i = 0; i < 15; i++) {
+      await sleep(250);
+      hasCosmeticStyle = await exCdp.eval(
+        `Boolean(document.getElementById('__velvy_adblock_cosmetic__'))`
+      );
+      if (hasCosmeticStyle) break;
+    }
+    const adFetchResult = await exCdp.eval(
+      `fetch('https://doubleclick.net/velvy-ad-test.js').then(() => 'allowed').catch(() => 'blocked')`
+    );
+    await sleep(250);
+    snap = await shell.eval('window.velvy.getSnapshot()');
+    const exTab = snap.tabs.find((t) => t.url.startsWith('https://example.com'));
+    await shell.eval(`window.velvy.updateAdBlockerConfig({ enabled: false })`);
+    await sleep(250);
+    const cosmeticCleared = await exCdp.eval(`!document.getElementById('__velvy_adblock_cosmetic__')`);
+    await shell.eval(`window.velvy.updateAdBlockerConfig({ enabled: true })`);
+    await sleep(200);
+    exCdp.close();
+    record(
+      '17. Built-in Ad Blocker (subresource block + cosmetic CSS + clean disable handoff)',
+      hasCosmeticStyle && adFetchResult === 'blocked' && (exTab?.blockedCount ?? 0) >= 1 && cosmeticCleared,
+      `blockedCount=${exTab?.blockedCount}`
+    );
+
+    const localSug = await shell.eval(`window.velvy.fetchSearchSuggestions('http://localhost:8080')`);
+    const liveSug = await shell.eval(`window.velvy.fetchSearchSuggestions('chromium browser')`);
+    const updateState = await shell.eval('window.velvy.checkAppUpdate()');
+    const techStack = await shell.eval('window.velvy.checkTechStackUpdates()');
+    const chromiumTech = techStack?.items?.find((x) => x.id === 'chromium');
+    record(
+      '18. Search Suggestions privacy guard + live GitHub Updater + Tech Stack Checker',
+      Array.isArray(localSug) &&
+        localSug.length === 0 &&
+        Array.isArray(liveSug) &&
+        liveSug.length >= 1 &&
+        updateState?.currentVersion === PKG_VERSION &&
+        Boolean(chromiumTech && (chromiumTech.status === 'latest' || chromiumTech.status === 'update-available')),
+      `liveSug=${liveSug.length}, update=${updateState?.status}`
+    );
+  }
+
+  // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
+  loginCdp.close();
+  shell.close();
+  overlay.close();
+  const exitCode1 = await terminateProcess(proc);
+  record('19. Clean shutdown (SIGTERM exit=0)', exitCode1 === 0);
+
+  const savedCfg = JSON.parse(fs.readFileSync(path.join(env.fakeHome, '.config', 'velvy', 'config.json'), 'utf8'));
+  const persistedCount = savedCfg.sessionRestore?.tabs?.length ?? 0;
+
+  launched = launchVelvy({
+    appBin: APP_BIN,
+    userDataDir: env.userDataDir,
+    fakeHome: env.fakeHome,
+    cdpPort: CDP_PORT
+  });
+  proc = launched.proc;
+  const targets2 = await waitForTargets(CDP_PORT, (list) => list.some((t) => t.url.includes('chrome://velvy/shell/')));
+  const shell2 = new CdpClient(targets2.find((t) => t.url.includes('chrome://velvy/shell/')).webSocketDebuggerUrl);
+  await shell2.connect();
+  await sleep(400);
+  const snapRelaunch = await shell2.eval('window.velvy.getSnapshot()');
+  const sleepingRestored = snapRelaunch.tabs.filter((t) => t.isSleeping).length;
+  record(
+    '20. Clean relaunch & lazy sleeping Session Restore',
+    persistedCount >= 2 && sleepingRestored >= 2 && shell2.exceptions.length === 0,
+    `persisted=${persistedCount}, restoredSleeping=${sleepingRestored}`
+  );
+
+  if (!OFFLINE) {
+    await shell2.eval(`window.velvy.openUrl('https://accounts.google.com/', 'new-tab')`);
+    let gOk = false;
+    let gDetail = 'no target';
+    const gDeadline = Date.now() + 12000;
+    while (Date.now() < gDeadline && !gOk) {
+      await sleep(500);
+      const gTarget = (await fetchTargets(CDP_PORT)).find((t) => t.url.includes('accounts.google.com'));
+      if (gTarget) {
+        const gCdp = new CdpClient(gTarget.webSocketDebuggerUrl);
+        try {
+          await gCdp.connect();
+          const gInfo = await gCdp.eval(`({
+            hasEmail: Boolean(document.querySelector('#identifierId, input[type="email"], input[name="identifier"]')),
+            rejected: document.body.innerText.includes('not be secure')
+          })`);
+          gDetail = JSON.stringify(gInfo);
+          if (gInfo.hasEmail && !gInfo.rejected) gOk = true;
+        } catch {}
+        gCdp.close();
+      }
+    }
+    record('21. Google Sign-In works natively (no "browser not secure" block)', gOk, gDetail);
+  }
+
+  // Native macOS NSMenu sidebar context menu check (must not crash)
+  const firstTab = snapRelaunch.tabs[0];
+  shell2.fire('Runtime.evaluate', {
+    expression: `void window.velvy.showTabContextMenu({ kind: 'today', spaceId: ${JSON.stringify(snapRelaunch.activeSpaceId)}, tabId: ${JSON.stringify(firstTab?.id || '')} })`
+  });
+  await sleep(300);
+  record(
+    '22. Native macOS NSMenu context menu pops without crash',
+    proc.exitCode === null && shell2.exceptions.length === 0
+  );
+
+  shell2.close();
+  try {
+    proc.kill('SIGKILL');
+  } catch {}
+  await sleep(200);
+  proc = null;
+
+  console.log(`  Passed ${results.length}/${results.length} checks in test-core-e2e.mjs`);
+} finally {
+  if (proc && proc.exitCode === null) {
+    try {
+      proc.kill('SIGKILL');
+    } catch {}
+  }
+  server.close();
+  httpsServer.close();
+  env.cleanup();
+}

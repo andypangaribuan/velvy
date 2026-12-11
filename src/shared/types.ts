@@ -72,14 +72,23 @@ export type SearchEngineId =
   | 'perplexity'
   | 'custom';
 
-export type SitePermissionType =
-  | 'media'
-  | 'display-capture'
-  | 'notifications'
-  | 'clipboard-read'
-  | 'geolocation'
-  | 'local-network'
-  | 'openExternal';
+export const SITE_PERMISSION_TYPES = [
+  'geolocation',
+  'camera',
+  'microphone',
+  'notifications',
+  'display-capture',
+  'clipboard-read',
+  'midi',
+  'sensors',
+  'window-management',
+  'idle-detection',
+  'speaker-selection',
+  'local-network',
+  'openExternal'
+] as const;
+
+export type SitePermissionType = (typeof SITE_PERMISSION_TYPES)[number] | 'media';
 
 export type SitePermissionDecision = 'allow' | 'deny';
 
@@ -415,6 +424,7 @@ export type SettingsTab =
   | 'appearance'
   | 'tabs'
   | 'shortcuts'
+  | 'sites'
   | 'passwords'
   | 'routing'
   | 'pages'
@@ -483,7 +493,15 @@ export type OverlayState =
     }
   | { type: 'extensions' }
   | { type: 'history' }
-  | { type: 'settings'; initialTab?: SettingsTab }
+  | { type: 'settings'; initialTab?: SettingsTab; initialSiteHost?: string }
+  | {
+      type: 'site-info';
+      host: string;
+      url: string;
+      tabId?: string;
+      anchorX?: number;
+      anchorY?: number;
+    }
   | { type: 'shortcuts' }
   | { type: 'favorite-editor'; spaceId: string; favoriteId?: string; initialUrl?: string; initialTitle?: string }
   | { type: 'bookmark-editor'; spaceId: string; bookmarkId: string }
@@ -598,6 +616,7 @@ export interface BrowserSnapshot {
   adBlockerStatus: AdBlockerStatus;
   blockNewTabsHosts: string[];
   blockNewTabsAllowedHosts: string[];
+  sessionSitePermissions?: SitePermissionRule[];
   secureDnsApplyError?: string | null;
   appUpdate: AppUpdateState;
 }

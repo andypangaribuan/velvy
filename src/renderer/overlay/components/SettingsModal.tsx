@@ -56,7 +56,6 @@ import {
   type SecureDnsMode,
   type SecureDnsProviderId,
   type SettingsTab,
-  type SitePermissionType,
   type SpaceRoutingRule,
   type TechCategory,
   type TechStackItem,
@@ -70,6 +69,7 @@ import {
   SECURE_DNS_PROVIDERS
 } from '@shared/dns';
 import { clampWindowBezelWidth } from '@shared/layout';
+import { getEffectiveSitePermissions, getSitePermissionLabel } from '@shared/permissions';
 import warmSunsetIcon from '../../shared/icons/warm-sunset.png';
 import velvetRibbonIcon from '../../shared/icons/velvet-ribbon.png';
 import luminousGlassIcon from '../../shared/icons/luminous-glass.png';
@@ -85,6 +85,7 @@ import {
   type ShortcutOverrides
 } from '@shared/shortcuts';
 import { PasswordEditorModal } from './SecurityModals';
+import { SiteSettingsPanel } from './SiteSettingsPanel';
 
 const THEME_OPTIONS: ReadonlyArray<{
   id: ThemeMode;
@@ -183,6 +184,10 @@ const TAB_META: Record<SettingsTab, { title: string; subtitle: string }> = {
   shortcuts: {
     title: 'Keyboard Shortcuts',
     subtitle: 'Click any binding pill and press a key chord. Press Esc to cancel recording.'
+  },
+  sites: {
+    title: 'Site Settings',
+    subtitle: 'Inspect and control allowed, denied, and default permissions per website.'
   },
   passwords: {
     title: 'Local Password Vault',
@@ -387,10 +392,30 @@ const SETTINGS_SEARCH_CATALOG: ReadonlyArray<SettingsCatalogItem> = [
   },
   {
     id: 'site-permissions',
-    tab: 'privacy',
-    title: 'Site Permissions',
-    description: 'Review or reset saved Camera, Microphone, Screen Share, Notifications, Clipboard, Location, and Local Network access.',
-    keywords: ['permission', 'permissions', 'camera', 'microphone', 'screen share', 'notifications', 'clipboard', 'location', 'local network', 'pna']
+    tab: 'sites',
+    title: 'Site Settings & Permissions',
+    description:
+      'View and change Allowed, Denied, or Ask permissions per website (Location, Camera, Microphone, Notifications, Screen Share, Clipboard, MIDI, Local Network).',
+    keywords: [
+      'site settings',
+      'site',
+      'permission',
+      'permissions',
+      'allowed',
+      'denied',
+      'blocked',
+      'camera',
+      'microphone',
+      'screen share',
+      'notifications',
+      'clipboard',
+      'location',
+      'geolocation',
+      'midi',
+      'sensors',
+      'local network',
+      'pna'
+    ]
   },
   {
     id: 'space-data',
@@ -424,29 +449,19 @@ const SETTINGS_SEARCH_CATALOG: ReadonlyArray<SettingsCatalogItem> = [
 ];
 
 const QUICK_SEARCH_SUGGESTIONS = [
+  'Site settings',
   'New tabs',
   'DNS',
   'Bezel',
   'Scrollbars',
-  'Auto-sleep',
   'Passwords'
 ] as const;
 
 const SIDEBAR_NAV_GROUPS: ReadonlyArray<{ label: string; tabs: ReadonlyArray<SettingsTab> }> = [
   { label: 'Browser', tabs: ['general', 'appearance', 'tabs', 'shortcuts'] },
-  { label: 'Privacy & Data', tabs: ['privacy', 'passwords', 'routing', 'pages'] },
+  { label: 'Privacy & Data', tabs: ['sites', 'privacy', 'passwords', 'routing', 'pages'] },
   { label: 'System', tabs: ['about'] }
 ];
-
-const PERMISSION_LABELS: Record<SitePermissionType, string> = {
-  media: 'Camera & Microphone',
-  'display-capture': 'Screen Share',
-  notifications: 'Notifications',
-  'clipboard-read': 'Clipboard Read',
-  geolocation: 'Location',
-  'local-network': 'Local Network',
-  openExternal: 'External App'
-};
 
 const TECH_LIBRARY_GROUPS: Array<{ category: Exclude<TechCategory, 'runtime'>; label: string }> = [
   { category: 'extensions', label: 'Browser Capabilities & Extensions' },
@@ -500,8 +515,10 @@ async function copyToClipboard(text: string): Promise<void> {
 export const SettingsModal: React.FC<{
   snapshot: BrowserSnapshot;
   initialTab?: SettingsTab;
-}> = ({ snapshot, initialTab }) => {
+  initialSiteHost?: string;
+}> = ({ snapshot, initialTab, initialSiteHost }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? 'general');
+  const [selectedSiteHost, setSelectedSiteHost] = useState<string | null>(initialSiteHost ?? null);
   const [settingsQuery, setSettingsQuery] = useState('');
   const [selectedSearchIndex, setSelectedSearchIndex] = useState(0);
   const [highlightedSettingId, setHighlightedSettingId] = useState<string | null>(null);
@@ -795,11 +812,14 @@ export const SettingsModal: React.FC<{
   const jumpToSetting = (
     tab: SettingsTab,
     settingId?: string,
-    opts?: { shortcutFilterQuery?: string }
+    opts?: { shortcutFilterQuery?: string; siteHost?: string }
   ): void => {
     if (opts?.shortcutFilterQuery !== undefined) {
       setShortcutQuery(opts.shortcutFilterQuery);
       setShortcutFilter('all');
+    }
+    if (tab === 'sites') {
+      setSelectedSiteHost(opts?.siteHost ?? null);
     }
     if (settingId) {
       pendingScrollTargetRef.current = settingId;
@@ -821,8 +841,11 @@ export const SettingsModal: React.FC<{
     if (initialTab) {
       selectTab(initialTab);
     }
+    if (initialSiteHost !== undefined) {
+      setSelectedSiteHost(initialSiteHost || null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialTab]);
+  }, [initialTab, initialSiteHost]);
 
   const savedShortcuts = useMemo(
     () => resolveShortcuts(snapshot.config.shortcuts),
@@ -1178,10 +1201,13 @@ export const SettingsModal: React.FC<{
     ? snapshot.config.blockNewTabsAllowedHosts
     : snapshot.config.blockNewTabsHosts;
 
+  const effectiveSitePermissions = useMemo(
+    () => getEffectiveSitePermissions(snapshot),
+    [snapshot]
+  );
+
   const privacyBadgeCount =
-    snapshot.config.sitePermissions.length +
-    snapshot.config.trustedCerts.length +
-    activeBlockNewTabsList.length;
+    snapshot.config.trustedCerts.length + activeBlockNewTabsList.length;
 
   const trimmedSettingsQuery = settingsQuery.trim();
   const isSearchingSettings = trimmedSettingsQuery.length > 0;
@@ -1198,6 +1224,7 @@ export const SettingsModal: React.FC<{
           detail: string;
           tab: SettingsTab;
           settingId: string;
+          siteHost?: string;
         }>
       };
     }
@@ -1257,7 +1284,23 @@ export const SettingsModal: React.FC<{
       detail: string;
       tab: SettingsTab;
       settingId: string;
+      siteHost?: string;
     }> = [];
+
+    for (const rule of effectiveSitePermissions) {
+      const permLabel = getSitePermissionLabel(rule.permission);
+      const hay = `${rule.host} ${permLabel} ${rule.permission} ${rule.decision === 'allow' ? 'allowed' : 'denied blocked'}`.toLowerCase();
+      if (tokens.every((tok) => hay.includes(tok))) {
+        matchedRules.push({
+          key: `perm:${rule.host}:${rule.permission}`,
+          label: `${rule.host} · ${permLabel}`,
+          detail: `Site Settings (${rule.decision === 'allow' ? 'Allowed' : 'Denied'})`,
+          tab: 'sites',
+          settingId: 'site-permissions',
+          siteHost: rule.host
+        });
+      }
+    }
 
     for (const host of snapshot.config.blockNewTabsHosts) {
       if (tokens.every((tok) => host.toLowerCase().includes(tok))) {
@@ -1343,6 +1386,7 @@ export const SettingsModal: React.FC<{
     snapshot.config.pageModifications,
     snapshot.passwordVaultLocked,
     snapshot.savedPasswords,
+    effectiveSitePermissions,
     routingRulesDraft
   ]);
 
@@ -1378,7 +1422,7 @@ export const SettingsModal: React.FC<{
       actions.push(() => jumpToSetting('shortcuts', 'shortcuts', { shortcutFilterQuery: sc.label }));
     }
     for (const rule of globalSearchResults.matchedRules) {
-      actions.push(() => jumpToSetting(rule.tab, rule.settingId));
+      actions.push(() => jumpToSetting(rule.tab, rule.settingId, { siteHost: rule.siteHost }));
     }
     return actions;
   }, [globalSearchResults]);
@@ -1419,6 +1463,13 @@ export const SettingsModal: React.FC<{
             ? modifiedShortcutCount
             : undefined,
       badgeTone: duplicateCombos.size > 0 ? 'amber' : 'indigo'
+    },
+    sites: {
+      id: 'sites',
+      label: 'Site Settings',
+      icon: <Globe className="w-3.5 h-3.5" />,
+      badge: effectiveSitePermissions.length > 0 ? effectiveSitePermissions.length : undefined,
+      badgeTone: 'neutral'
     },
     passwords: {
       id: 'passwords',
@@ -2048,7 +2099,11 @@ export const SettingsModal: React.FC<{
                                 key={rule.key}
                                 type="button"
                                 onMouseEnter={() => setSelectedSearchIndex(flatIdx)}
-                                onClick={() => jumpToSetting(rule.tab, rule.settingId)}
+                                onClick={() =>
+                                  jumpToSetting(rule.tab, rule.settingId, {
+                                    siteHost: rule.siteHost
+                                  })
+                                }
                                 className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
                                   selected ? 'bg-indigo-500/15' : 'hover:bg-white/[0.04]'
                                 }`}
@@ -3943,6 +3998,14 @@ export const SettingsModal: React.FC<{
               </div>
             )}
 
+            {activeTab === 'sites' && (
+              <SiteSettingsPanel
+                snapshot={snapshot}
+                selectedHost={selectedSiteHost}
+                onSelectHost={setSelectedSiteHost}
+              />
+            )}
+
             {activeTab === 'privacy' && (
               <div className="space-y-5">
                 {/* Built-in Ad & Tracker Blocker */}
@@ -4614,62 +4677,39 @@ export const SettingsModal: React.FC<{
                   );
                 })()}
 
-                {/* Site Permissions */}
+                {/* Site Permissions Summary -> Dedicated Site Settings */}
                 <div
                   data-setting-id="site-permissions"
                   className={`space-y-2 rounded-xl ${sectionCardHighlight('site-permissions')}`}
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] uppercase tracking-wider text-white/45 font-semibold">
-                      Site Permissions ({snapshot.config.sitePermissions.length})
+                      Site Permissions ({effectiveSitePermissions.length})
                     </span>
                   </div>
-                  {snapshot.config.sitePermissions.length === 0 ? (
-                    <div className="p-4 rounded-xl border border-dashed border-white/12 text-[11px] text-white/45">
-                      No saved permission rules yet. When a website requests Camera, Microphone,
-                      Screen Share, Notifications, Clipboard Read, Location, or Local Network
-                      access, Velvy will ask you first.
+                  <div className="p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.08] flex items-center justify-between gap-3">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-[12px] font-medium text-white">
+                        Manage per-site Allowed &amp; Denied permissions
+                      </div>
+                      <p className="text-[11px] text-white/50">
+                        {effectiveSitePermissions.length === 0
+                          ? 'Location, Camera, Microphone, Notifications, Clipboard, MIDI, Screen Share & more.'
+                          : `${effectiveSitePermissions.filter((r) => r.decision === 'allow').length} allowed, ${effectiveSitePermissions.filter((r) => r.decision === 'deny').length} denied across ${new Set(effectiveSitePermissions.map((r) => r.host)).size} site(s).`}
+                      </p>
                     </div>
-                  ) : (
-                    <div className="rounded-xl bg-white/[0.025] border border-white/[0.08] divide-y divide-white/[0.06] overflow-hidden">
-                      {snapshot.config.sitePermissions.map((rule) => (
-                        <div
-                          key={`${rule.host}::${rule.permission}`}
-                          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-[11px]"
-                        >
-                          <div className="min-w-0 flex items-center gap-2">
-                            <span className="font-medium text-white truncate">{rule.host}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] text-white/65 shrink-0">
-                              {PERMISSION_LABELS[rule.permission] ?? rule.permission}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${
-                                rule.decision === 'allow'
-                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/25'
-                                  : 'bg-rose-500/15 text-rose-300 border border-rose-400/25'
-                              }`}
-                            >
-                              {rule.decision === 'allow' ? 'Allowed' : 'Denied'}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void window.velvy.revokeSitePermission(
-                                  rule.host,
-                                  rule.permission
-                                )
-                              }
-                              className="px-2 py-1 rounded-md bg-white/[0.06] hover:bg-rose-500/20 text-white/65 hover:text-rose-200 text-[10px] transition-colors"
-                            >
-                              Reset
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSiteHost(null);
+                        selectTab('sites');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium shrink-0 transition-colors"
+                    >
+                      Site Settings
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Space Cookies & Cache */}
@@ -5410,6 +5450,7 @@ export const SettingsModal: React.FC<{
                 </span>
               ) : isSearchingSettings ||
                 activeTab === 'appearance' ||
+                activeTab === 'sites' ||
                 activeTab === 'pages' ||
                 activeTab === 'privacy' ||
                 activeTab === 'passwords' ||

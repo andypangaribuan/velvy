@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import {
   CdpClient,
@@ -332,13 +333,172 @@ try {
     `allow->${notifAfterAllow}, block->${notifAfterBlock}, reset->${notifAfterReset}`
   );
 
+  // 7. Favorite Tab right-click context menu: "Close Tab" closes awake & sleeping Favorite tabs without removing them, and is omitted for unopened Favorites
+  const openFavMenuAndClick = async (favId, clickLabel) => {
+    execFileSync(
+      'swift',
+      [
+        '-e',
+        `import Foundation; import AppKit
+         if let app = NSRunningApplication(processIdentifier: ${proc.pid}) {
+           app.activate(options: [.activateAllWindows])
+         }
+         Thread.sleep(forTimeInterval: 0.2)`
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    shell.fire('Runtime.evaluate', {
+      expression: `void window.velvy.showTabContextMenu({ kind: 'favorite', spaceId: ${JSON.stringify(spaceId)}, favoriteId: ${JSON.stringify(favId)} })`
+    });
+    await sleep(200);
+    const raw = execFileSync(
+      'swift',
+      [
+        '-e',
+        `import AppKit
+         import ApplicationServices
+         import CoreGraphics
+         import Foundation
+         let pid = pid_t(${proc.pid})
+         let axApp = AXUIElementCreateApplication(pid)
+         var titles: [String] = []
+         var seen = Set<String>()
+         var targetEl: AXUIElement? = nil
+         let want = ${JSON.stringify(clickLabel || '')}
+         func scanOnce() {
+           titles.removeAll()
+           seen.removeAll()
+           targetEl = nil
+           func walk(_ el: AXUIElement, _ depth: Int, _ inMenu: Bool) {
+             if depth > 10 { return }
+             var roleRef: CFTypeRef?
+             AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+             let role = (roleRef as? String) ?? ""
+             let nextInMenu = inMenu || role == (kAXMenuRole as String)
+             if role == (kAXMenuItemRole as String) && nextInMenu {
+               var titleRef: CFTypeRef?
+               AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+               if let t = titleRef as? String, !t.isEmpty, !seen.contains(t) {
+                 seen.insert(t)
+                 titles.append(t)
+                 if !want.isEmpty && targetEl == nil && t == want { targetEl = el }
+               }
+             }
+             var kidsRef: CFTypeRef?
+             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsRef) == .success,
+                let kids = kidsRef as? [AXUIElement] {
+               for k in kids { walk(k, depth + 1, nextInMenu) }
+             }
+           }
+           var topKidsRef: CFTypeRef?
+           if AXUIElementCopyAttributeValue(axApp, kAXChildrenAttribute as CFString, &topKidsRef) == .success,
+              let topKids = topKidsRef as? [AXUIElement] {
+             for k in topKids {
+               var roleRef: CFTypeRef?
+               AXUIElementCopyAttributeValue(k, kAXRoleAttribute as CFString, &roleRef)
+               if (roleRef as? String) != (kAXMenuBarRole as String) { walk(k, 0, false) }
+             }
+           }
+           var winRef: CFTypeRef?
+           if titles.isEmpty,
+              AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winRef) == .success,
+              let wins = winRef as? [AXUIElement] {
+             for w in wins { walk(w, 0, false) }
+           }
+           var focRef: CFTypeRef?
+           if titles.isEmpty,
+              AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focRef) == .success,
+              let foc = focRef {
+             walk(foc as! AXUIElement, 0, false)
+           }
+           if titles.isEmpty, let ev = CGEvent(source: nil) {
+             let sys = AXUIElementCreateSystemWide()
+             let p = ev.location
+             let offsets: [(Double, Double)] = [(30, 30), (30, -30), (-30, 30), (-30, -30), (60, 60)]
+             for (dx, dy) in offsets {
+               var hit: AXUIElement?
+               if AXUIElementCopyElementAtPosition(sys, Float(p.x + dx), Float(p.y + dy), &hit) == .success,
+                  let h = hit {
+                 var cur: AXUIElement = h
+                 for _ in 0..<4 {
+                   var rRef: CFTypeRef?
+                   AXUIElementCopyAttributeValue(cur, kAXRoleAttribute as CFString, &rRef)
+                   let r = (rRef as? String) ?? ""
+                   if r == (kAXMenuRole as String) { walk(cur, 0, true); break }
+                   var parRef: CFTypeRef?
+                   if AXUIElementCopyAttributeValue(cur, kAXParentAttribute as CFString, &parRef) == .success,
+                      let par = parRef {
+                     cur = par as! AXUIElement
+                   } else { break }
+                 }
+                 if !titles.isEmpty { break }
+               }
+             }
+           }
+         }
+         for _ in 0..<25 {
+           scanOnce()
+           if !titles.isEmpty { break }
+           Thread.sleep(forTimeInterval: 0.08)
+         }
+         var clicked = false
+         if let el = targetEl {
+           clicked = (AXUIElementPerformAction(el, kAXPressAction as CFString) == .success)
+         } else {
+           let src = CGEventSource(stateID: .privateState)
+           let d = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: true)!
+           let u = CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: false)!
+           d.post(tap: .cghidEventTap)
+           u.post(tap: .cghidEventTap)
+         }
+         let payload: [String: Any] = ["titles": titles, "clicked": clicked]
+         let data = try! JSONSerialization.data(withJSONObject: payload)
+         print(String(data: data, encoding: .utf8)!)`
+      ],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    ).trim();
+    await sleep(250);
+    return JSON.parse(raw);
+  };
+
+  // Note: Check #2 woke Fav-Sleep when verifying Ctrl+Tab wake-on-commit, so re-sleep Fav-Sleep first!
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const favSleepRtBefore = snap.tabs.find((t) => t.favoriteId === favs[1].id);
+  if (favSleepRtBefore && !favSleepRtBefore.isSleeping) {
+    await shell.eval(`window.velvy.sleepTab(${JSON.stringify(favSleepRtBefore.id)})`);
+    await sleep(200);
+  }
+
+  const closedFavMenu = await openFavMenuAndClick(favs[2].id, '');
+  const awakeFavMenu = await openFavMenuAndClick(favs[0].id, 'Close Tab');
+  const sleepFavMenu = await openFavMenuAndClick(favs[1].id, 'Close Tab');
+
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const favsAfterClose = snap.config.spaces.find((s) => s.id === spaceId).favorites;
+  const awakeFavStillOpen = snap.tabs.some((t) => t.favoriteId === favs[0].id);
+  const sleepFavStillOpen = snap.tabs.some((t) => t.favoriteId === favs[1].id);
+
+  record(
+    '7. Favorite right-click "Close Tab" closes awake & sleeping tabs without removing Favorite (omitted when closed)',
+    closedFavMenu.titles.includes('Remove Favorite') &&
+      !closedFavMenu.titles.includes('Close Tab') &&
+      awakeFavMenu.titles.includes('Close Tab') &&
+      awakeFavMenu.clicked === true &&
+      sleepFavMenu.titles.includes('Close Tab') &&
+      sleepFavMenu.clicked === true &&
+      !awakeFavStillOpen &&
+      !sleepFavStillOpen &&
+      favsAfterClose.length === 3,
+    `closedHasClose=${closedFavMenu.titles.includes('Close Tab')}, awakeClosed=${!awakeFavStillOpen}, sleepClosed=${!sleepFavStillOpen}, favsKept=${favsAfterClose.length}`
+  );
+
   // Clean shutdown
   todayCdp.close();
   shell.close();
   overlay.close();
   const exitCode = await terminateProcess(proc);
   proc = null;
-  record('7. Clean shutdown (SIGTERM exit=0)', exitCode === 0);
+  record('8. Clean shutdown (SIGTERM exit=0)', exitCode === 0);
 
   console.log(`  Passed ${results.length}/${results.length} checks in test-ui-behaviors.mjs`);
 } finally {

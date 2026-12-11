@@ -384,17 +384,25 @@ try {
     `${space0} -> ${space1} -> ${space2}`
   );
 
-  // 9. Cmd+. Sidebar Toggle + real macOS left-edge cursor Hover-to-Peek
+  // 9. Cmd+. Sidebar Toggle + real macOS left-edge cursor Hover-to-Peek (floating overlay, zero page resize!)
   dispatchMacKey(pageACdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 });
   await sleep(300);
   snap = await shell.eval('window.velvy.getSnapshot()');
-  const collapsedByCmdDot = snap.config.sidebarCollapsed === true && snap.sidebarCollapsed === true;
+  const collapsedByCmdDot =
+    snap.config.sidebarCollapsed === true &&
+    snap.sidebarCollapsed === true &&
+    snap.sidebarPeeking === false;
+  const pageWidthCollapsed = await pageACdp.eval('window.innerWidth');
 
   const winGeom = await shell.eval(
     '({ x: window.screenX, y: window.screenY, w: window.outerWidth, h: window.outerHeight })'
   );
   let realCursorPeeked = false;
   let realCursorRetracted = false;
+  let peekOverlayMounted = false;
+  let peekOverlayCompact = false;
+  let pageUnresizedOnPeek = false;
+  let pageUnresizedOnRetract = false;
   let hoverDetail = '';
   try {
     execFileSync(
@@ -413,7 +421,16 @@ try {
     await sleep(350);
     const snapPeeking = await shell.eval('window.velvy.getSnapshot()');
     realCursorPeeked =
-      snapPeeking.config.sidebarCollapsed === true && snapPeeking.sidebarCollapsed === false;
+      snapPeeking.config.sidebarCollapsed === true &&
+      snapPeeking.sidebarCollapsed === false &&
+      snapPeeking.sidebarPeeking === true;
+    const peekInfo = await overlay.eval(
+      `({ mounted: Boolean(document.querySelector('[data-velvy-peek-sidebar]')), w: window.innerWidth })`
+    );
+    peekOverlayMounted = peekInfo.mounted === true;
+    peekOverlayCompact = peekInfo.w >= 200 && peekInfo.w < Math.round(winGeom.w * 0.5);
+    const pageWidthPeeking = await pageACdp.eval('window.innerWidth');
+    pageUnresizedOnPeek = pageWidthPeeking === pageWidthCollapsed;
 
     execFileSync(
       'swift',
@@ -426,8 +443,12 @@ try {
     await sleep(450);
     const snapRetracted = await shell.eval('window.velvy.getSnapshot()');
     realCursorRetracted =
-      snapRetracted.config.sidebarCollapsed === true && snapRetracted.sidebarCollapsed === true;
-    hoverDetail = `win=(${winGeom.x},${winGeom.y}), peeked=${realCursorPeeked}, retracted=${realCursorRetracted}`;
+      snapRetracted.config.sidebarCollapsed === true &&
+      snapRetracted.sidebarCollapsed === true &&
+      snapRetracted.sidebarPeeking === false;
+    const pageWidthRetracted = await pageACdp.eval('window.innerWidth');
+    pageUnresizedOnRetract = pageWidthRetracted === pageWidthCollapsed;
+    hoverDetail = `win=(${winGeom.x},${winGeom.y}), pageW=${pageWidthCollapsed}->${pageWidthPeeking}->${pageWidthRetracted}, ovW=${peekInfo.w}, mounted=${peekOverlayMounted}, peeked=${realCursorPeeked}, retracted=${realCursorRetracted}`;
   } catch (err) {
     hoverDetail = `cursor warp error: ${err.message}`;
   }
@@ -435,11 +456,23 @@ try {
   dispatchMacKey(pageACdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 });
   await sleep(250);
   snap = await shell.eval('window.velvy.getSnapshot()');
-  const expandedAgain = snap.config.sidebarCollapsed === false && snap.sidebarCollapsed === false;
+  const pageWidthExpanded = await pageACdp.eval('window.innerWidth');
+  const expandedAgain =
+    snap.config.sidebarCollapsed === false &&
+    snap.sidebarCollapsed === false &&
+    snap.sidebarPeeking === false &&
+    pageWidthExpanded < pageWidthCollapsed;
 
   record(
-    '9. Cmd+. sidebar toggle & real macOS left-edge cursor Hover-to-Peek open + retract',
-    collapsedByCmdDot && realCursorPeeked && realCursorRetracted && expandedAgain,
+    '9. Cmd+. sidebar toggle & floating overlay Hover-to-Peek (zero page resize, compact Layer 3)',
+    collapsedByCmdDot &&
+      realCursorPeeked &&
+      peekOverlayMounted &&
+      peekOverlayCompact &&
+      pageUnresizedOnPeek &&
+      realCursorRetracted &&
+      pageUnresizedOnRetract &&
+      expandedAgain,
     hoverDetail
   );
 

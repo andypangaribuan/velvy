@@ -1033,6 +1033,7 @@ export class BrowserController {
     if (
       this.htmlFullScreenView ||
       this.overlay ||
+      this.glance ||
       this.draggingResize ||
       this.contextMenuOpen
     ) {
@@ -1042,16 +1043,20 @@ export class BrowserController {
     const pt = screen.getCursorScreenPoint();
     const b = this.win.getContentBounds();
     const inY = pt.y >= b.y && pt.y <= b.y + b.height;
+    const cfg = this.configStore.get();
+    const bezelW = cfg.windowBezel ? Math.max(2, Math.min(10, Math.round(cfg.windowBezelWidth ?? 6))) : 0;
+    const cardLeft = bezelW > 0 ? Math.min(8, Math.max(6, bezelW)) : 6;
 
     if (!this.sidebarPeeking) {
       this.hoverLeaveSince = null;
+      const triggerEdge = Math.max(8, bezelW + 4);
       // Works even on 100% bezel-less web views covering x=0..width
-      if (inY && pt.x >= b.x && pt.x <= b.x + 6) {
+      if (inY && pt.x >= b.x - 2 && pt.x <= b.x + triggerEdge) {
         this.setSidebarPeek(true);
       }
     } else {
       const stillInSidebar =
-        inY && pt.x >= b.x - 4 && pt.x <= b.x + this.sidebarWidth + 14;
+        inY && pt.x >= b.x - 4 && pt.x <= b.x + cardLeft + this.sidebarWidth + 16;
       if (stillInSidebar) {
         this.hoverLeaveSince = null;
       } else {
@@ -3373,13 +3378,15 @@ export class BrowserController {
     id: string,
     spaceId: string
   ): void {
-    if (this.shellView.webContents.isDestroyed()) return;
+    const targetView =
+      this.sidebarCollapsed && this.sidebarPeeking ? this.overlayView : this.shellView;
+    if (targetView.webContents.isDestroyed()) return;
     // Close Glance first so Escape cancels inline rename cleanly instead of dismissing Glance & committing on blur
     if (this.glance) {
       this.closeGlance();
     }
-    this.shellView.webContents.focus();
-    this.shellView.webContents.send(IPC.START_INLINE_RENAME, { targetType, id, spaceId });
+    targetView.webContents.focus();
+    targetView.webContents.send(IPC.START_INLINE_RENAME, { targetType, id, spaceId });
   }
 
   private findBookmarkByUrl(spaceId: string, url: string): BookmarkEntry | undefined {
@@ -3841,6 +3848,14 @@ export class BrowserController {
           return siteItems.length > 0 ? [{ type: 'separator' as const }, ...siteItems] : [];
         })(),
         { type: 'separator' },
+        ...(rt
+          ? [
+              {
+                label: 'Close Tab',
+                click: () => this.closeTab(rt.info.id)
+              }
+            ]
+          : []),
         {
           label: 'Remove Favorite',
           click: () => this.deleteFavorite(space.id, fav.id)
@@ -4031,7 +4046,7 @@ export class BrowserController {
       this.sidebarAnimTimer = null;
     }
     this.sidebarWidth = clamped;
-    if (!this.sidebarCollapsed || this.sidebarPeeking) {
+    if (!this.sidebarCollapsed) {
       this.sidebarOffset = clamped;
     }
     if (!this.draggingResize) {
@@ -4049,8 +4064,15 @@ export class BrowserController {
     if (this.sidebarPeeking === peeking) return;
     this.sidebarPeeking = peeking;
     this.hoverLeaveSince = null;
-    this.animateSidebarOffsetTo(peeking ? this.sidebarWidth : 0, peeking ? 190 : 170);
-    // When peek retracts, return focus from shellView back to the active page/Glance so IDE Mode & shortcuts work
+    // Floating overlay peek in Layer 3: keep sidebarOffset = 0 so Layer 2 webpages NEVER resize!
+    if (this.sidebarAnimTimer) {
+      clearInterval(this.sidebarAnimTimer);
+      this.sidebarAnimTimer = null;
+    }
+    this.sidebarOffset = 0;
+    this.layoutManager.layout(this.getLayoutState());
+    this.broadcastSnapshot();
+    // When peek retracts, return focus back to the active page/Glance so IDE Mode & shortcuts work
     if (!peeking && !this.overlay) {
       if (this.glance && !this.glance.view.webContents.isDestroyed()) {
         this.glance.view.webContents.focus();
@@ -4058,7 +4080,6 @@ export class BrowserController {
         this.focusActiveContent();
       }
     }
-    this.scheduleBroadcast();
   }
 
   // ---------------------------------------------------------------------------
@@ -4544,6 +4565,10 @@ export class BrowserController {
     }
     if (state !== null) {
       this.clearActiveLinkPreviews();
+      if (this.sidebarPeeking) {
+        this.sidebarPeeking = false;
+        this.hoverLeaveSince = null;
+      }
     }
     if (state?.type === 'settings') {
       this.services.refreshDefaultBrowserStatus();
@@ -6206,7 +6231,9 @@ export class BrowserController {
     if (this.isClosing || this.win.isDestroyed()) return;
     if (!this.configStore.get().hoverPeekEnabled && this.sidebarPeeking) {
       this.sidebarPeeking = false;
-      this.animateSidebarOffsetTo(0, 160);
+      this.hoverLeaveSince = null;
+      this.relayout();
+      this.scheduleBroadcast();
     }
     this.syncHoverPeekWatcher();
   }
@@ -7938,6 +7965,7 @@ export class BrowserController {
       focusedPane: rt.focusedPane,
       splitRatio: rt.splitRatio,
       sidebarCollapsed: this.sidebarCollapsed && !this.sidebarPeeking,
+      sidebarPeeking: this.sidebarCollapsed && this.sidebarPeeking,
       sidebarWidth: this.sidebarWidth,
       draggingResize: this.draggingResize,
       overlay: this.overlay,

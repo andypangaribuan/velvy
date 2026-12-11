@@ -2982,8 +2982,8 @@ export const SettingsModal: React.FC<{
                   <div className="min-w-0">
                     <div className="font-medium text-white">Hover-to-Peek Sidebar</div>
                     <div className="text-[11px] text-white/50 mt-0.5">
-                      Move the pointer to the left screen edge while collapsed to slide out the
-                      sidebar.
+                      Move the pointer to the left edge while collapsed to float the sidebar over
+                      the page without resizing it.
                     </div>
                   </div>
                   <button

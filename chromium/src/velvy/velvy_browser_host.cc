@@ -1234,8 +1234,8 @@ gfx::Rect VelvyBrowserHost::ComputeContentAreaBounds(
   const bool collapsed = cfg.FindBool("sidebarCollapsed").value_or(false);
   const int sidebar_w =
       std::clamp(cfg.FindInt("sidebarWidth").value_or(248), 190, 400);
-  const int sidebar_offset =
-      (fullscreen || (collapsed && !sidebar_peeking_)) ? 0 : sidebar_w;
+  // Hover-to-Peek floats in Layer 3 above Layer 2, so collapsed content bounds NEVER resize!
+  const int sidebar_offset = (fullscreen || collapsed) ? 0 : sidebar_w;
 
   const int x = sidebar_offset + bezel_w;
   const int y = bezel_w;
@@ -1372,9 +1372,12 @@ void VelvyBrowserHost::LayoutBrowserView() {
     }
   }
 
-  // Layer 3: Transparent Overlay WebView above Layer 2.
-  const bool overlay_needed =
-      overlay_state_.has_value() || glance_active_ || !dragging_resize_.empty();
+  // Layer 3: Transparent Overlay WebView above Layer 2 (also hosts floating Hover-to-Peek Sidebar).
+  const bool peeking_only = !fullscreen && collapsed && sidebar_peeking_ &&
+                            !overlay_state_.has_value() && !glance_active_ &&
+                            dragging_resize_.empty();
+  const bool overlay_needed = overlay_state_.has_value() || glance_active_ ||
+                              !dragging_resize_.empty() || peeking_only;
   if (overlay_web_view_) {
     const size_t overlay_idx =
         (child_count >= 2 && glance_web_view_) ? child_count - 2
@@ -1397,6 +1400,15 @@ void VelvyBrowserHost::LayoutBrowserView() {
         overlay_bounds = gfx::Rect(
             content_bounds.x() + std::max(0, content_bounds.width() - fw),
             content_bounds.y(), fw, fh);
+      } else if (peeking_only) {
+        // Scope floating Hover-to-Peek Sidebar to compact left-edge bounds
+        // (matching src/shared/layout.ts computePeekSidebarBounds) so the
+        // webpage to the right stays uncovered, clickable, and unresized!
+        const int sidebar_w =
+            std::clamp(cfg.FindInt("sidebarWidth").value_or(248), 190, 400);
+        const int card_left = bezel_w > 0 ? std::min(8, std::max(6, bezel_w)) : 6;
+        const int peek_w = std::min(bounds.width(), card_left + sidebar_w + 28);
+        overlay_bounds = gfx::Rect(0, 0, peek_w, bounds.height());
       } else {
         overlay_bounds = bounds;
       }
@@ -1933,9 +1945,10 @@ void VelvyBrowserHost::CheckHoverPeek() {
       SetSidebarPeek(true);
     }
   } else {
+    const int card_left = bezel_w > 0 ? std::min(8, std::max(6, bezel_w)) : 6;
     const bool still_in =
         in_y && st.cursor_x >= -6.0 &&
-        st.cursor_x <= static_cast<double>(sidebar_w + bezel_w + 16);
+        st.cursor_x <= static_cast<double>(card_left + sidebar_w + 16);
     if (still_in) {
       hover_leave_since_.reset();
     } else {
@@ -2058,10 +2071,12 @@ void VelvyBrowserHost::EmitInlineRename(const std::string& target_type,
   if (glance_active_) {
     CloseGlance();
   }
-  if (shell_web_view_) {
-    shell_web_view_->RequestFocus();
-    if (shell_web_view_->GetWebContents()) {
-      shell_web_view_->GetWebContents()->Focus();
+  views::WebView* target_view =
+      (sidebar_peeking_ && overlay_web_view_) ? overlay_web_view_ : shell_web_view_;
+  if (target_view) {
+    target_view->RequestFocus();
+    if (target_view->GetWebContents()) {
+      target_view->GetWebContents()->Focus();
     }
   }
   base::DictValue payload;
@@ -4490,6 +4505,15 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                                   target_url));
     add_site_items(target_url, rt ? rt->blocked_popups_count : 0);
     menu.AddSeparator();
+    if (rt) {
+      menu.AddAction("Close Tab",
+                     base::BindOnce(
+                         [](base::WeakPtr<VelvyBrowserHost> self,
+                            std::string id) {
+                           if (self) self->CloseTabById(id);
+                         },
+                         weak, rt_id));
+    }
     menu.AddAction("Remove Favorite",
                    base::BindOnce(
                        [](base::WeakPtr<VelvyBrowserHost> self,
@@ -5136,6 +5160,10 @@ void VelvyBrowserHost::CommitTabSwitcher(std::optional<int> explicit_index,
 void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
   const std::string url = ResolveUrlOrSearch(raw_url);
   if (url.empty()) return;
+  if (sidebar_peeking_) {
+    sidebar_peeking_ = false;
+    hover_leave_since_.reset();
+  }
   CloseGlance();
   content::WebContents::CreateParams params(browser_view_->GetProfile());
   glance_contents_ = content::WebContents::Create(params);
@@ -5515,9 +5543,10 @@ base::DictValue VelvyBrowserHost::BuildSnapshot() const {
   auto rat_it = space_split_ratio_.find(active_space_id_);
   snap.Set("splitRatio", rat_it != space_split_ratio_.end() ? rat_it->second : 0.5);
 
-  snap.Set("sidebarCollapsed",
-           store->config().FindBool("sidebarCollapsed").value_or(false) &&
-               !sidebar_peeking_);
+  const bool cfg_collapsed =
+      store->config().FindBool("sidebarCollapsed").value_or(false);
+  snap.Set("sidebarCollapsed", cfg_collapsed && !sidebar_peeking_);
+  snap.Set("sidebarPeeking", cfg_collapsed && sidebar_peeking_);
   snap.Set("sidebarWidth",
            store->config().FindInt("sidebarWidth").value_or(248));
   if (!dragging_resize_.empty()) {

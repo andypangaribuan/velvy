@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { getWindowFrameInsets } from '@shared/layout';
+import { Sidebar } from '../shared/Sidebar';
 import { useSnapshot } from '../shared/useSnapshot';
 import { CommandBarModal } from './components/CommandBarModal';
 import { ExtensionsModal } from './components/ExtensionsModal';
@@ -70,6 +71,24 @@ export const OverlayApp: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeOverlay]);
 
+  // Dismiss floating Hover-to-Peek sidebar on Escape when focused inside it
+  const isFloatingPeek = Boolean(
+    snapshot?.sidebarPeeking &&
+      !activeOverlay &&
+      !snapshot?.glance &&
+      !snapshot?.draggingResize
+  );
+  useEffect(() => {
+    if (!isFloatingPeek) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented || e.key !== 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      void window.velvy.setSidebarPeek(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFloatingPeek]);
+
   if (!snapshot) return null;
 
   // Transparent full-screen pointer-capture plane during sidebar/split drag
@@ -91,7 +110,7 @@ export const OverlayApp: React.FC = () => {
             void window.velvy.setSidebarWidth(e.clientX - Math.round(insets.left / 2));
           } else {
             const leftEdge =
-              (snapshot.sidebarCollapsed ? 0 : snapshot.sidebarWidth) + insets.left;
+              (snapshot.config.sidebarCollapsed ? 0 : snapshot.sidebarWidth) + insets.left;
             const contentWidth = Math.max(240, window.innerWidth - leftEdge - insets.right);
             const ratio = (e.clientX - leftEdge) / contentWidth;
             void window.velvy.setSplitRatio(ratio);
@@ -115,6 +134,9 @@ export const OverlayApp: React.FC = () => {
           blockNewTabsAllowedHosts={snapshot.blockNewTabsAllowedHosts}
         />
       );
+    }
+    if (snapshot.sidebarPeeking) {
+      return <Sidebar snapshot={snapshot} mode="peek" />;
     }
     return null;
   }

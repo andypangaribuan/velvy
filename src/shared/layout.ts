@@ -11,6 +11,8 @@ export const GLANCE_HEADER_HEIGHT = 40;
 export const GLANCE_INSET = 4;
 export const FIND_BAR_WIDTH = 448;
 export const FIND_BAR_HEIGHT = 104;
+export const PEEK_SIDEBAR_SHADOW_PAD = 28;
+export const PEEK_SIDEBAR_EDGE_MARGIN = 6;
 
 export const WINDOW_BEZEL_WIDTH = DEFAULT_WINDOW_BEZEL_WIDTH;
 export const WINDOW_BEZEL_TOP = WINDOW_BEZEL_WIDTH;
@@ -121,5 +123,57 @@ export function computeFindBarBounds(content: {
     y: content.y,
     width,
     height
+  };
+}
+
+export interface PeekSidebarBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cardLeft: number;
+  cardTop: number;
+  cardBottom: number;
+  cardWidth: number;
+  cardRadius: number;
+}
+
+/**
+ * Compact left-edge floating bounds for the Hover-to-Peek Sidebar rendered in
+ * Layer 3 (`overlayView` / `overlay_web_view_`) ABOVE Layer 2 web views so the
+ * webpage underneath NEVER resizes or reflows when hovering to peek.
+ */
+export function computePeekSidebarBounds(
+  winWidth: number,
+  winHeight: number,
+  sidebarWidth: number,
+  insets: WindowFrameInsets
+): PeekSidebarBounds {
+  const cardLeft =
+    insets.left > 0
+      ? Math.min(8, Math.max(PEEK_SIDEBAR_EDGE_MARGIN, insets.left))
+      : PEEK_SIDEBAR_EDGE_MARGIN;
+  const cardTop =
+    insets.top > 0
+      ? Math.min(8, Math.max(PEEK_SIDEBAR_EDGE_MARGIN, insets.top))
+      : PEEK_SIDEBAR_EDGE_MARGIN;
+  const cardBottom =
+    insets.bottom > 0
+      ? Math.min(8, Math.max(PEEK_SIDEBAR_EDGE_MARGIN, insets.bottom))
+      : PEEK_SIDEBAR_EDGE_MARGIN;
+  const cardWidth = Math.max(190, Math.min(400, Math.round(sidebarWidth)));
+  const width = Math.min(Math.max(0, winWidth), cardLeft + cardWidth + PEEK_SIDEBAR_SHADOW_PAD);
+  const height = Math.max(120, winHeight);
+  const cardRadius = insets.borderRadius > 0 ? Math.max(10, insets.borderRadius) : 12;
+  return {
+    x: 0,
+    y: 0,
+    width,
+    height,
+    cardLeft,
+    cardTop,
+    cardBottom,
+    cardWidth,
+    cardRadius
   };
 }

@@ -594,6 +594,7 @@ export interface BrowserSnapshot {
   focusedPane: 'left' | 'right';
   splitRatio: number;
   sidebarCollapsed: boolean;
+  sidebarPeeking: boolean;
   sidebarWidth: number;
   draggingResize: 'sidebar' | 'split' | null;
   overlay: OverlayState;

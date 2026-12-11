@@ -2,6 +2,7 @@ import type { BaseWindow, Rectangle, WebContentsView } from 'electron';
 import {
   computeFindBarBounds,
   computeGlanceFrame,
+  computePeekSidebarBounds,
   getWindowFrameInsets,
   GLANCE_INSET,
   SPLIT_GAP
@@ -247,7 +248,15 @@ export class LayoutManager {
 
     // Layer 3 & 4: Overlay view + optional floating Glance WebContentsView
     const glanceView = state.glanceView;
-    const needOverlay = state.overlayVisible || state.draggingResize || Boolean(glanceView);
+    const peekingOnly =
+      state.sidebarCollapsed &&
+      state.sidebarPeeking &&
+      !state.overlayVisible &&
+      !state.draggingResize &&
+      !glanceView &&
+      !state.htmlFullScreenView;
+    const needOverlay =
+      state.overlayVisible || state.draggingResize || Boolean(glanceView) || peekingOnly;
 
     if (glanceView) {
       if (this.mountedGlanceView !== glanceView) {
@@ -318,7 +327,17 @@ export class LayoutManager {
       const overlayRect =
         state.overlayType === 'find' && !state.draggingResize
           ? computeFindBarBounds(content)
-          : fullRect;
+          : peekingOnly
+            ? (() => {
+                const p = computePeekSidebarBounds(
+                  winWidth,
+                  winHeight,
+                  state.sidebarWidth,
+                  insets
+                );
+                return { x: p.x, y: p.y, width: p.width, height: p.height };
+              })()
+            : fullRect;
       this.setViewBounds(this.overlayView, overlayRect);
       this.setViewVisible(this.overlayView, true);
     } else {

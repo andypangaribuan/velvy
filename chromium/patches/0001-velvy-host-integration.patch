@@ -10,6 +10,19 @@ index 5aa5b0447d..275071e342 100644
      ":after_startup_task_utils",
      ":bad_message",
      ":browser_about_handler",
+diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
+index ead883ef95..d8befedf01 100644
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -2101,7 +2101,7 @@ - (IBAction)showPreferencesForProfile:(Profile*)profile {
+   }
+   // Re-use an existing browser, or create a new one.
+   if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
+-    chrome::ShowSettings(browser);
++    chrome::ExecuteCommand(browser, IDC_OPTIONS);
+   } else {
+     chrome::OpenOptionsWindow(profile);
+   }
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
 index 2f59d6b750..64d371fb29 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
@@ -96,7 +109,7 @@ index 238f8625e4..4961c82d24 100644
    }
  
 diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
-index 921461b9e9..78a77d5d57 100644
+index 921461b9e9..eee5a1dd24 100644
 --- a/chrome/browser/ui/browser_command_controller.cc
 +++ b/chrome/browser/ui/browser_command_controller.cc
 @@ -95,6 +95,7 @@
@@ -122,7 +135,30 @@ index 921461b9e9..78a77d5d57 100644
    // In Apps mode, no keys are reserved.
    if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -667,6 +676,11 @@ void BrowserCommandController::HandleCommandWithDisposition(
+@@ -632,6 +641,10 @@ bool BrowserCommandController::SupportsCommand(int id) const {
+ }
+ 
+ bool BrowserCommandController::IsCommandEnabled(int id) const {
++  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_);
++      bv && bv->velvy_host() && bv->velvy_host()->CanHandleChromeCommand(id)) {
++    return true;
++  }
+   return command_updater_->IsCommandEnabled(id);
+ }
+ 
+@@ -640,6 +653,11 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+     WindowOpenDisposition disposition,
+     std::optional<actions::ActionInvocationContext> context,
+     base::TimeTicks time_stamp) {
++  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_);
++      bv && bv->velvy_host() && bv->velvy_host()->CanHandleChromeCommand(id) &&
++      bv->velvy_host()->HandleChromeCommand(id)) {
++    return true;
++  }
+   if (!SupportsCommand(id) || !IsCommandEnabled(id)) {
+     return false;
+   }
+@@ -667,6 +685,11 @@ void BrowserCommandController::HandleCommandWithDisposition(
      base::TimeTicks time_stamp) {
    DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
  

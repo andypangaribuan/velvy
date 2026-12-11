@@ -3,6 +3,7 @@
 #include "velvy/host/velvy_mac_utils.h"
 
 #import <AppKit/AppKit.h>
+#include <Carbon/Carbon.h>
 #import <CoreServices/CoreServices.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
@@ -13,12 +14,15 @@
 
 #include <array>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <utility>
 
 #include "base/apple/foundation_util.h"
 #include "base/apple/scoped_cftyperef.h"
 #include "base/command_line.h"
 #include "base/files/file_util.h"
+#include "base/no_destructor.h"
 #include "base/rand_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
@@ -681,6 +685,279 @@ void StopControlReleaseMonitor() {
     [NSEvent removeMonitor:g_control_release_monitor];
     g_control_release_monitor = nil;
   }
+}
+
+namespace {
+
+// Maps macOS Carbon hardware keyCode directly to canonical shortcut key tokens
+// matching `src/shared/shortcuts.ts` so Option-modified chords (e.g. Opt+. ->
+// '≥', Opt+T -> '†', Opt+W -> '∑') always resolve accurately.
+std::string CanonicalKeyTokenForMacKeyCode(uint16_t key_code, NSEvent* event) {
+  switch (key_code) {
+    case kVK_ANSI_A: return "A";
+    case kVK_ANSI_B: return "B";
+    case kVK_ANSI_C: return "C";
+    case kVK_ANSI_D: return "D";
+    case kVK_ANSI_E: return "E";
+    case kVK_ANSI_F: return "F";
+    case kVK_ANSI_G: return "G";
+    case kVK_ANSI_H: return "H";
+    case kVK_ANSI_I: return "I";
+    case kVK_ANSI_J: return "J";
+    case kVK_ANSI_K: return "K";
+    case kVK_ANSI_L: return "L";
+    case kVK_ANSI_M: return "M";
+    case kVK_ANSI_N: return "N";
+    case kVK_ANSI_O: return "O";
+    case kVK_ANSI_P: return "P";
+    case kVK_ANSI_Q: return "Q";
+    case kVK_ANSI_R: return "R";
+    case kVK_ANSI_S: return "S";
+    case kVK_ANSI_T: return "T";
+    case kVK_ANSI_U: return "U";
+    case kVK_ANSI_V: return "V";
+    case kVK_ANSI_W: return "W";
+    case kVK_ANSI_X: return "X";
+    case kVK_ANSI_Y: return "Y";
+    case kVK_ANSI_Z: return "Z";
+    case kVK_ANSI_0:
+    case kVK_ANSI_Keypad0: return "0";
+    case kVK_ANSI_1:
+    case kVK_ANSI_Keypad1: return "1";
+    case kVK_ANSI_2:
+    case kVK_ANSI_Keypad2: return "2";
+    case kVK_ANSI_3:
+    case kVK_ANSI_Keypad3: return "3";
+    case kVK_ANSI_4:
+    case kVK_ANSI_Keypad4: return "4";
+    case kVK_ANSI_5:
+    case kVK_ANSI_Keypad5: return "5";
+    case kVK_ANSI_6:
+    case kVK_ANSI_Keypad6: return "6";
+    case kVK_ANSI_7:
+    case kVK_ANSI_Keypad7: return "7";
+    case kVK_ANSI_8:
+    case kVK_ANSI_Keypad8: return "8";
+    case kVK_ANSI_9:
+    case kVK_ANSI_Keypad9: return "9";
+    case kVK_ANSI_Period:
+    case kVK_ANSI_KeypadDecimal: return ".";
+    case kVK_ANSI_Comma: return ",";
+    case kVK_ANSI_Slash:
+    case kVK_ANSI_KeypadDivide: return "/";
+    case kVK_ANSI_Backslash: return "\\";
+    case kVK_ANSI_LeftBracket: return "[";
+    case kVK_ANSI_RightBracket: return "]";
+    case kVK_ANSI_Minus:
+    case kVK_ANSI_KeypadMinus: return "-";
+    case kVK_ANSI_Equal:
+    case kVK_ANSI_KeypadPlus:
+    case kVK_ANSI_KeypadEquals: return "=";
+    case kVK_ANSI_Semicolon: return ";";
+    case kVK_ANSI_Quote: return "'";
+    case kVK_ANSI_Grave: return "`";
+    case kVK_Tab: return "Tab";
+    case kVK_Space: return "Space";
+    case kVK_Return:
+    case kVK_ANSI_KeypadEnter: return "Enter";
+    case kVK_Delete: return "Backspace";
+    case kVK_ForwardDelete: return "Delete";
+    case kVK_Escape: return "Escape";
+    case kVK_LeftArrow: return "ArrowLeft";
+    case kVK_RightArrow: return "ArrowRight";
+    case kVK_UpArrow: return "ArrowUp";
+    case kVK_DownArrow: return "ArrowDown";
+    case kVK_F1: return "F1";
+    case kVK_F2: return "F2";
+    case kVK_F3: return "F3";
+    case kVK_F4: return "F4";
+    case kVK_F5: return "F5";
+    case kVK_F6: return "F6";
+    case kVK_F7: return "F7";
+    case kVK_F8: return "F8";
+    case kVK_F9: return "F9";
+    case kVK_F10: return "F10";
+    case kVK_F11: return "F11";
+    case kVK_F12: return "F12";
+    default:
+      break;
+  }
+
+  // Fallback for ISO/JIS keys not covered above.
+  NSString* chars = [event charactersIgnoringModifiers];
+  if (chars && [chars length] == 1) {
+    unichar ch = [chars characterAtIndex:0];
+    if (ch >= 'a' && ch <= 'z') {
+      return std::string(1, static_cast<char>(ch - 'a' + 'A'));
+    }
+    if (ch >= 0x21 && ch <= 0x7E) {
+      return std::string(1, static_cast<char>(ch));
+    }
+  }
+  return "";
+}
+
+struct WindowKeyMonitorState {
+  id __strong monitor = nil;
+  base::RepeatingCallback<bool(const NativeKeyEventInfo&)> handler;
+  bool alive = true;
+};
+
+std::map<uint64_t, std::shared_ptr<WindowKeyMonitorState>>&
+GetWindowKeyMonitors() {
+  static base::NoDestructor<
+      std::map<uint64_t, std::shared_ptr<WindowKeyMonitorState>>>
+      monitors;
+  return *monitors;
+}
+
+uint64_t g_next_key_monitor_id = 1;
+
+}  // namespace
+
+uint64_t InstallWindowKeyMonitor(
+    gfx::NativeWindow window,
+    base::RepeatingCallback<bool(const NativeKeyEventInfo&)> handler) {
+  NSWindow* ns_window = ToNSWindow(window);
+  if (!ns_window || !handler) {
+    return 0;
+  }
+
+  auto state = std::make_shared<WindowKeyMonitorState>();
+  state->handler = std::move(handler);
+  __weak NSWindow* weak_win = ns_window;
+
+  state->monitor = [NSEvent
+      addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown |
+                                            NSEventMaskFlagsChanged)
+                                   handler:^NSEvent*(NSEvent* event) {
+                                     if (!state->alive) {
+                                       return event;
+                                     }
+                                     NSWindow* target_win = weak_win;
+                                     if (!target_win) {
+                                       return event;
+                                     }
+                                     // Never hijack native macOS file pickers,
+                                     // sheets, or active NSMenu context menus.
+                                     if ([NSApp modalWindow] != nil ||
+                                         g_active_context_menu != nil) {
+                                       return event;
+                                     }
+
+                                     const NSEventType type = [event type];
+                                     if (type == NSEventTypeKeyDown) {
+                                       NSWindow* ev_win = [event window];
+                                       if (ev_win != nil) {
+                                         if (ev_win != target_win) {
+                                           return event;
+                                         }
+                                       } else if ([NSApp keyWindow] !=
+                                                  target_win) {
+                                         return event;
+                                       }
+                                     } else if (type ==
+                                                NSEventTypeFlagsChanged) {
+                                       if ([NSApp keyWindow] != target_win) {
+                                         return event;
+                                       }
+                                     } else {
+                                       return event;
+                                     }
+
+                                     const NSEventModifierFlags mods =
+                                         [event modifierFlags];
+                                     NativeKeyEventInfo info;
+                                     info.is_flags_changed =
+                                         (type == NSEventTypeFlagsChanged);
+                                     info.is_repeat =
+                                         !info.is_flags_changed &&
+                                         ([event isARepeat] == YES);
+                                     info.cmd =
+                                         (mods & NSEventModifierFlagCommand) !=
+                                         0;
+                                     info.ctrl =
+                                         (mods & NSEventModifierFlagControl) !=
+                                         0;
+                                     info.opt =
+                                         (mods & NSEventModifierFlagOption) !=
+                                         0;
+                                     info.shift =
+                                         (mods & NSEventModifierFlagShift) != 0;
+                                     info.key_code = [event keyCode];
+                                     if (!info.is_flags_changed) {
+                                       info.key_token =
+                                           CanonicalKeyTokenForMacKeyCode(
+                                               info.key_code, event);
+                                     }
+
+                                     auto cb = state->handler;
+                                     if (cb && cb.Run(info)) {
+                                       return nil;
+                                     }
+                                     return event;
+                                   }];
+
+  const uint64_t id = g_next_key_monitor_id++;
+  GetWindowKeyMonitors()[id] = std::move(state);
+  return id;
+}
+
+void RemoveWindowKeyMonitor(uint64_t monitor_id) {
+  if (monitor_id == 0) {
+    return;
+  }
+  auto& map = GetWindowKeyMonitors();
+  auto it = map.find(monitor_id);
+  if (it == map.end()) {
+    return;
+  }
+  auto state = std::move(it->second);
+  map.erase(it);
+  if (state) {
+    state->alive = false;
+    if (state->monitor != nil) {
+      [NSEvent removeMonitor:state->monitor];
+      state->monitor = nil;
+    }
+    state->handler.Reset();
+  }
+}
+
+WindowCursorState GetWindowCursorState(gfx::NativeWindow window) {
+  WindowCursorState out;
+  NSWindow* ns_window = ToNSWindow(window);
+  if (!ns_window) {
+    return out;
+  }
+  out.valid = true;
+  out.visible = ([ns_window isVisible] == YES);
+  out.miniaturized = ([ns_window isMiniaturized] == YES);
+  out.is_key = ([ns_window isKeyWindow] == YES);
+  out.context_menu_open = (g_active_context_menu != nil);
+
+  NSView* content_view = [ns_window contentView];
+  NSRect content_bounds =
+      content_view ? [content_view bounds]
+                   : [ns_window contentRectForFrameRect:[ns_window frame]];
+  out.width = static_cast<double>(content_bounds.size.width);
+  out.height = static_cast<double>(content_bounds.size.height);
+
+  NSPoint screen_pt = [NSEvent mouseLocation];
+  NSPoint win_pt = [ns_window convertPointFromScreen:screen_pt];
+  NSPoint view_pt =
+      content_view ? [content_view convertPoint:win_pt fromView:nil] : win_pt;
+  out.cursor_x = static_cast<double>(view_pt.x);
+  // Convert AppKit bottom-left origin to Chromium DIP top-left origin.
+  out.cursor_y =
+      content_view && [content_view isFlipped]
+          ? static_cast<double>(view_pt.y)
+          : static_cast<double>(content_bounds.size.height - view_pt.y);
+  return out;
+}
+
+bool IsNativeContextMenuOpen() {
+  return g_active_context_menu != nil;
 }
 
 }  // namespace velvy

@@ -58,6 +58,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/disable_reason.h"
@@ -631,7 +632,7 @@ class VelvyBrowserHost::UiWebContentsDelegate
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
-    return host_->PreHandleKeyboardEvent(event);
+    return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
   }
 
   bool HandleContextMenu(content::RenderFrameHost& render_frame_host,
@@ -699,7 +700,7 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
-    return host_->PreHandleKeyboardEvent(event);
+    return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
   }
 
  private:
@@ -812,9 +813,37 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
 
   EnsureGlobalHooksRegistered();
   ApplyThemeAndWindowAppearance();
+
+  // Install per-window macOS AppKit local NSEvent monitor BEFORE Chromium's
+  // NSMenu / CommandDispatcher so Cmd+T, Ctrl+Tab, Cmd+., Cmd+Opt+* (IDE),
+  // custom config.shortcuts, and Fullscreen shortcuts work 100% reliably.
+  if (browser_view_ && browser_view_->GetWidget()) {
+    native_key_monitor_id_ = InstallWindowKeyMonitor(
+        browser_view_->GetWidget()->GetNativeWindow(),
+        base::BindRepeating(
+            [](VelvyBrowserHost* self, const NativeKeyEventInfo& info) {
+              return self->HandleNativeKeyEvent(info, false);
+            },
+            base::Unretained(this)));
+  }
+
+  SyncHoverPeekWatcher();
+
+  // If booting onto WelcomeCanvas (no active tab), focus shell_web_view_ so
+  // the hidden 0x0 startup placeholder never holds firstResponder.
+  if (!GetActiveTabWebContents() && shell_web_view_) {
+    shell_web_view_->RequestFocus();
+    if (shell_web_view_->GetWebContents()) {
+      shell_web_view_->GetWebContents()->Focus();
+    }
+  }
 }
 
 VelvyBrowserHost::~VelvyBrowserHost() {
+  RemoveWindowKeyMonitor(native_key_monitor_id_);
+  native_key_monitor_id_ = 0;
+  hover_peek_timer_.Stop();
+  SetObservedFindHelper(nullptr);
   StopControlReleaseMonitor();
   CancelActiveNativeContextMenu();
   auto_sleep_timer_.Stop();
@@ -869,6 +898,7 @@ VelvyBrowserHost::~VelvyBrowserHost() {
       browser_view_->browser()->GetTabStripModel()) {
     browser_view_->browser()->GetTabStripModel()->RemoveObserver(this);
   }
+  placeholder_tabs_.clear();
   CloseGlance();
   auto& reg = GetUiWebContentsRegistry();
   if (shell_web_view_ && shell_web_view_->GetWebContents()) {
@@ -1137,8 +1167,130 @@ void VelvyBrowserHost::ApplyScrollbarsToAllTabs() {
 }
 
 // ---------------------------------------------------------------------------
-// Focus, Overlay & Inline Rename Helpers
+// Focus, Hover-to-Peek, Overlay & Inline Rename Helpers
 // ---------------------------------------------------------------------------
+
+namespace {
+
+std::string NormalizeShortcutCombo(const std::string& raw) {
+  std::string trimmed(base::TrimWhitespaceASCII(raw, base::TRIM_ALL));
+  if (trimmed.empty()) return "";
+
+  bool cmd = false;
+  bool ctrl = false;
+  bool opt = false;
+  bool shift = false;
+  std::string main_key;
+
+  size_t pos = 0;
+  while (pos <= trimmed.size()) {
+    size_t plus = trimmed.find('+', pos);
+    std::string tok(base::TrimWhitespaceASCII(
+        plus == std::string::npos ? trimmed.substr(pos)
+                                  : trimmed.substr(pos, plus - pos),
+        base::TRIM_ALL));
+    if (!tok.empty()) {
+      std::string low = base::ToLowerASCII(tok);
+      if (low == "cmd" || low == "command" || low == "meta") {
+        cmd = true;
+      } else if (low == "ctrl" || low == "control") {
+        ctrl = true;
+      } else if (low == "opt" || low == "option" || low == "alt") {
+        opt = true;
+      } else if (low == "shift") {
+        shift = true;
+      } else {
+        main_key = low;
+      }
+    }
+    if (plus == std::string::npos) break;
+    pos = plus + 1;
+  }
+
+  if (main_key.empty()) return "";
+  std::string out;
+  if (cmd) out += "cmd+";
+  if (ctrl) out += "ctrl+";
+  if (opt) out += "opt+";
+  if (shift) out += "shift+";
+  out += main_key;
+  return out;
+}
+
+const char* DefaultShortcutForAction(const std::string& action_id) {
+  if (action_id == "ideToggleSidebar") return "cmd+opt+.";
+  if (action_id == "switchPageNext") return "ctrl+tab";
+  if (action_id == "switchPagePrev") return "ctrl+shift+tab";
+  if (action_id == "ideCommandBar") return "cmd+opt+t";
+  if (action_id == "ideEditUrl") return "cmd+opt+l";
+  if (action_id == "ideCloseTab") return "cmd+opt+w";
+  if (action_id == "ideReloadTab") return "cmd+opt+r";
+  if (action_id == "ideFindInPage") return "cmd+opt+f";
+  if (action_id == "ideToggleSplitView") return "cmd+opt+d";
+  if (action_id == "toggleAppMode") return "cmd+opt+a";
+  if (action_id == "openExtensions") return "cmd+opt+e";
+  if (action_id == "toggleDevTools") return "cmd+opt+i";
+  if (action_id == "prevSpace") return "cmd+opt+arrowleft";
+  if (action_id == "nextSpace") return "cmd+opt+arrowright";
+  if (action_id == "toggleSidebar") return "cmd+.";
+  if (action_id == "newWindow") return "cmd+n";
+  if (action_id == "newPrivateWindow") return "cmd+shift+n";
+  if (action_id == "openHistory") return "cmd+y";
+  if (action_id == "commandBar") return "cmd+t";
+  if (action_id == "editUrl") return "cmd+l";
+  if (action_id == "closeTab") return "cmd+w";
+  if (action_id == "reopenClosedTab") return "cmd+shift+t";
+  if (action_id == "toggleMuteTab") return "cmd+shift+m";
+  if (action_id == "printPage") return "cmd+p";
+  if (action_id == "autofillPassword") return "cmd+shift+\\";
+  if (action_id == "reloadTab") return "cmd+r";
+  if (action_id == "hardReloadTab") return "cmd+shift+r";
+  if (action_id == "findInPage") return "cmd+f";
+  if (action_id == "toggleSplitView") return "cmd+shift+d";
+  if (action_id == "copyCurrentUrl") return "cmd+shift+c";
+  if (action_id == "goBack") return "cmd+[";
+  if (action_id == "goForward") return "cmd+]";
+  if (action_id == "zoomIn") return "cmd+=";
+  if (action_id == "zoomOut") return "cmd+-";
+  if (action_id == "zoomReset") return "cmd+0";
+  if (action_id == "openSettings") return "cmd+,";
+  if (action_id == "openShortcutsHelp") return "cmd+shift+/";
+  return "";
+}
+
+bool IsFunctionKeyToken(const std::string& token) {
+  if (token.size() < 2 || token.size() > 3 || (token[0] != 'F' && token[0] != 'f')) {
+    return false;
+  }
+  int num = 0;
+  return base::StringToInt(token.substr(1), &num) && num >= 1 && num <= 12;
+}
+
+std::string BuildCanonicalCombo(const NativeKeyEventInfo& ev) {
+  if (ev.key_token.empty()) return "";
+  const bool is_fn = IsFunctionKeyToken(ev.key_token);
+  if (!ev.cmd && !ev.ctrl && !ev.opt && !is_fn) return "";
+  std::string out;
+  if (ev.cmd) out += "cmd+";
+  if (ev.ctrl) out += "ctrl+";
+  if (ev.opt) out += "opt+";
+  if (ev.shift) out += "shift+";
+  out += base::ToLowerASCII(ev.key_token);
+  return out;
+}
+
+}  // namespace
+
+std::string VelvyBrowserHost::ResolveShortcutCombo(
+    const std::string& action_id) const {
+  if (const auto* overrides =
+          VelvyConfigStore::GetInstance()->config().FindDict("shortcuts")) {
+    if (const std::string* custom = overrides->FindString(action_id)) {
+      return NormalizeShortcutCombo(*custom);
+    }
+  }
+  return DefaultShortcutForAction(action_id);
+}
 
 bool VelvyBrowserHost::IsIdeModeActive() const {
   if (overlay_state_.has_value()) {
@@ -1148,10 +1300,336 @@ bool VelvyBrowserHost::IsIdeModeActive() const {
   return focused && focused->app_mode;
 }
 
+bool VelvyBrowserHost::IsTabSwitcherOpen() const {
+  if (!overlay_state_.has_value()) return false;
+  const std::string* type = overlay_state_->FindString("type");
+  return type && *type == "tab-switcher";
+}
+
+bool VelvyBrowserHost::IsTransientBarOpen() const {
+  if (!overlay_state_.has_value()) return false;
+  const std::string* type = overlay_state_->FindString("type");
+  return type && (*type == "command-bar" || *type == "find");
+}
+
+bool VelvyBrowserHost::IsBlockingModalOpen() const {
+  if (!overlay_state_.has_value()) return false;
+  const std::string* type = overlay_state_->FindString("type");
+  if (!type) return false;
+  return *type != "tab-switcher" && *type != "command-bar" && *type != "find";
+}
+
+bool VelvyBrowserHost::IsOverlayFocused() const {
+  if (!overlay_web_view_ || !overlay_web_view_->GetVisible()) return false;
+  if (overlay_web_view_->HasFocus()) return true;
+  if (auto* wc = overlay_web_view_->GetWebContents()) {
+    if (auto* rwhv = wc->GetRenderWidgetHostView(); rwhv && rwhv->HasFocus()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool VelvyBrowserHost::IsShellOrOverlayFocused() const {
+  if (IsOverlayFocused()) return true;
+  if (shell_web_view_) {
+    if (shell_web_view_->HasFocus()) return true;
+    if (auto* wc = shell_web_view_->GetWebContents()) {
+      if (auto* rwhv = wc->GetRenderWidgetHostView(); rwhv && rwhv->HasFocus()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void VelvyBrowserHost::OpenCommandBar(const std::string& target) {
+  base::DictValue ov;
+  ov.Set("type", "command-bar");
+  std::string initial;
+  if (target == "current-tab") {
+    if (const TabRecord* focused = GetFocusedTab()) {
+      initial = focused->url;
+    }
+  }
+  ov.Set("initialQuery", initial);
+  ov.Set("target", target);
+  ov.Set("openNonce", static_cast<int>(++overlay_open_nonce_));
+  ShowOverlayState(std::move(ov));
+}
+
+void VelvyBrowserHost::OpenFindBar() {
+  base::DictValue ov;
+  ov.Set("type", "find");
+  ov.Set("query", "");
+  ov.Set("activeMatchOrdinal", 0);
+  ov.Set("matches", 0);
+  ov.Set("openNonce", static_cast<int>(++overlay_open_nonce_));
+  ShowOverlayState(std::move(ov));
+}
+
+void VelvyBrowserHost::ToggleSidebar() {
+  auto* store = VelvyConfigStore::GetInstance();
+  bool collapsed = store->config().FindBool("sidebarCollapsed").value_or(false);
+  bool next_collapsed = !collapsed;
+  store->mutable_config().Set("sidebarCollapsed", next_collapsed);
+  store->Save();
+  sidebar_peeking_ = false;
+  hover_leave_since_.reset();
+  SyncHoverPeekWatcher();
+  LayoutBrowserView();
+  if (next_collapsed && !overlay_state_.has_value()) {
+    if (auto* wc = GetFocusedTabWebContents()) {
+      wc->Focus();
+    }
+  }
+  BroadcastSnapshotNow();
+}
+
+void VelvyBrowserHost::ToggleSplitView() {
+  const std::string& sp = active_space_id_;
+  if (!space_split_right_tab_id_[sp].empty()) {
+    CloseSplitView("right");
+    return;
+  }
+  if (space_active_tab_id_[sp].empty()) {
+    OpenCommandBar("new-tab");
+    return;
+  }
+  OpenCommandBar("split-right");
+}
+
+void VelvyBrowserHost::CycleSpace(int delta) {
+  if (is_private_window_) return;
+  auto* store = VelvyConfigStore::GetInstance();
+  const auto* spaces = store->config().FindList("spaces");
+  if (!spaces || spaces->size() < 2) return;
+
+  int cur_idx = -1;
+  for (size_t i = 0; i < spaces->size(); ++i) {
+    if ((*spaces)[i].is_dict()) {
+      const std::string* id = (*spaces)[i].GetDict().FindString("id");
+      if (id && *id == active_space_id_) {
+        cur_idx = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (cur_idx < 0) cur_idx = 0;
+  const int n = static_cast<int>(spaces->size());
+  const int next_idx = (cur_idx + delta + n) % n;
+  if (!(*spaces)[next_idx].is_dict()) return;
+  const std::string* next_id = (*spaces)[next_idx].GetDict().FindString("id");
+  if (!next_id || *next_id == active_space_id_) return;
+
+  if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+  active_space_id_ = *next_id;
+  store->mutable_config().Set("activeSpaceId", active_space_id_);
+  store->Save();
+  SyncActiveWebContentsToTabStrip();
+  if (auto* wc = GetFocusedTabWebContents()) {
+    wc->Focus();
+  } else if (shell_web_view_) {
+    shell_web_view_->RequestFocus();
+    if (shell_web_view_->GetWebContents()) {
+      shell_web_view_->GetWebContents()->Focus();
+    }
+  }
+  BroadcastSnapshotNow();
+}
+
+void VelvyBrowserHost::CloseFocusedTabOrPane() {
+  if (overlay_state_.has_value()) {
+    DismissOverlay();
+    return;
+  }
+  if (glance_active_) {
+    CloseGlance();
+    return;
+  }
+  const std::string& sp = active_space_id_;
+  if (!space_split_right_tab_id_[sp].empty()) {
+    CloseSplitView(space_focused_pane_[sp] == "right" ? "right" : "left");
+    return;
+  }
+  if (!space_active_tab_id_[sp].empty()) {
+    CloseTabById(space_active_tab_id_[sp]);
+  }
+}
+
+void VelvyBrowserHost::ReloadFocusedTab(bool bypass_cache) {
+  if (glance_active_ && glance_contents_) {
+    glance_contents_->GetController().Reload(
+        bypass_cache ? content::ReloadType::BYPASSING_CACHE
+                     : content::ReloadType::NORMAL,
+        true);
+    return;
+  }
+  if (auto* wc = GetFocusedTabWebContents()) {
+    wc->GetController().Reload(bypass_cache ? content::ReloadType::BYPASSING_CACHE
+                                            : content::ReloadType::NORMAL,
+                               true);
+  }
+}
+
+void VelvyBrowserHost::OpenFavoriteByIndex(size_t index) {
+  const auto* sp = FindSpaceDictConst(
+      VelvyConfigStore::GetInstance()->config(), active_space_id_);
+  if (!sp) return;
+  const auto* favs = sp->FindList("favorites");
+  if (!favs || index >= favs->size() || !(*favs)[index].is_dict()) return;
+  if (const std::string* fid = (*favs)[index].GetDict().FindString("id")) {
+    OpenFavoriteItem(active_space_id_, *fid, /*in_split=*/false);
+  }
+}
+
+void VelvyBrowserHost::BookmarkFocusedPage() {
+  if (is_private_window_) return;
+  const TabRecord* focused = GetFocusedTab();
+  if (!focused || focused->url.empty()) return;
+  auto* store = VelvyConfigStore::GetInstance();
+  auto* sp = FindSpaceDict(store->mutable_config(), active_space_id_);
+  if (!sp) return;
+  auto* bms = sp->FindList("bookmarks");
+  if (!bms) return;
+  for (const auto& item : *bms) {
+    if (item.is_dict() && item.GetDict().FindString("url") &&
+        *item.GetDict().FindString("url") == focused->url) {
+      return;
+    }
+  }
+  base::DictValue b;
+  b.Set("id", VelvyConfigStore::GenerateId("bm"));
+  b.Set("title", !focused->custom_title.empty()
+                     ? focused->custom_title
+                     : (!focused->title.empty() ? focused->title : focused->url));
+  b.Set("url", focused->url);
+  if (!focused->favicon.empty()) b.Set("iconUrl", focused->favicon);
+  b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
+  bms->Insert(bms->begin(), base::Value(std::move(b)));
+  store->Save();
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::AdjustFocusedTabZoom(int direction) {
+  auto* wc = GetFocusedTabWebContents();
+  if (!wc) return;
+  if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
+    double cur = blink::ZoomLevelToZoomFactor(zc->GetZoomLevel());
+    double next = 1.0;
+    if (direction > 0) next = std::min(3.0, cur + 0.1);
+    else if (direction < 0) next = std::max(0.5, cur - 0.1);
+    zc->SetZoomLevel(blink::ZoomFactorToZoomLevel(next));
+    ScheduleSnapshotBroadcast();
+  }
+}
+
+void VelvyBrowserHost::SetSidebarPeek(bool peeking) {
+  const auto& cfg = VelvyConfigStore::GetInstance()->config();
+  const bool collapsed = cfg.FindBool("sidebarCollapsed").value_or(false);
+  if (peeking && (!collapsed || !cfg.FindBool("hoverPeekEnabled").value_or(true))) {
+    return;
+  }
+  if (sidebar_peeking_ == peeking) {
+    return;
+  }
+  sidebar_peeking_ = peeking;
+  hover_leave_since_.reset();
+  LayoutBrowserView();
+  BroadcastSnapshotNow();
+  if (!peeking && !overlay_state_.has_value()) {
+    if (auto* wc = GetFocusedTabWebContents()) {
+      wc->Focus();
+    }
+  }
+}
+
+void VelvyBrowserHost::SyncHoverPeekWatcher() {
+  const auto& cfg = VelvyConfigStore::GetInstance()->config();
+  const bool collapsed = cfg.FindBool("sidebarCollapsed").value_or(false);
+  const bool peek_enabled = cfg.FindBool("hoverPeekEnabled").value_or(true);
+  if (!collapsed || !peek_enabled) {
+    hover_peek_timer_.Stop();
+    hover_leave_since_.reset();
+    if (sidebar_peeking_) {
+      sidebar_peeking_ = false;
+      LayoutBrowserView();
+      BroadcastSnapshotNow();
+    }
+    return;
+  }
+  if (!hover_peek_timer_.IsRunning()) {
+    hover_peek_timer_.Start(
+        FROM_HERE, base::Milliseconds(65),
+        base::BindRepeating(&VelvyBrowserHost::CheckHoverPeek,
+                            base::Unretained(this)));
+  }
+}
+
+void VelvyBrowserHost::CheckHoverPeek() {
+  if (!browser_view_ || !browser_view_->GetWidget()) return;
+  const auto& cfg = VelvyConfigStore::GetInstance()->config();
+  const bool collapsed = cfg.FindBool("sidebarCollapsed").value_or(false);
+  const bool peek_enabled = cfg.FindBool("hoverPeekEnabled").value_or(true);
+  if (!collapsed || !peek_enabled) {
+    SyncHoverPeekWatcher();
+    return;
+  }
+  if (browser_view_->IsFullscreen() || overlay_state_.has_value() ||
+      glance_active_ || !dragging_resize_.empty()) {
+    return;
+  }
+
+  WindowCursorState st =
+      GetWindowCursorState(browser_view_->GetWidget()->GetNativeWindow());
+  if (!st.valid || !st.visible || st.miniaturized || st.context_menu_open) {
+    return;
+  }
+  if (!sidebar_peeking_ && !st.is_key) {
+    return;
+  }
+
+  const bool in_y = (st.cursor_y >= 0.0 && st.cursor_y <= st.height);
+  const bool window_bezel = cfg.FindBool("windowBezel").value_or(true);
+  const int bezel_w = window_bezel
+                          ? std::clamp(cfg.FindInt("windowBezelWidth").value_or(6),
+                                       kMinWindowBezelWidth, kMaxWindowBezelWidth)
+                          : 0;
+  const int sidebar_w =
+      std::clamp(cfg.FindInt("sidebarWidth").value_or(248), 190, 400);
+
+  if (!sidebar_peeking_) {
+    hover_leave_since_.reset();
+    const double trigger_edge = static_cast<double>(std::max(8, bezel_w + 4));
+    if (in_y && st.cursor_x >= -2.0 && st.cursor_x <= trigger_edge) {
+      SetSidebarPeek(true);
+    }
+  } else {
+    const bool still_in =
+        in_y && st.cursor_x >= -6.0 &&
+        st.cursor_x <= static_cast<double>(sidebar_w + bezel_w + 16);
+    if (still_in) {
+      hover_leave_since_.reset();
+    } else {
+      const base::TimeTicks now = base::TimeTicks::Now();
+      if (!hover_leave_since_.has_value()) {
+        hover_leave_since_ = now;
+      } else if ((now - *hover_leave_since_) >= base::Milliseconds(110)) {
+        hover_leave_since_.reset();
+        SetSidebarPeek(false);
+      }
+    }
+  }
+}
+
 void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
   const std::string* type = ov.FindString("type");
   if (!type || *type != "tab-switcher") {
     StopControlReleaseMonitor();
+  }
+  if (sidebar_peeking_) {
+    sidebar_peeking_ = false;
+    hover_leave_since_.reset();
   }
   overlay_state_ = std::move(ov);
   LayoutBrowserView();
@@ -1161,7 +1639,7 @@ void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
       overlay_web_view_->GetWebContents()->Focus();
     }
   }
-  ScheduleSnapshotBroadcast();
+  BroadcastSnapshotNow();
 }
 
 void VelvyBrowserHost::DismissOverlay() {
@@ -1169,6 +1647,14 @@ void VelvyBrowserHost::DismissOverlay() {
   if (overlay_state_.has_value()) {
     const std::string* type = overlay_state_->FindString("type");
     const std::string* req_id = overlay_state_->FindString("requestId");
+    if (type && *type == "find") {
+      if (auto* wc = GetFocusedTabWebContents()) {
+        if (auto* finder = find_in_page::FindTabHelper::FromWebContents(wc)) {
+          finder->StopFinding(find_in_page::SelectionAction::kClear);
+        }
+      }
+      SetObservedFindHelper(nullptr);
+    }
     if (type && req_id && !req_id->empty()) {
       if (*type == "cert-prompt") {
         auto it = pending_cert_prompts_.find(*req_id);
@@ -1223,7 +1709,7 @@ void VelvyBrowserHost::DismissOverlay() {
     shell_web_view_->RequestFocus();
     shell_web_view_->GetWebContents()->Focus();
   }
-  ScheduleSnapshotBroadcast();
+  BroadcastSnapshotNow();
 }
 
 void VelvyBrowserHost::EmitInlineRename(const std::string& target_type,
@@ -1248,28 +1734,374 @@ void VelvyBrowserHost::EmitInlineRename(const std::string& target_type,
 }
 
 // ---------------------------------------------------------------------------
-// Keyboard Shortcuts & macOS Chrome Command Interception
+// Keyboard Shortcuts (Per-Window AppKit Monitor + Chrome Command Interception)
 // ---------------------------------------------------------------------------
 
-std::optional<bool> VelvyBrowserHost::OverrideReservedCommand(
-    int command_id) const {
-  // While user is recording a custom shortcut in Settings, let every key
-  // chord reach the Settings WebUI renderer untouched!
+bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
+                                            bool force_shell_or_overlay) {
+  // Never intercept while user is recording a custom shortcut in Settings.
   if (shortcut_recording_) {
     return false;
   }
 
-  // Always reserve Ctrl+Tab / Ctrl+Shift+Tab universally so Velvy's Space
-  // Page Switcher works even inside code-server or full web apps.
+  // Handle modifier release to commit Ctrl+Tab Switcher HUD immediately!
+  if (ev.is_flags_changed) {
+    if (IsTabSwitcherOpen()) {
+      const std::string next_combo = ResolveShortcutCombo("switchPageNext");
+      bool released = false;
+      if (next_combo.find("ctrl+") != std::string::npos) {
+        released = !ev.ctrl;
+      } else if (next_combo.find("opt+") != std::string::npos) {
+        released = !ev.opt;
+      } else if (next_combo.find("cmd+") != std::string::npos) {
+        released = !ev.cmd;
+      } else {
+        released = !ev.ctrl;
+      }
+      if (released) {
+        CommitTabSwitcher(std::nullopt, /*in_split=*/false);
+      }
+    }
+    return false;
+  }
+
+  // Escape closes active Resize Drag, Tab Switcher, Glance, or Overlay.
+  if (ev.key_token == "Escape" && !ev.cmd && !ev.opt) {
+    if (!ev.ctrl && !dragging_resize_.empty()) {
+      dragging_resize_.clear();
+      LayoutBrowserView();
+      BroadcastSnapshotNow();
+      return true;
+    }
+    if (IsTabSwitcherOpen()) {
+      DismissOverlay();
+      return true;
+    }
+    if (!ev.ctrl && overlay_state_.has_value()) {
+      // Let focused DOM overlays handle Escape first so nested sub-dialogs
+      // and confirmation banners dismiss one layer at a time.
+      if (IsOverlayFocused()) {
+        return false;
+      }
+      DismissOverlay();
+      return true;
+    }
+    if (!ev.ctrl && glance_active_) {
+      CloseGlance();
+      return true;
+    }
+    return false;
+  }
+
+  // While a blocking modal is open (Settings, Extensions, Editors, Security),
+  // never hijack editing shortcuts — only allow Cmd+W to dismiss the modal.
+  if (IsBlockingModalOpen()) {
+    if (!ev.is_repeat && ev.cmd && !ev.opt && !ev.ctrl && !ev.shift &&
+        ev.key_token == "W") {
+      DismissOverlay();
+      return true;
+    }
+    return false;
+  }
+
+  const bool switcher_open = IsTabSwitcherOpen();
+  const std::string combo = BuildCanonicalCombo(ev);
+
+  // Fast O(1) bailout on plain typing (no Cmd/Ctrl/Opt modifier, not Fn key).
+  if (combo.empty()) {
+    if (switcher_open && !ev.cmd && !ev.opt) {
+      if (ev.key_token == "ArrowDown" || ev.key_token == "ArrowRight") {
+        OpenTabSwitcher(/*reverse=*/false);
+        return true;
+      }
+      if (ev.key_token == "ArrowUp" || ev.key_token == "ArrowLeft") {
+        OpenTabSwitcher(/*reverse=*/true);
+        return true;
+      }
+      if (ev.key_token == "Enter") {
+        CommitTabSwitcher(std::nullopt, /*in_split=*/ev.shift);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  auto hit = [&](const std::string& action_id) {
+    const std::string expected = ResolveShortcutCombo(action_id);
+    return !expected.empty() && combo == expected;
+  };
+
+  // Space Page Switcher (Ctrl+Tab / Ctrl+Shift+Tab) — universal & repeatable!
+  if (hit("switchPagePrev")) {
+    OpenTabSwitcher(/*reverse=*/true);
+    return true;
+  }
+  if (hit("switchPageNext")) {
+    OpenTabSwitcher(/*reverse=*/false);
+    return true;
+  }
+
+  // Ignore other modified shortcuts while Tab Switcher HUD is active.
+  if (switcher_open) {
+    return true;
+  }
+
+  // While Command Bar or Find Bar is open: allow Cmd+W to close bar and
+  // Cmd+T/L/F to switch/re-focus bars, while leaving Cmd+A/C/V/X/Z untouched.
+  if (IsTransientBarOpen()) {
+    if (ev.is_repeat) return false;
+    if (hit("closeTab") || hit("ideCloseTab")) {
+      DismissOverlay();
+      return true;
+    }
+    if (hit("commandBar") || hit("ideCommandBar")) {
+      OpenCommandBar("new-tab");
+      return true;
+    }
+    if (hit("editUrl") || hit("ideEditUrl")) {
+      OpenCommandBar("current-tab");
+      return true;
+    }
+    if (hit("findInPage") || hit("ideFindInPage")) {
+      OpenFindBar();
+      return true;
+    }
+    return false;
+  }
+
+  const bool ide_passthrough =
+      IsIdeModeActive() && !force_shell_or_overlay && !IsShellOrOverlayFocused();
+
+  // Only allow Zoom shortcuts to auto-repeat on key hold; swallow repeated
+  // triggers of Velvy shortcuts so they never leak to stock Chrome NSMenu!
+  if (ev.is_repeat) {
+    if (!ide_passthrough &&
+        (hit("zoomIn") ||
+         (ev.cmd && ev.shift && !ev.ctrl && !ev.opt && ev.key_token == "="))) {
+      AdjustFocusedTabZoom(+1);
+      return true;
+    }
+    if (!ide_passthrough && hit("zoomOut")) {
+      AdjustFocusedTabZoom(-1);
+      return true;
+    }
+    if (hit("commandBar") || hit("ideCommandBar") || hit("newWindow") ||
+        hit("newPrivateWindow") || hit("closeTab") || hit("ideCloseTab")) {
+      return true;
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. Universal / IDE-Safe Shortcuts (work in both Normal & code-server IDE)
+  // -------------------------------------------------------------------------
+  if (hit("ideToggleSidebar")) {
+    ToggleSidebar();
+    return true;
+  }
+  if (hit("toggleDevTools")) {
+    DevToolsWindow::ToggleDevToolsWindow(browser_view_->browser(),
+                                         DevToolsToggleAction::Toggle());
+    return true;
+  }
+  if (hit("ideCommandBar")) {
+    OpenCommandBar("new-tab");
+    return true;
+  }
+  if (hit("ideEditUrl")) {
+    OpenCommandBar("current-tab");
+    return true;
+  }
+  if (hit("ideCloseTab")) {
+    CloseFocusedTabOrPane();
+    return true;
+  }
+  if (hit("ideReloadTab")) {
+    ReloadFocusedTab(/*bypass_cache=*/false);
+    return true;
+  }
+  if (hit("ideFindInPage")) {
+    OpenFindBar();
+    return true;
+  }
+  if (hit("ideToggleSplitView")) {
+    ToggleSplitView();
+    return true;
+  }
+  if (hit("toggleAppMode")) {
+    if (TabRecord* t = GetFocusedTab()) {
+      t->app_mode = !t->app_mode;
+      SchedulePersistSession();
+      ScheduleSnapshotBroadcast();
+    }
+    return true;
+  }
+  if (hit("openExtensions")) {
+    base::DictValue ov;
+    ov.Set("type", "extensions");
+    ShowOverlayState(std::move(ov));
+    return true;
+  }
+  if (hit("prevSpace")) {
+    CycleSpace(-1);
+    return true;
+  }
+  if (hit("nextSpace")) {
+    CycleSpace(+1);
+    return true;
+  }
+  // Cmd+Opt+1..9 -> Favorites even in IDE Mode
+  if (ev.cmd && ev.opt && !ev.ctrl && !ev.shift && ev.key_token.size() == 1 &&
+      ev.key_token[0] >= '1' && ev.key_token[0] <= '9') {
+    OpenFavoriteByIndex(static_cast<size_t>(ev.key_token[0] - '1'));
+    return true;
+  }
+
+  // In IDE Mode (e.g. code-server), let all Normal Mode shortcuts pass straight
+  // through to the web editor when the editor tab has focus!
+  if (ide_passthrough) {
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Normal Mode Shortcuts
+  // -------------------------------------------------------------------------
+  if (hit("toggleSidebar")) {
+    ToggleSidebar();
+    return true;
+  }
+  if (hit("newPrivateWindow")) {
+    chrome::NewIncognitoWindow(browser_view_->GetProfile());
+    return true;
+  }
+  if (hit("newWindow")) {
+    chrome::NewWindow(browser_view_->browser());
+    return true;
+  }
+  if (hit("openHistory")) {
+    base::DictValue ov;
+    ov.Set("type", "history");
+    ShowOverlayState(std::move(ov));
+    return true;
+  }
+  if (hit("commandBar")) {
+    OpenCommandBar("new-tab");
+    return true;
+  }
+  if (hit("editUrl")) {
+    OpenCommandBar("current-tab");
+    return true;
+  }
+  if (hit("closeTab")) {
+    CloseFocusedTabOrPane();
+    return true;
+  }
+  if (hit("reopenClosedTab")) {
+    ReopenClosedTab(active_space_id_);
+    return true;
+  }
+  if (hit("toggleMuteTab")) {
+    if (auto* wc = GetFocusedTabWebContents()) {
+      wc->SetAudioMuted(!wc->IsAudioMuted());
+      ScheduleSnapshotBroadcast();
+    }
+    return true;
+  }
+  if (hit("printPage")) {
+    chrome::Print(browser_view_->browser());
+    return true;
+  }
+  if (hit("autofillPassword")) {
+    ShowPasswordMenu();
+    return true;
+  }
+  if (hit("hardReloadTab")) {
+    ReloadFocusedTab(/*bypass_cache=*/true);
+    return true;
+  }
+  if (hit("reloadTab")) {
+    ReloadFocusedTab(/*bypass_cache=*/false);
+    return true;
+  }
+  if (hit("findInPage")) {
+    OpenFindBar();
+    return true;
+  }
+  if (hit("toggleSplitView")) {
+    ToggleSplitView();
+    return true;
+  }
+  if (hit("copyCurrentUrl")) {
+    if (auto* wc = GetFocusedTabWebContents()) {
+      CopyTextToClipboard(wc->GetVisibleURL().spec(), false);
+    }
+    return true;
+  }
+  if (hit("goBack")) {
+    if (auto* wc = GetFocusedTabWebContents();
+        wc && wc->GetController().CanGoBack()) {
+      wc->GetController().GoBack();
+    }
+    return true;
+  }
+  if (hit("goForward")) {
+    if (auto* wc = GetFocusedTabWebContents();
+        wc && wc->GetController().CanGoForward()) {
+      wc->GetController().GoForward();
+    }
+    return true;
+  }
+  if (hit("zoomIn") ||
+      (ev.cmd && ev.shift && !ev.ctrl && !ev.opt && ev.key_token == "=")) {
+    AdjustFocusedTabZoom(+1);
+    return true;
+  }
+  if (hit("zoomOut")) {
+    AdjustFocusedTabZoom(-1);
+    return true;
+  }
+  if (hit("zoomReset")) {
+    AdjustFocusedTabZoom(0);
+    return true;
+  }
+  if (hit("openSettings")) {
+    base::DictValue ov;
+    ov.Set("type", "settings");
+    ShowOverlayState(std::move(ov));
+    return true;
+  }
+  if (hit("openShortcutsHelp")) {
+    base::DictValue ov;
+    ov.Set("type", "shortcuts");
+    ShowOverlayState(std::move(ov));
+    return true;
+  }
+  // Cmd+D -> Bookmark current page to active Space
+  if (ev.cmd && !ev.opt && !ev.ctrl && !ev.shift && ev.key_token == "D") {
+    BookmarkFocusedPage();
+    return true;
+  }
+  // Cmd+1..9 -> Space Favorites
+  if (ev.cmd && !ev.opt && !ev.ctrl && !ev.shift && ev.key_token.size() == 1 &&
+      ev.key_token[0] >= '1' && ev.key_token[0] <= '9') {
+    OpenFavoriteByIndex(static_cast<size_t>(ev.key_token[0] - '1'));
+    return true;
+  }
+
+  return false;
+}
+
+std::optional<bool> VelvyBrowserHost::OverrideReservedCommand(
+    int command_id) const {
+  if (shortcut_recording_) {
+    return false;
+  }
   if (command_id == IDC_CYCLE_TO_NEXT_TAB ||
       command_id == IDC_CYCLE_TO_PREV_TAB ||
       command_id == IDC_SELECT_NEXT_TAB ||
       command_id == IDC_SELECT_PREVIOUS_TAB) {
     return true;
   }
-
-  // In IDE Mode (`code-server`), never let Chrome reserve editor shortcuts so
-  // Cmd+W, Cmd+P, Cmd+F, Cmd+., Cmd+R, Cmd+L, Cmd+T reach the editor first!
   if (IsIdeModeActive()) {
     switch (command_id) {
       case IDC_CLOSE_TAB:
@@ -1281,12 +2113,67 @@ std::optional<bool> VelvyBrowserHost::OverrideReservedCommand(
       case IDC_RELOAD_BYPASSING_CACHE:
       case IDC_STOP:
       case IDC_BOOKMARK_THIS_TAB:
+      case IDC_BOOKMARK_ALL_TABS:
         return false;
       default:
         break;
     }
   }
+  // Ensure macOS Fullscreen never disables Velvy's core browser shortcuts
+  // (Chrome disables reserved commands when toolbar is hidden in fullscreen).
+  if (browser_view_ && browser_view_->IsFullscreen() &&
+      CanHandleChromeCommand(command_id)) {
+    return true;
+  }
   return std::nullopt;
+}
+
+bool VelvyBrowserHost::CanHandleChromeCommand(int command_id) const {
+  switch (command_id) {
+    case IDC_CYCLE_TO_NEXT_TAB:
+    case IDC_CYCLE_TO_PREV_TAB:
+    case IDC_SELECT_NEXT_TAB:
+    case IDC_SELECT_PREVIOUS_TAB:
+    case IDC_NEW_TAB:
+    case IDC_NEW_TAB_TO_RIGHT:
+    case IDC_FOCUS_LOCATION:
+    case IDC_CLOSE_TAB:
+    case IDC_RESTORE_TAB:
+    case IDC_FIND:
+    case IDC_FOCUS_SEARCH:
+    case IDC_OPTIONS:
+    case IDC_WEB_APP_SETTINGS:
+    case IDC_SHOW_HISTORY:
+    case IDC_STOP:
+    case IDC_RELOAD:
+    case IDC_RELOAD_BYPASSING_CACHE:
+    case IDC_BOOKMARK_THIS_TAB:
+    case IDC_BOOKMARK_ALL_TABS:
+    case IDC_PRINT:
+    case IDC_ZOOM_PLUS:
+    case IDC_ZOOM_MINUS:
+    case IDC_ZOOM_NORMAL:
+    case IDC_DEV_TOOLS:
+    case IDC_DEV_TOOLS_TOGGLE:
+    case IDC_DEV_TOOLS_CONSOLE:
+    case IDC_DEV_TOOLS_INSPECT:
+    case IDC_SELECT_TAB_0:
+    case IDC_SELECT_TAB_1:
+    case IDC_SELECT_TAB_2:
+    case IDC_SELECT_TAB_3:
+    case IDC_SELECT_TAB_4:
+    case IDC_SELECT_TAB_5:
+    case IDC_SELECT_TAB_6:
+    case IDC_SELECT_TAB_7:
+    case IDC_SELECT_LAST_TAB:
+    case IDC_BACK:
+    case IDC_FORWARD:
+    case IDC_WINDOW_MUTE_SITE:
+    case IDC_HELP_PAGE_VIA_MENU:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
@@ -1297,7 +2184,6 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
   const bool ide_mode = IsIdeModeActive();
 
   switch (command_id) {
-    // Ctrl+Tab / Ctrl+Shift+Tab -> Awake-Only Space Page Switcher
     case IDC_CYCLE_TO_NEXT_TAB:
     case IDC_SELECT_NEXT_TAB:
       OpenTabSwitcher(/*reverse=*/false);
@@ -1307,71 +2193,33 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       OpenTabSwitcher(/*reverse=*/true);
       return true;
 
-    // Cmd+T -> Velvy Command Bar (new tab)
-    case IDC_NEW_TAB: {
+    case IDC_NEW_TAB:
+    case IDC_NEW_TAB_TO_RIGHT:
       if (ide_mode) return true;
-      base::DictValue ov;
-      ov.Set("type", "command-bar");
-      ov.Set("initialQuery", "");
-      ov.Set("target", "new-tab");
-      ShowOverlayState(std::move(ov));
+      OpenCommandBar("new-tab");
       return true;
-    }
 
-    // Cmd+L -> Velvy Command Bar (current tab)
-    case IDC_FOCUS_LOCATION: {
+    case IDC_FOCUS_LOCATION:
       if (ide_mode) return true;
-      base::DictValue ov;
-      ov.Set("type", "command-bar");
-      const TabRecord* focused = GetFocusedTab();
-      ov.Set("initialQuery", focused ? focused->url : "");
-      ov.Set("target", "current-tab");
-      ShowOverlayState(std::move(ov));
+      OpenCommandBar("current-tab");
       return true;
-    }
 
-    // Cmd+W -> Close focused pane/tab (returns to Welcome screen on last tab!)
-    case IDC_CLOSE_TAB: {
+    case IDC_CLOSE_TAB:
       if (ide_mode) return true;
-      if (overlay_state_.has_value()) {
-        DismissOverlay();
-        return true;
-      }
-      if (glance_active_) {
-        CloseGlance();
-        return true;
-      }
-      const std::string& sp = active_space_id_;
-      if (!space_split_right_tab_id_[sp].empty()) {
-        CloseSplitView(space_focused_pane_[sp] == "right" ? "right" : "left");
-        return true;
-      }
-      if (!space_active_tab_id_[sp].empty()) {
-        CloseTabById(space_active_tab_id_[sp]);
-      }
+      CloseFocusedTabOrPane();
       return true;
-    }
 
-    // Cmd+Shift+T -> Reopen Closed Tab
     case IDC_RESTORE_TAB:
       ReopenClosedTab(active_space_id_);
       return true;
 
-    // Cmd+F (normal) / Cmd+Opt+F (universal/IDE) -> Velvy Find overlay
     case IDC_FIND:
       if (ide_mode) return true;
       [[fallthrough]];
-    case IDC_FOCUS_SEARCH: {
-      base::DictValue ov;
-      ov.Set("type", "find");
-      ov.Set("query", "");
-      ov.Set("activeMatchOrdinal", 0);
-      ov.Set("matches", 0);
-      ShowOverlayState(std::move(ov));
+    case IDC_FOCUS_SEARCH:
+      OpenFindBar();
       return true;
-    }
 
-    // Cmd+, -> Velvy Settings
     case IDC_OPTIONS:
     case IDC_WEB_APP_SETTINGS: {
       base::DictValue ov;
@@ -1380,7 +2228,6 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
     }
 
-    // Cmd+Y -> Velvy Browsing History
     case IDC_SHOW_HISTORY: {
       base::DictValue ov;
       ov.Set("type", "history");
@@ -1388,105 +2235,77 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
     }
 
-    // Cmd+. on macOS maps to IDC_STOP -> Velvy Toggle Sidebar in Normal Mode!
-    case IDC_STOP: {
-      if (ide_mode) return true;
-      auto* store = VelvyConfigStore::GetInstance();
-      bool collapsed =
-          store->config().FindBool("sidebarCollapsed").value_or(false);
-      store->mutable_config().Set("sidebarCollapsed", !collapsed);
-      store->Save();
-      sidebar_peeking_ = false;
-      LayoutBrowserView();
-      ScheduleSnapshotBroadcast();
+    case IDC_HELP_PAGE_VIA_MENU: {
+      base::DictValue ov;
+      ov.Set("type", "shortcuts");
+      ShowOverlayState(std::move(ov));
       return true;
     }
 
-    // Cmd+R / Cmd+Shift+R -> Reload focused tab
+    case IDC_STOP:
+      if (ide_mode) return true;
+      ToggleSidebar();
+      return true;
+
     case IDC_RELOAD:
-    case IDC_RELOAD_BYPASSING_CACHE: {
+    case IDC_RELOAD_BYPASSING_CACHE:
       if (ide_mode) return true;
+      ReloadFocusedTab(command_id == IDC_RELOAD_BYPASSING_CACHE);
+      return true;
+
+    case IDC_BOOKMARK_THIS_TAB:
+      if (ide_mode) return true;
+      BookmarkFocusedPage();
+      return true;
+
+    case IDC_BOOKMARK_ALL_TABS:
+      if (ide_mode) return true;
+      ToggleSplitView();
+      return true;
+
+    case IDC_BACK:
+      if (auto* wc = GetFocusedTabWebContents();
+          wc && wc->GetController().CanGoBack()) {
+        wc->GetController().GoBack();
+      }
+      return true;
+
+    case IDC_FORWARD:
+      if (auto* wc = GetFocusedTabWebContents();
+          wc && wc->GetController().CanGoForward()) {
+        wc->GetController().GoForward();
+      }
+      return true;
+
+    case IDC_WINDOW_MUTE_SITE:
       if (auto* wc = GetFocusedTabWebContents()) {
-        wc->GetController().Reload(
-            command_id == IDC_RELOAD_BYPASSING_CACHE
-                ? content::ReloadType::BYPASSING_CACHE
-                : content::ReloadType::NORMAL,
-            true);
+        wc->SetAudioMuted(!wc->IsAudioMuted());
+        ScheduleSnapshotBroadcast();
       }
       return true;
-    }
 
-    // Cmd+D -> Save focused page to active Space bookmarks
-    case IDC_BOOKMARK_THIS_TAB: {
-      if (ide_mode) return true;
-      if (is_private_window_) return true;
-      if (const TabRecord* focused = GetFocusedTab();
-          focused && !focused->url.empty()) {
-        auto* store = VelvyConfigStore::GetInstance();
-        if (auto* sp = FindSpaceDict(store->mutable_config(), active_space_id_)) {
-          auto* bms = sp->FindList("bookmarks");
-          if (bms) {
-            bool exists = false;
-            for (const auto& item : *bms) {
-              if (item.is_dict() && item.GetDict().FindString("url") &&
-                  *item.GetDict().FindString("url") == focused->url) {
-                exists = true;
-                break;
-              }
-            }
-            if (!exists) {
-              base::DictValue b;
-              b.Set("id", VelvyConfigStore::GenerateId("bm"));
-              b.Set("title", !focused->custom_title.empty()
-                                 ? focused->custom_title
-                                 : (!focused->title.empty() ? focused->title
-                                                            : focused->url));
-              b.Set("url", focused->url);
-              if (!focused->favicon.empty()) b.Set("iconUrl", focused->favicon);
-              b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
-              bms->Insert(bms->begin(), base::Value(std::move(b)));
-              store->Save();
-              ScheduleSnapshotBroadcast();
-            }
-          }
-        }
-      }
-      return true;
-    }
-
-    // Cmd+P -> passthrough in IDE Mode (code-server Quick Open!)
     case IDC_PRINT:
       if (ide_mode) return true;
       return false;
 
-    // Zoom commands -> adjust focused tab & sync Velvy snapshot
     case IDC_ZOOM_PLUS:
-    case IDC_ZOOM_MINUS:
-    case IDC_ZOOM_NORMAL: {
-      if (auto* wc = GetFocusedTabWebContents()) {
-        if (auto* zc = zoom::ZoomController::FromWebContents(wc)) {
-          double cur = blink::ZoomLevelToZoomFactor(zc->GetZoomLevel());
-          double next = 1.0;
-          if (command_id == IDC_ZOOM_PLUS) next = std::min(3.0, cur + 0.1);
-          else if (command_id == IDC_ZOOM_MINUS) next = std::max(0.5, cur - 0.1);
-          zc->SetZoomLevel(blink::ZoomFactorToZoomLevel(next));
-          ScheduleSnapshotBroadcast();
-        }
-      }
+      AdjustFocusedTabZoom(+1);
       return true;
-    }
+    case IDC_ZOOM_MINUS:
+      AdjustFocusedTabZoom(-1);
+      return true;
+    case IDC_ZOOM_NORMAL:
+      AdjustFocusedTabZoom(0);
+      return true;
 
-    // Cmd+Opt+I -> DevTools on active tab
     case IDC_DEV_TOOLS:
     case IDC_DEV_TOOLS_TOGGLE:
     case IDC_DEV_TOOLS_CONSOLE:
-    case IDC_DEV_TOOLS_INSPECT: {
+    case IDC_DEV_TOOLS_INSPECT:
       DevToolsWindow::ToggleDevToolsWindow(browser_view_->browser(),
                                            DevToolsToggleAction::Toggle());
       return true;
-    }
 
-    // Cmd+1..9 -> jump to Favorite or open tab in active Space
     case IDC_SELECT_TAB_0:
     case IDC_SELECT_TAB_1:
     case IDC_SELECT_TAB_2:
@@ -1506,12 +2325,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
           size_t idx = (command_id == IDC_SELECT_LAST_TAB)
                            ? favs->size() - 1
                            : static_cast<size_t>(command_id - IDC_SELECT_TAB_0);
-          if (idx < favs->size() && (*favs)[idx].is_dict()) {
-            if (const std::string* fid = (*favs)[idx].GetDict().FindString("id")) {
-              OpenFavoriteItem(active_space_id_, *fid, /*in_split=*/false);
-              return true;
-            }
-          }
+          OpenFavoriteByIndex(idx);
         }
       }
       return true;
@@ -1523,7 +2337,8 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
 }
 
 content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
-    const input::NativeWebKeyboardEvent& event) {
+    const input::NativeWebKeyboardEvent& event,
+    bool from_shell_or_overlay) {
   if (shortcut_recording_) {
     return content::KeyboardEventProcessingResult::NOT_HANDLED;
   }
@@ -1540,13 +2355,9 @@ content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
   const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
   const int key = event.windows_key_code;
 
-  // Check if Tab Switcher HUD is currently open.
-  const bool switcher_open =
-      overlay_state_.has_value() &&
-      overlay_state_->FindString("type") &&
-      *overlay_state_->FindString("type") == "tab-switcher";
+  const bool switcher_open = IsTabSwitcherOpen();
 
-  // Fallback Ctrl keyUp (primary path on macOS is NSEventMaskFlagsChanged monitor).
+  // Fallback Ctrl keyUp (primary path on macOS is AppKit FlagsChanged monitor).
   if (is_key_up && key == ui::VKEY_CONTROL && switcher_open) {
     CommitTabSwitcher(std::nullopt, /*in_split=*/false);
     return content::KeyboardEventProcessingResult::HANDLED;
@@ -1556,160 +2367,43 @@ content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
     return content::KeyboardEventProcessingResult::NOT_HANDLED;
   }
 
-  // While Tab Switcher HUD is open, support ArrowDown/Up, Enter, Shift+Enter, Esc.
-  if (switcher_open) {
-    if (!meta && !alt && (key == ui::VKEY_DOWN || key == ui::VKEY_UP)) {
-      const auto* entries = overlay_state_->FindList("entries");
-      if (entries && !entries->empty()) {
-        int n = static_cast<int>(entries->size());
-        int cur = overlay_state_->FindInt("selectedIndex").value_or(0);
-        int next = (cur + (key == ui::VKEY_UP ? -1 : 1) + n) % n;
-        overlay_state_->Set("selectedIndex", next);
-        ScheduleSnapshotBroadcast();
-      }
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-    if (!meta && !alt && !ctrl && key == ui::VKEY_RETURN) {
-      CommitTabSwitcher(std::nullopt, /*in_split=*/shift);
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-    if (!meta && !alt && !ctrl && key == ui::VKEY_ESCAPE) {
-      DismissOverlay();
-      return content::KeyboardEventProcessingResult::HANDLED;
+  // Convert NativeWebKeyboardEvent into NativeKeyEventInfo so synthetic CDP /
+  // non-AppKit keyboard events share the exact same shortcut engine!
+  NativeKeyEventInfo info;
+  info.is_repeat = (mods & blink::WebInputEvent::kIsAutoRepeat) != 0;
+  info.cmd = meta;
+  info.ctrl = ctrl;
+  info.opt = alt;
+  info.shift = shift;
+  if (key >= ui::VKEY_A && key <= ui::VKEY_Z) {
+    info.key_token = std::string(1, static_cast<char>('A' + (key - ui::VKEY_A)));
+  } else if (key >= ui::VKEY_0 && key <= ui::VKEY_9) {
+    info.key_token = std::string(1, static_cast<char>('0' + (key - ui::VKEY_0)));
+  } else {
+    switch (key) {
+      case ui::VKEY_TAB: info.key_token = "Tab"; break;
+      case ui::VKEY_RETURN: info.key_token = "Enter"; break;
+      case ui::VKEY_ESCAPE: info.key_token = "Escape"; break;
+      case ui::VKEY_LEFT: info.key_token = "ArrowLeft"; break;
+      case ui::VKEY_RIGHT: info.key_token = "ArrowRight"; break;
+      case ui::VKEY_UP: info.key_token = "ArrowUp"; break;
+      case ui::VKEY_DOWN: info.key_token = "ArrowDown"; break;
+      case ui::VKEY_OEM_PERIOD: info.key_token = "."; break;
+      case ui::VKEY_OEM_COMMA: info.key_token = ","; break;
+      case ui::VKEY_OEM_2: info.key_token = "/"; break;
+      case ui::VKEY_OEM_5: info.key_token = "\\"; break;
+      case ui::VKEY_OEM_4: info.key_token = "["; break;
+      case ui::VKEY_OEM_6: info.key_token = "]"; break;
+      case ui::VKEY_OEM_MINUS: info.key_token = "-"; break;
+      case ui::VKEY_OEM_PLUS: info.key_token = "="; break;
+      default: break;
     }
   }
 
-  // Ctrl+Tab / Ctrl+Shift+Tab -> Awake-only Space Page Switcher (universal!)
-  if (ctrl && !meta && !alt && key == ui::VKEY_TAB) {
-    OpenTabSwitcher(shift);
+  if (!info.key_token.empty() &&
+      HandleNativeKeyEvent(info, from_shell_or_overlay)) {
     return content::KeyboardEventProcessingResult::HANDLED;
   }
-
-  // Escape dismisses Glance / Overlay
-  if (!meta && !ctrl && !alt && key == ui::VKEY_ESCAPE) {
-    if (overlay_state_.has_value()) {
-      DismissOverlay();
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-    if (glance_active_) {
-      CloseGlance();
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-  }
-
-  const bool ide_mode = IsIdeModeActive();
-
-  // Cmd+, -> Settings (universal)
-  if (meta && !alt && !ctrl && !shift && key == ui::VKEY_OEM_COMMA) {
-    base::DictValue ov;
-    ov.Set("type", "settings");
-    ShowOverlayState(std::move(ov));
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+. (normal) or Cmd+Opt+. (IDE mode) -> Toggle Sidebar
-  if (meta && !ctrl && !shift && key == ui::VKEY_OEM_PERIOD &&
-      ((!ide_mode && !alt) || (ide_mode && alt))) {
-    auto* store = VelvyConfigStore::GetInstance();
-    bool collapsed = store->config().FindBool("sidebarCollapsed").value_or(false);
-    store->mutable_config().Set("sidebarCollapsed", !collapsed);
-    store->Save();
-    sidebar_peeking_ = false;
-    LayoutBrowserView();
-    ScheduleSnapshotBroadcast();
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+T / Cmd+L (normal) or Cmd+Opt+T / Cmd+Opt+L (IDE mode) -> Command Bar
-  if (meta && !ctrl && !shift && (key == ui::VKEY_T || key == ui::VKEY_L) &&
-      ((!ide_mode && !alt) || (ide_mode && alt))) {
-    base::DictValue ov;
-    ov.Set("type", "command-bar");
-    std::string initial;
-    if (key == ui::VKEY_L) {
-      if (const TabRecord* t = GetFocusedTab()) initial = t->url;
-    }
-    ov.Set("initialQuery", initial);
-    ov.Set("target", key == ui::VKEY_L ? "current-tab" : "new-tab");
-    ShowOverlayState(std::move(ov));
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+W (normal) or Cmd+Opt+W (IDE mode) -> Close Tab
-  if (meta && !ctrl && !shift && key == ui::VKEY_W &&
-      ((!ide_mode && !alt) || (ide_mode && alt))) {
-    const std::string& sp = active_space_id_;
-    if (!space_split_right_tab_id_[sp].empty()) {
-      CloseSplitView(space_focused_pane_[sp] == "right" ? "right" : "left");
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-    if (!space_active_tab_id_[sp].empty()) {
-      CloseTabById(space_active_tab_id_[sp]);
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-  }
-
-  // Cmd+R (normal) or Cmd+Opt+R (IDE mode) -> Reload
-  if (meta && !ctrl && key == ui::VKEY_R &&
-      ((!ide_mode && !alt) || (ide_mode && alt))) {
-    if (auto* wc = GetFocusedTabWebContents()) {
-      wc->GetController().Reload(shift ? content::ReloadType::BYPASSING_CACHE
-                                       : content::ReloadType::NORMAL,
-                                 true);
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-  }
-
-  // Cmd+F (normal) or Cmd+Opt+F (IDE mode) -> Find in Page
-  if (meta && !ctrl && !shift && key == ui::VKEY_F &&
-      ((!ide_mode && !alt) || (ide_mode && alt))) {
-    base::DictValue ov;
-    ov.Set("type", "find");
-    ov.Set("query", "");
-    ov.Set("activeMatchOrdinal", 0);
-    ov.Set("matches", 0);
-    ShowOverlayState(std::move(ov));
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+Y -> Browsing History
-  if (meta && !ctrl && !alt && !shift && key == ui::VKEY_Y) {
-    base::DictValue ov;
-    ov.Set("type", "history");
-    ShowOverlayState(std::move(ov));
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+Shift+\ -> Password Autofill Menu
-  if (meta && shift && !ctrl && !alt && key == ui::VKEY_OEM_5) {
-    ShowPasswordMenu();
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+Opt+I -> Toggle DevTools
-  if (meta && alt && !ctrl && !shift && key == ui::VKEY_I) {
-    DevToolsWindow::ToggleDevToolsWindow(browser_view_->browser(),
-                                         DevToolsToggleAction::Toggle());
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+Opt+E -> Extensions modal
-  if (meta && alt && !ctrl && !shift && key == ui::VKEY_E) {
-    base::DictValue ov;
-    ov.Set("type", "extensions");
-    ShowOverlayState(std::move(ov));
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  // Cmd+Opt+A -> Toggle IDE Mode on focused tab
-  if (meta && alt && !ctrl && !shift && key == ui::VKEY_A) {
-    if (TabRecord* t = GetFocusedTab()) {
-      t->app_mode = !t->app_mode;
-      ScheduleSnapshotBroadcast();
-      return content::KeyboardEventProcessingResult::HANDLED;
-    }
-  }
-
   return content::KeyboardEventProcessingResult::NOT_HANDLED;
 }
 
@@ -1799,6 +2493,7 @@ void VelvyBrowserHost::OnTabStripModelChanged(
     }
   } else if (change.type() == TabStripModelChange::kRemoved) {
     for (const auto& removed : change.GetRemove()->contents) {
+      placeholder_tabs_.erase(removed.contents);
       if (split_right_web_view_ &&
           split_right_web_view_->GetWebContents() == removed.contents) {
         split_right_web_view_->SetWebContents(nullptr);
@@ -1829,12 +2524,119 @@ void VelvyBrowserHost::OnTabStripModelChanged(
   ScheduleSnapshotBroadcast();
 }
 
+void VelvyBrowserHost::CleanupPlaceholderTabs() {
+  if (!browser_view_ || !browser_view_->browser()) return;
+  TabStripModel* tsm = browser_view_->browser()->GetTabStripModel();
+  if (!tsm || tsm->count() <= 1) return;
+
+  // Close tracked startup/keep-alive placeholders and any stray `chrome://newtab`
+  // once real Velvy tabs exist so they never waste ~80MB RAM or hijack Layer 2!
+  for (int i = tsm->count() - 1; i >= 0 && tsm->count() > 1; --i) {
+    content::WebContents* wc = tsm->GetWebContentsAt(i);
+    if (!wc || FindTabByWebContents(wc)) continue;
+    const std::string visible = wc->GetVisibleURL().spec();
+    const bool is_ntp =
+        base::StartsWith(visible, "chrome://newtab",
+                         base::CompareCase::INSENSITIVE_ASCII) ||
+        base::StartsWith(visible, "chrome://new-tab-page",
+                         base::CompareCase::INSENSITIVE_ASCII);
+    if (placeholder_tabs_.count(wc) || is_ntp) {
+      placeholder_tabs_.erase(wc);
+      tsm->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
+    }
+  }
+}
+
+void VelvyBrowserHost::SetObservedFindHelper(
+    find_in_page::FindTabHelper* helper) {
+  if (observed_find_helper_ == helper) return;
+  if (observed_find_helper_) {
+    observed_find_helper_->RemoveObserver(this);
+    observed_find_helper_ = nullptr;
+  }
+  if (helper) {
+    observed_find_helper_ = helper;
+    observed_find_helper_->AddObserver(this);
+  }
+}
+
+void VelvyBrowserHost::OnFindResultAvailable(content::WebContents* wc) {
+  if (!overlay_state_.has_value()) return;
+  const std::string* type = overlay_state_->FindString("type");
+  if (!type || *type != "find") return;
+  auto* finder = find_in_page::FindTabHelper::FromWebContents(wc);
+  if (!finder) return;
+  const auto& res = finder->find_result();
+  const int matches = std::max(0, res.number_of_matches());
+  const int ordinal = matches > 0 ? std::max(0, res.active_match_ordinal()) : 0;
+  overlay_state_->Set("matches", matches);
+  overlay_state_->Set("activeMatchOrdinal", ordinal);
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnFindEmptyText(content::WebContents* wc) {
+  if (!overlay_state_.has_value()) return;
+  const std::string* type = overlay_state_->FindString("type");
+  if (!type || *type != "find") return;
+  overlay_state_->Set("matches", 0);
+  overlay_state_->Set("activeMatchOrdinal", 0);
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnFindTabHelperDestroyed(
+    find_in_page::FindTabHelper* helper) {
+  if (observed_find_helper_ == helper) {
+    observed_find_helper_ = nullptr;
+  }
+}
+
 void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
                                         bool activate) {
   if (!wc || FindTabByWebContents(wc)) return;
 
-  const std::string url = wc->GetVisibleURL().spec();
-  if (IsPlaceholderNewTabUrl(url)) {
+  // Ignore internal keep-alive `about:blank` placeholders created by SleepTab /
+  // CloseTabById so closing the last tab reveals WelcomeCanvas.
+  if (inserting_placeholder_tab_ || placeholder_tabs_.count(wc)) {
+    placeholder_tabs_.insert(wc);
+    LayoutBrowserView();
+    return;
+  }
+
+  std::string url = wc->GetVisibleURL().spec();
+  if (url.empty() || url == "about:blank") {
+    if (auto* pending = wc->GetController().GetPendingEntry();
+        pending && pending->GetURL().is_valid()) {
+      const std::string pending_url = pending->GetURL().spec();
+      if (!pending_url.empty()) {
+        url = pending_url;
+      }
+    }
+  }
+
+  const bool is_ntp =
+      base::StartsWith(url, "chrome://newtab",
+                       base::CompareCase::INSENSITIVE_ASCII) ||
+      base::StartsWith(url, "chrome://new-tab-page",
+                       base::CompareCase::INSENSITIVE_ASCII);
+
+  // Skip stock Chrome NTP and the empty initial startup tab (when no opener
+  // exists and no tabs exist yet), but ALWAYS adopt web-initiated `target="_blank"`
+  // / `window.open()` tabs even while their initial URL is briefly empty!
+  const bool is_startup_blank =
+      IsPlaceholderNewTabUrl(url) && !wc->HasOpener() && tabs_.empty();
+  if (is_ntp || is_startup_blank) {
+    placeholder_tabs_.insert(wc);
+    if (GetActiveTabWebContents() != nullptr) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](base::WeakPtr<VelvyBrowserHost> self) {
+                if (!self) return;
+                self->CleanupPlaceholderTabs();
+                self->SyncActiveWebContentsToTabStrip();
+              },
+              weak_factory_.GetWeakPtr()));
+    }
     LayoutBrowserView();
     return;
   }
@@ -1845,7 +2647,7 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
   rec->kind = "today";
   rec->url = url;
   rec->title = base::UTF16ToUTF8(wc->GetTitle());
-  if (rec->title.empty()) rec->title = url;
+  if (rec->title.empty()) rec->title = url.empty() ? "Loading…" : url;
   rec->app_mode = MatchesAppModePattern(url);
   rec->last_activated_at = base::TimeTicks::Now();
   rec->web_contents = wc;
@@ -2204,6 +3006,12 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     space_active_tab_id_[active_space_id_] = rec->id;
     space_focused_pane_[active_space_id_] = "left";
     SyncActiveWebContentsToTabStrip();
+    CleanupPlaceholderTabs();
+    if (!overlay_state_.has_value()) {
+      wc->Focus();
+    }
+  } else {
+    CleanupPlaceholderTabs();
   }
   SchedulePersistSession();
   ScheduleSnapshotBroadcast();
@@ -2223,6 +3031,9 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
       space_active_tab_id_[tab.space_id] = tab.id;
       space_focused_pane_[tab.space_id] = "left";
       SyncActiveWebContentsToTabStrip();
+      if (!overlay_state_.has_value()) {
+        tab.web_contents->Focus();
+      }
       ScheduleSnapshotBroadcast();
     }
     return;
@@ -2243,6 +3054,12 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
     space_active_tab_id_[tab.space_id] = tab.id;
     space_focused_pane_[tab.space_id] = "left";
     SyncActiveWebContentsToTabStrip();
+    CleanupPlaceholderTabs();
+    if (!overlay_state_.has_value()) {
+      wc->Focus();
+    }
+  } else {
+    CleanupPlaceholderTabs();
   }
   ScheduleSnapshotBroadcast();
 }
@@ -2268,8 +3085,11 @@ void VelvyBrowserHost::SleepTab(const std::string& tab_id) {
     int idx = tsm->GetIndexOfWebContents(wc);
     if (idx != TabStripModel::kNoTab) {
       if (tsm->count() == 1) {
-        chrome::AddAndReturnTabAt(browser_view_->browser(),
-                                  GURL("about:blank"), -1, false);
+        inserting_placeholder_tab_ = true;
+        content::WebContents* ph = chrome::AddAndReturnTabAt(
+            browser_view_->browser(), GURL("about:blank"), -1, false);
+        inserting_placeholder_tab_ = false;
+        if (ph) placeholder_tabs_.insert(ph);
         idx = tsm->GetIndexOfWebContents(wc);
       }
       if (idx != TabStripModel::kNoTab) {
@@ -2278,6 +3098,16 @@ void VelvyBrowserHost::SleepTab(const std::string& tab_id) {
     }
   }
   SyncActiveWebContentsToTabStrip();
+  if (!overlay_state_.has_value()) {
+    if (auto* next_wc = GetFocusedTabWebContents()) {
+      next_wc->Focus();
+    } else if (shell_web_view_) {
+      shell_web_view_->RequestFocus();
+      if (shell_web_view_->GetWebContents()) {
+        shell_web_view_->GetWebContents()->Focus();
+      }
+    }
+  }
   ScheduleSnapshotBroadcast();
 }
 
@@ -2326,8 +3156,11 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
       // Keep 1 silent `about:blank` placeholder tab in TabStripModel so closing
       // the last Velvy tab reveals WelcomeCanvas instead of closing the window!
       if (tsm->count() == 1) {
-        chrome::AddAndReturnTabAt(browser_view_->browser(),
-                                  GURL("about:blank"), -1, false);
+        inserting_placeholder_tab_ = true;
+        content::WebContents* ph = chrome::AddAndReturnTabAt(
+            browser_view_->browser(), GURL("about:blank"), -1, false);
+        inserting_placeholder_tab_ = false;
+        if (ph) placeholder_tabs_.insert(ph);
         idx = tsm->GetIndexOfWebContents(wc);
       }
       if (idx != TabStripModel::kNoTab) {
@@ -2336,6 +3169,16 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
     }
   }
   SyncActiveWebContentsToTabStrip();
+  if (!overlay_state_.has_value()) {
+    if (auto* next_wc = GetFocusedTabWebContents()) {
+      next_wc->Focus();
+    } else if (shell_web_view_) {
+      shell_web_view_->RequestFocus();
+      if (shell_web_view_->GetWebContents()) {
+        shell_web_view_->GetWebContents()->Focus();
+      }
+    }
+  }
   SchedulePersistSession();
   ScheduleSnapshotBroadcast();
 }
@@ -2410,6 +3253,16 @@ void VelvyBrowserHost::CloseSplitView(const std::string& pane) {
     space_active_tab_id_[sp] = right_id;
   }
   SyncActiveWebContentsToTabStrip();
+  if (!overlay_state_.has_value()) {
+    if (auto* next_wc = GetFocusedTabWebContents()) {
+      next_wc->Focus();
+    } else if (shell_web_view_) {
+      shell_web_view_->RequestFocus();
+      if (shell_web_view_->GetWebContents()) {
+        shell_web_view_->GetWebContents()->Focus();
+      }
+    }
+  }
   SchedulePersistSession();
   ScheduleSnapshotBroadcast();
 }
@@ -2426,6 +3279,16 @@ void VelvyBrowserHost::SwapSplitPanes() {
   space_focused_pane_[sp] =
       (space_focused_pane_[sp] == "right") ? "left" : "right";
   SyncActiveWebContentsToTabStrip();
+  if (!overlay_state_.has_value()) {
+    if (auto* next_wc = GetFocusedTabWebContents()) {
+      next_wc->Focus();
+    } else if (shell_web_view_) {
+      shell_web_view_->RequestFocus();
+      if (shell_web_view_->GetWebContents()) {
+        shell_web_view_->GetWebContents()->Focus();
+      }
+    }
+  }
   SchedulePersistSession();
   ScheduleSnapshotBroadcast();
 }
@@ -4378,7 +5241,17 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       store->mutable_config().Set("activeSpaceId", active_space_id_);
       store->Save();
       SyncActiveWebContentsToTabStrip();
-      ScheduleSnapshotBroadcast();
+      if (!overlay_state_.has_value()) {
+        if (auto* wc = GetFocusedTabWebContents()) {
+          wc->Focus();
+        } else if (shell_web_view_) {
+          shell_web_view_->RequestFocus();
+          if (shell_web_view_->GetWebContents()) {
+            shell_web_view_->GetWebContents()->Focus();
+          }
+        }
+      }
+      BroadcastSnapshotNow();
     }
     reply_ok();
     return;
@@ -5456,12 +6329,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   // ---- Sidebar & Resize ----
   if (channel == "velvy:toggle-sidebar") {
-    bool cur = store->config().FindBool("sidebarCollapsed").value_or(false);
-    store->mutable_config().Set("sidebarCollapsed", !cur);
-    store->Save();
-    sidebar_peeking_ = false;
-    LayoutBrowserView();
-    ScheduleSnapshotBroadcast();
+    ToggleSidebar();
     reply_ok();
     return;
   }
@@ -5483,9 +6351,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:set-sidebar-peek" && !args.empty() &&
       args[0].is_bool()) {
-    sidebar_peeking_ = args[0].GetBool();
-    LayoutBrowserView();
-    ScheduleSnapshotBroadcast();
+    SetSidebarPeek(args[0].GetBool());
     reply_ok();
     return;
   }
@@ -5518,7 +6384,13 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   // ---- Overlay & Tab Switcher ----
   if (channel == "velvy:show-overlay") {
     if (!args.empty() && args[0].is_dict()) {
-      ShowOverlayState(args[0].GetDict().Clone());
+      base::DictValue ov = args[0].GetDict().Clone();
+      if (const std::string* t = ov.FindString("type");
+          t && (*t == "command-bar" || *t == "find") &&
+          !ov.FindInt("openNonce").has_value()) {
+        ov.Set("openNonce", static_cast<int>(++overlay_open_nonce_));
+      }
+      ShowOverlayState(std::move(ov));
     } else {
       DismissOverlay();
     }
@@ -5618,14 +6490,32 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   // ---- Find in Page ----
   if (channel == "velvy:find-in-page" && !args.empty() && args[0].is_string()) {
+    const std::string query = args[0].GetString();
+    if (overlay_state_.has_value() && overlay_state_->FindString("type") &&
+        *overlay_state_->FindString("type") == "find") {
+      overlay_state_->Set("query", query);
+    }
     if (auto* wc = GetFocusedTabWebContents()) {
       if (auto* finder = find_in_page::FindTabHelper::FromWebContents(wc)) {
-        bool forward =
-            (args.size() >= 2 && args[1].is_bool()) ? args[1].GetBool() : true;
-        bool find_next =
-            (args.size() >= 3 && args[2].is_bool()) ? args[2].GetBool() : false;
-        finder->StartFinding(base::UTF8ToUTF16(args[0].GetString()), forward,
-                             false, find_next, false);
+        if (query.empty()) {
+          finder->StopFinding(find_in_page::SelectionAction::kClear);
+          if (overlay_state_.has_value() &&
+              overlay_state_->FindString("type") &&
+              *overlay_state_->FindString("type") == "find") {
+            overlay_state_->Set("activeMatchOrdinal", 0);
+            overlay_state_->Set("matches", 0);
+            ScheduleSnapshotBroadcast();
+          }
+        } else {
+          SetObservedFindHelper(finder);
+          bool forward =
+              (args.size() >= 2 && args[1].is_bool()) ? args[1].GetBool() : true;
+          bool find_next =
+              (args.size() >= 3 && args[2].is_bool()) ? args[2].GetBool() : false;
+          finder->StartFinding(base::UTF8ToUTF16(query), forward, false,
+                               /*find_match=*/true, false);
+          (void)find_next;
+        }
       }
     }
     reply_ok();
@@ -5637,6 +6527,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         finder->StopFinding(find_in_page::SelectionAction::kClear);
       }
     }
+    SetObservedFindHelper(nullptr);
     DismissOverlay();
     reply_ok();
     return;
@@ -6152,6 +7043,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     auto& cfg = store->mutable_config();
     bool theme_changed = false;
     bool bezel_changed = false;
+    bool peek_changed = false;
     bool scrollbars_changed = false;
     bool dns_changed = false;
     for (auto [k, v] : patch) {
@@ -6161,6 +7053,9 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
           k == "sidebarWidth" || k == "sidebarCollapsed") {
         bezel_changed = true;
       }
+      if (k == "sidebarCollapsed" || k == "hoverPeekEnabled") {
+        peek_changed = true;
+      }
       if (k == "showScrollbars") scrollbars_changed = true;
       if (k == "secureDns") dns_changed = true;
       if (k == "appIcon" && v.is_string()) {
@@ -6169,8 +7064,21 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     }
     store->Save();
     if (theme_changed) ApplyThemeAndWindowAppearance();
-    if (bezel_changed) LayoutBrowserView();
-    if (scrollbars_changed) ApplyScrollbarsToAllTabs();
+    if (peek_changed) {
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        h->SyncHoverPeekWatcher();
+      }
+    }
+    if (bezel_changed) {
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        h->LayoutBrowserView();
+      }
+    }
+    if (scrollbars_changed) {
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        h->ApplyScrollbarsToAllTabs();
+      }
+    }
     if (dns_changed) secure_dns_error_ = store->ApplySecureDnsToLocalState();
     BroadcastAllHosts();
     reply_ok();

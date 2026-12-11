@@ -138,6 +138,48 @@ void CancelActiveNativeContextMenu();
 void StartControlReleaseMonitor(base::OnceClosure on_release);
 void StopControlReleaseMonitor();
 
+// Normalized macOS AppKit keyboard / modifier event captured by the per-window
+// local NSEvent monitor before Chrome's NSMenu or CommandDispatcher runs.
+struct NativeKeyEventInfo {
+  bool is_flags_changed = false;
+  bool is_repeat = false;
+  bool cmd = false;
+  bool ctrl = false;
+  bool opt = false;
+  bool shift = false;
+  uint16_t key_code = 0;
+  // Canonical key token matching `src/shared/shortcuts.ts` (e.g. "T", "L",
+  // "W", ".", ",", "/", "\\", "[", "]", "-", "=", "0".."9", "Tab", "Escape",
+  // "Enter", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "F1".."F12").
+  std::string key_token;
+};
+
+// Installs a window-scoped macOS `NSEvent` local monitor (KeyDown + FlagsChanged)
+// for `window`. If `handler` returns true, the event is consumed (returns nil)
+// so Chrome's NSMenu / CommandDispatcher never runs stock accelerators.
+// Returns a non-zero monitor ID that MUST be released via `RemoveWindowKeyMonitor`.
+uint64_t InstallWindowKeyMonitor(
+    gfx::NativeWindow window,
+    base::RepeatingCallback<bool(const NativeKeyEventInfo&)> handler);
+void RemoveWindowKeyMonitor(uint64_t monitor_id);
+
+// Snapshot of the current mouse pointer position relative to `window`'s content
+// view (top-left origin in logical pt) for Hover-to-Peek Sidebar detection.
+struct WindowCursorState {
+  bool valid = false;
+  bool visible = false;
+  bool miniaturized = false;
+  bool is_key = false;
+  bool context_menu_open = false;
+  double cursor_x = -1.0;
+  double cursor_y = -1.0;
+  double width = 0.0;
+  double height = 0.0;
+};
+
+WindowCursorState GetWindowCursorState(gfx::NativeWindow window);
+bool IsNativeContextMenuOpen();
+
 }  // namespace velvy
 
 #endif  // VELVY_HOST_VELVY_MAC_UTILS_H_

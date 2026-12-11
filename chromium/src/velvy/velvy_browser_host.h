@@ -17,6 +17,7 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "components/find_in_page/find_result_observer.h"
 #include "content/public/browser/certificate_request_result_type.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/login_delegate.h"
@@ -36,6 +37,10 @@ namespace content {
 class WebContents;
 }
 
+namespace find_in_page {
+class FindTabHelper;
+}
+
 namespace input {
 struct NativeWebKeyboardEvent;
 }
@@ -50,13 +55,15 @@ class WebView;
 
 namespace velvy {
 
+struct NativeKeyEventInfo;
 class VelvyWebUIHandler;
 
 // Owns Velvy's 3+1 Layer WebUI chrome (`shell_web_view_`, native tab
 // `multi_contents_view_` + optional `split_right_web_view_`, transparent
 // `overlay_web_view_`, floating `glance_web_view_`) attached to a Chromium
 // `BrowserView`.
-class VelvyBrowserHost : public TabStripModelObserver {
+class VelvyBrowserHost : public TabStripModelObserver,
+                         public find_in_page::FindResultObserver {
  public:
   static bool IsVelvyModeEnabled();
   static VelvyBrowserHost* FromUIWebContents(content::WebContents* contents);
@@ -78,7 +85,8 @@ class VelvyBrowserHost : public TabStripModelObserver {
   // Called by BrowserView::PreHandleKeyboardEvent() to route Velvy shortcuts
   // while respecting per-tab IDE Mode (`code-server`) passthrough.
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
-      const input::NativeWebKeyboardEvent& event);
+      const input::NativeWebKeyboardEvent& event,
+      bool from_shell_or_overlay = false);
 
   // Called by BrowserCommandController::IsReservedCommandOrKey() so macOS
   // shortcut recording & `code-server` IDE Mode passthrough work cleanly.
@@ -87,6 +95,7 @@ class VelvyBrowserHost : public TabStripModelObserver {
   // Called by BrowserCommandController::HandleCommandWithDisposition() to
   // intercept macOS NSMenu accelerators (`Ctrl+Tab`, `Cmd+T`, `Cmd+L`,
   // `Cmd+W`, `Cmd+F`, `Cmd+,`, `Cmd+.`, `Cmd+Y`, etc.) before stock Chrome.
+  bool CanHandleChromeCommand(int command_id) const;
   bool HandleChromeCommand(int command_id);
 
   // Returns true if automatic web-initiated new tabs/popups should be blocked
@@ -108,6 +117,11 @@ class VelvyBrowserHost : public TabStripModelObserver {
   void OnTabStripModelChanged(TabStripModel* tab_strip_model,
                               const TabStripModelChange& change,
                               const TabStripSelectionChange& selection) override;
+
+  // find_in_page::FindResultObserver:
+  void OnFindResultAvailable(content::WebContents* web_contents) override;
+  void OnFindEmptyText(content::WebContents* web_contents) override;
+  void OnFindTabHelperDestroyed(find_in_page::FindTabHelper* helper) override;
 
  private:
   class TabObserver;
@@ -187,8 +201,31 @@ class VelvyBrowserHost : public TabStripModelObserver {
   void BroadcastSnapshotNow();
   static void BroadcastAllHosts();
 
-  // Focus & Overlay helpers
+  // Focus, Shortcut, Hover-Peek & Overlay helpers
   bool IsIdeModeActive() const;
+  bool IsBlockingModalOpen() const;
+  bool IsTransientBarOpen() const;
+  bool IsTabSwitcherOpen() const;
+  bool IsShellOrOverlayFocused() const;
+  bool IsOverlayFocused() const;
+  bool HandleNativeKeyEvent(const NativeKeyEventInfo& event,
+                            bool force_shell_or_overlay = false);
+  std::string ResolveShortcutCombo(const std::string& action_id) const;
+  void OpenCommandBar(const std::string& target);
+  void OpenFindBar();
+  void ToggleSidebar();
+  void ToggleSplitView();
+  void CycleSpace(int delta);
+  void CloseFocusedTabOrPane();
+  void ReloadFocusedTab(bool bypass_cache);
+  void OpenFavoriteByIndex(size_t index);
+  void BookmarkFocusedPage();
+  void AdjustFocusedTabZoom(int direction);
+  void SetSidebarPeek(bool peeking);
+  void SyncHoverPeekWatcher();
+  void CheckHoverPeek();
+  void CleanupPlaceholderTabs();
+  void SetObservedFindHelper(find_in_page::FindTabHelper* helper);
   void ShowOverlayState(base::DictValue ov);
   void DismissOverlay();
   void EmitInlineRename(const std::string& target_type,
@@ -385,7 +422,15 @@ class VelvyBrowserHost : public TabStripModelObserver {
   bool snapshot_broadcast_scheduled_ = false;
   bool session_persist_scheduled_ = false;
 
-  // Timers (auto-sleep sweep + 30s concealed password clipboard clear)
+  // Timers & native macOS monitors (auto-sleep, hover-peek, concealed clipboard,
+  // per-window AppKit shortcut monitor, Find-in-Page match observer)
+  uint64_t native_key_monitor_id_ = 0;
+  base::RepeatingTimer hover_peek_timer_;
+  std::optional<base::TimeTicks> hover_leave_since_;
+  uint64_t overlay_open_nonce_ = 0;
+  raw_ptr<find_in_page::FindTabHelper> observed_find_helper_ = nullptr;
+  bool inserting_placeholder_tab_ = false;
+  std::set<raw_ptr<content::WebContents>> placeholder_tabs_;
   base::RepeatingTimer auto_sleep_timer_;
   base::OneShotTimer clipboard_clear_timer_;
   std::string last_copied_secret_;

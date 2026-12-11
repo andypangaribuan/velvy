@@ -1,5 +1,6 @@
 import type { BaseWindow, Rectangle, WebContentsView } from 'electron';
 import {
+  computeFindBarBounds,
   computeGlanceFrame,
   getWindowFrameInsets,
   GLANCE_INSET,
@@ -19,6 +20,7 @@ export interface LayoutState {
   sidebarOffset: number; // Animated current width: 0 .. sidebarWidth
   splitRatio: number; // 0.2 .. 0.8
   overlayVisible: boolean;
+  overlayType?: string | null;
   draggingResize: boolean;
   glanceView: WebContentsView | null;
   htmlFullScreenView: WebContentsView | null;
@@ -313,7 +315,11 @@ export class LayoutManager {
         this.lastZMode = 'overlay';
         this.win.contentView.addChildView(this.overlayView);
       }
-      this.setViewBounds(this.overlayView, fullRect);
+      const overlayRect =
+        state.overlayType === 'find' && !state.draggingResize
+          ? computeFindBarBounds(content)
+          : fullRect;
+      this.setViewBounds(this.overlayView, overlayRect);
       this.setViewVisible(this.overlayView, true);
     } else {
       this.setViewVisible(this.overlayView, false);

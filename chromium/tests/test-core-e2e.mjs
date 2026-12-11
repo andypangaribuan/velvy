@@ -625,6 +625,18 @@ try {
 
   const savedCfg = JSON.parse(fs.readFileSync(path.join(env.fakeHome, '.config', 'velvy', 'config.json'), 'utf8'));
   const persistedCount = savedCfg.sessionRestore?.tabs?.length ?? 0;
+  const chromePrefsPath = path.join(env.userDataDir, 'Default', 'Preferences');
+  const chromePrefs = fs.existsSync(chromePrefsPath)
+    ? JSON.parse(fs.readFileSync(chromePrefsPath, 'utf8'))
+    : {};
+  const chromePwDisabled =
+    chromePrefs.credentials_enable_service === false &&
+    chromePrefs.credentials_enable_autosignin === false;
+  record(
+    '19b. Chromium built-in Password Manager prefs disabled (Velvy Password Vault exclusive)',
+    chromePwDisabled,
+    `service=${chromePrefs.credentials_enable_service}, autosignin=${chromePrefs.credentials_enable_autosignin}`
+  );
 
   launched = launchVelvy({
     appBin: APP_BIN,

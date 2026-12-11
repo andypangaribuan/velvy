@@ -80,6 +80,54 @@ index 2f59d6b750..64d371fb29 100644
    if (!http_auth_coordinator_) {
      http_auth_coordinator_ = CreateHttpAuthCoordinator();
    }
+diff --git a/chrome/browser/password_manager/chrome_password_manager_client.cc b/chrome/browser/password_manager/chrome_password_manager_client.cc
+index f7819e353a..51fbbe8c67 100644
+--- a/chrome/browser/password_manager/chrome_password_manager_client.cc
++++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
+@@ -444,6 +444,10 @@ bool ChromePasswordManagerClient::PromptUserToSaveOrUpdatePassword(
+ 
+ void ChromePasswordManagerClient::PromptUserToMovePasswordToAccount(
+     std::unique_ptr<password_manager::PasswordFormManagerForUI> form_to_move) {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "velvy-classic-chrome")) {
++    return;
++  }
+ #if !BUILDFLAG(IS_ANDROID)
+   PasswordsClientUIDelegate* manage_passwords_ui_controller =
+       PasswordsClientUIDelegateFromWebContents(web_contents());
+@@ -543,6 +547,10 @@ bool ChromePasswordManagerClient::PromptUserToChooseCredentials(
+     std::vector<std::unique_ptr<PasswordForm>> local_forms,
+     const url::Origin& origin,
+     CredentialsCallback callback) {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "velvy-classic-chrome")) {
++    return false;
++  }
+   // Set up an intercept callback if the prompt is zero-clickable (e.g. just one
+   // form provided).
+   CredentialsCallback intercept = base::BindOnce(
+@@ -1834,6 +1842,10 @@ void ChromePasswordManagerClient::SetTestObserver(
+ 
+ // static
+ bool ChromePasswordManagerClient::CanShowBubbleOnURL(const GURL& url) {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "velvy-classic-chrome")) {
++    return false;
++  }
+   std::string scheme = url.GetScheme();
+   return (content::ChildProcessSecurityPolicy::GetInstance()->IsWebSafeScheme(
+               scheme) &&
+@@ -2163,6 +2175,10 @@ void ChromePasswordManagerClient::HideFillingUI() {
+ 
+ bool ChromePasswordManagerClient::IsPasswordManagementEnabledForCurrentPage(
+     const GURL& url) const {
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "velvy-classic-chrome")) {
++    return false;
++  }
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+     BUILDFLAG(IS_CHROMEOS)
+   if (IsPasswordManagerForUrlDisallowedByPolicy(url)) {
 diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
 index beb9606cb6..020dd22b52 100644
 --- a/chrome/browser/renderer_context_menu/BUILD.gn

@@ -100,6 +100,7 @@ import {
 import { DownloadManager } from './download-manager';
 import {
   buildHideElementsCss,
+  buildShadowHideElementsScript,
   ELEMENT_PICKER_ISOLATED_WORLD_ID,
   ELEMENT_PICKER_SCRIPT,
   sanitizeCssSelector
@@ -1567,6 +1568,7 @@ export class BrowserController {
       sidebarOffset: this.sidebarOffset,
       splitRatio: rt.splitRatio,
       overlayVisible: this.overlay !== null,
+      overlayType: this.overlay?.type ?? null,
       draggingResize: this.draggingResize !== null,
       glanceView: this.glance?.view ?? null,
       htmlFullScreenView: this.htmlFullScreenView
@@ -6329,11 +6331,21 @@ export class BrowserController {
     if (wc.isDestroyed() || this.pageModOpSeq.get(wcId) !== seq) return;
 
     const host = this.extractHost(url);
-    if (!host) return;
-    const mod = this.configStore.getPageModification(host);
-    if (!mod || mod.selectors.length === 0) return;
+    const mod = host ? this.configStore.getPageModification(host) : undefined;
+    const selectors = mod?.selectors ?? [];
 
-    const css = buildHideElementsCss(mod.selectors);
+    try {
+      await wc.executeJavaScriptInIsolatedWorld(
+        ELEMENT_PICKER_ISOLATED_WORLD_ID,
+        [{ code: buildShadowHideElementsScript(selectors) }],
+        false
+      );
+    } catch {
+      // ignore if frame not ready
+    }
+    if (selectors.length === 0 || wc.isDestroyed() || this.pageModOpSeq.get(wcId) !== seq) return;
+
+    const css = buildHideElementsCss(selectors);
     if (!css || wc.isDestroyed() || this.pageModOpSeq.get(wcId) !== seq) return;
 
     try {

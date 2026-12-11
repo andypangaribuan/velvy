@@ -55,6 +55,7 @@
 #include "components/input/native_web_keyboard_event.h"
 #include "components/permissions/permission_request.h"
 #include "components/permissions/request_type.h"
+#include "components/prefs/pref_service.h"
 #include "components/version_info/version_info.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -1015,6 +1016,25 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
     ApplyAppIcon(*icon_id, GetBundleResourcesDir());
   }
 
+  // Disable Chromium's built-in Password Manager so Velvy's Local Password
+  // Vault is the exclusive credential manager (never showing duplicate Chrome
+  // "Save password?" bubbles or Chrome password autofill dropdowns).
+  if (profile && !profile->IsOffTheRecord()) {
+    if (PrefService* prefs = profile->GetPrefs()) {
+      static constexpr const char* kDisablePasswordPrefs[] = {
+          "credentials_enable_service",
+          "credentials_enable_autosignin",
+          "credentials_enable_passkeys",
+          "password_manager.leak_detection",
+      };
+      for (const char* pref_name : kDisablePasswordPrefs) {
+        if (prefs->FindPreference(pref_name)) {
+          prefs->SetBoolean(pref_name, false);
+        }
+      }
+    }
+  }
+
   // Layer 1: Shell WebView (`chrome://velvy/shell/index.html`)
   auto shell_view = std::make_unique<views::WebView>(profile);
   shell_view->SetPaintToLayer();
@@ -1346,7 +1366,27 @@ void VelvyBrowserHost::LayoutBrowserView() {
                                                : (child_count > 0 ? child_count - 1 : 0);
     EnsureChildIndex(browser_view_, overlay_web_view_, overlay_idx);
     SetVisibleIfChanged(overlay_web_view_, overlay_needed);
-    SetBoundsIfChanged(overlay_web_view_, overlay_needed ? bounds : gfx::Rect());
+    gfx::Rect overlay_bounds;
+    if (overlay_needed) {
+      const bool is_compact_find =
+          overlay_state_.has_value() && !glance_active_ &&
+          dragging_resize_.empty() &&
+          overlay_state_->FindString("type") &&
+          *overlay_state_->FindString("type") == "find";
+      if (is_compact_find) {
+        // Scope Find Bar to compact top-right floating bounds (matching
+        // src/shared/layout.ts computeFindBarBounds) so trackpad/wheel
+        // scrolling and clicks pass directly to the webpage underneath!
+        const int fw = std::min(448, std::max(240, content_bounds.width()));
+        const int fh = std::min(104, std::max(64, content_bounds.height()));
+        overlay_bounds = gfx::Rect(
+            content_bounds.x() + std::max(0, content_bounds.width() - fw),
+            content_bounds.y(), fw, fh);
+      } else {
+        overlay_bounds = bounds;
+      }
+    }
+    SetBoundsIfChanged(overlay_web_view_, overlay_bounds);
   }
 
   // Layer 4: Glance floating preview above Layer 3 when no blocking modal sits above it.
@@ -8425,8 +8465,11 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
     content::WebContents* wc,
     const std::string& url) const {
   if (!wc || !wc->GetPrimaryMainFrame()) return;
-  const std::string host = NormalizeHost(url);
-  std::string css;
+  const std::string effective_url =
+      !url.empty() ? url : wc->GetVisibleURL().spec();
+  const std::string host = NormalizeHost(effective_url);
+  std::string light_css;
+  base::ListValue shadow_chains;
   if (!host.empty()) {
     if (const auto* mods = VelvyConfigStore::GetInstance()->config().FindList(
             "pageModifications")) {
@@ -8436,25 +8479,121 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
         if (!mh || *mh != host) continue;
         if (const auto* sels = m.GetDict().FindList("selectors")) {
           for (const auto& s : *sels) {
-            if (s.is_string() && !s.GetString().empty()) {
-              css += s.GetString() + " { display: none !important; }\n";
+            if (!s.is_string() || s.GetString().empty()) continue;
+            const std::string& sel = s.GetString();
+            if (sel.find(">>>") != std::string::npos) {
+              base::ListValue chain;
+              size_t pos = 0;
+              while (pos < sel.size()) {
+                size_t sep = sel.find(">>>", pos);
+                std::string part = (sep == std::string::npos)
+                                       ? sel.substr(pos)
+                                       : sel.substr(pos, sep - pos);
+                base::TrimWhitespaceASCII(part, base::TRIM_ALL, &part);
+                if (!part.empty()) chain.Append(std::move(part));
+                if (sep == std::string::npos) break;
+                pos = sep + 3;
+              }
+              if (chain.size() >= 2) {
+                shadow_chains.Append(std::move(chain));
+              }
+            } else {
+              light_css +=
+                  sel +
+                  " { display: none !important; visibility: hidden !important; "
+                  "pointer-events: none !important; }\n";
             }
           }
         }
       }
     }
   }
+  std::string chains_json;
+  base::JSONWriter::Write(shadow_chains, &chains_json);
+  // Apply via adoptedStyleSheets (immune to strict style-src CSP, Trusted
+  // Types, and <head> SPA mutations) with <style> fallback, plus Shadow DOM
+  // piercing support with a debounced MutationObserver for lazy Angular/Lit
+  // components (e.g. antigravity.google.com).
   const std::string js =
       "(() => {"
-      "  const css = " + JsonStringLiteral(css) + ";"
-      "  let el = document.getElementById('__velvy_page_mods__');"
-      "  if (!css) { if (el) el.remove(); return; }"
-      "  if (!el) {"
-      "    el = document.createElement('style');"
-      "    el.id = '__velvy_page_mods__';"
-      "    (document.head || document.documentElement).appendChild(el);"
+      "  const css = " + JsonStringLiteral(light_css) + ";"
+      "  const chains = " + chains_json + ";"
+      "  if (window.__velvyModSheet && Array.isArray(document.adoptedStyleSheets)) {"
+      "    try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== window.__velvyModSheet); } catch {}"
+      "    window.__velvyModSheet = null;"
       "  }"
-      "  el.textContent = css;"
+      "  const prevEl = document.getElementById('__velvy_page_mods__');"
+      "  if (prevEl) prevEl.remove();"
+      "  if (css) {"
+      "    let appliedViaSheet = false;"
+      "    try {"
+      "      if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {"
+      "        const sheet = new CSSStyleSheet();"
+      "        sheet.replaceSync(css);"
+      "        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];"
+      "        window.__velvyModSheet = sheet;"
+      "        appliedViaSheet = true;"
+      "      }"
+      "    } catch {}"
+      "    if (!appliedViaSheet) {"
+      "      const el = document.createElement('style');"
+      "      el.id = '__velvy_page_mods__';"
+      "      el.textContent = css;"
+      "      (document.head || document.documentElement).appendChild(el);"
+      "    }"
+      "  }"
+      "  const prevShadow = window.__velvyShadowModSheets || [];"
+      "  for (const item of prevShadow) {"
+      "    try {"
+      "      if (item.root && Array.isArray(item.root.adoptedStyleSheets)) {"
+      "        item.root.adoptedStyleSheets = item.root.adoptedStyleSheets.filter((s) => s !== item.sheet);"
+      "      }"
+      "    } catch {}"
+      "  }"
+      "  window.__velvyShadowModSheets = [];"
+      "  if (window.__velvyShadowModObserver) {"
+      "    try { window.__velvyShadowModObserver.disconnect(); } catch {}"
+      "    window.__velvyShadowModObserver = null;"
+      "  }"
+      "  if (!chains.length) return;"
+      "  const applyShadow = () => {"
+      "    const applied = window.__velvyShadowModSheets || [];"
+      "    for (const chain of chains) {"
+      "      let roots = [document];"
+      "      for (let i = 0; i < chain.length - 1; i++) {"
+      "        const next = [];"
+      "        for (const r of roots) {"
+      "          try {"
+      "            r.querySelectorAll(chain[i]).forEach((el) => {"
+      "              if (el && el.shadowRoot) next.push(el.shadowRoot);"
+      "            });"
+      "          } catch {}"
+      "        }"
+      "        roots = next;"
+      "        if (!roots.length) break;"
+      "      }"
+      "      const leaf = chain[chain.length - 1];"
+      "      const sc = leaf + ' { display: none !important; visibility: hidden !important; pointer-events: none !important; }';"
+      "      for (const sr of roots) {"
+      "        if (applied.some((x) => x.root === sr && x.css === sc)) continue;"
+      "        try {"
+      "          const sh = new CSSStyleSheet();"
+      "          sh.replaceSync(sc);"
+      "          sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sh];"
+      "          applied.push({ root: sr, sheet: sh, css: sc });"
+      "        } catch {}"
+      "      }"
+      "    }"
+      "    window.__velvyShadowModSheets = applied;"
+      "  };"
+      "  applyShadow();"
+      "  let timer = null;"
+      "  const obs = new MutationObserver(() => {"
+      "    if (timer) return;"
+      "    timer = setTimeout(() => { timer = null; applyShadow(); }, 180);"
+      "  });"
+      "  obs.observe(document.documentElement || document, { childList: true, subtree: true });"
+      "  window.__velvyShadowModObserver = obs;"
       "})();";
   wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(js), base::NullCallback(), kVelvyIsolatedWorldId);
@@ -8463,11 +8602,15 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
 void VelvyBrowserHost::ApplyPageModificationsToAllTabs() {
   for (const auto& t : tabs_) {
     if (t->web_contents && !t->is_sleeping) {
-      ApplyPageModificationsToWebContents(t->web_contents, t->url);
+      const std::string live_url = t->web_contents->GetVisibleURL().spec();
+      ApplyPageModificationsToWebContents(
+          t->web_contents, !live_url.empty() ? live_url : t->url);
     }
   }
   if (glance_contents_) {
-    ApplyPageModificationsToWebContents(glance_contents_.get(), glance_url_);
+    const std::string live_url = glance_contents_->GetVisibleURL().spec();
+    ApplyPageModificationsToWebContents(
+        glance_contents_.get(), !live_url.empty() ? live_url : glance_url_);
   }
 }
 
@@ -8579,70 +8722,250 @@ void VelvyBrowserHost::StartElementPickerForWebContents(
     content::WebContents* wc) {
   if (!wc || !wc->GetPrimaryMainFrame()) return;
 
+  wc->Focus();
   element_picker_active_ = true;
   element_picker_wc_ = wc->GetWeakPtr();
 
+  // Full Electron-parity closed-Shadow-DOM Element Picker:
+  // - Zero innerHTML / zero style.cssText (100% Trusted-Types & strict-CSP safe)
+  // - Window capture interception of pointerdown/mousedown/mouseup/click/contextmenu
+  // - Temporary iframe pointer-events bypass so embedded iframes can be picked
+  // - Open Shadow DOM piercing (`host >>> inner`) + Angular/Material class filtering
+  // - ArrowUp/ArrowDown parent/child stepping, Enter to confirm, Cancel button, Esc
   static constexpr char16_t kPickerJs[] =
       u"(() => {"
       u"  if (window.__velvyPickerCleanup) window.__velvyPickerCleanup();"
       u"  window.__velvyPickerResult = null;"
-      u"  const box = document.createElement('div');"
-      u"  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #818cf8;background:rgba(99,102,241,0.16);border-radius:4px;transition:all 40ms ease;';"
-      u"  const tip = document.createElement('div');"
-      u"  tip.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);pointer-events:none;z-index:2147483647;padding:7px 14px;border-radius:10px;background:rgba(15,15,22,0.94);color:#f8fafc;font:500 12px/1.3 -apple-system,sans-serif;border:1px solid rgba(129,140,248,0.5);box-shadow:0 8px 28px rgba(0,0,0,0.45);';"
-      u"  tip.textContent = 'Click any element to hide it permanently • Esc to cancel';"
-      u"  document.documentElement.appendChild(box);"
-      u"  document.documentElement.appendChild(tip);"
-      u"  let hovered = null;"
-      u"  const buildSel = (el) => {"
-      u"    if (!el || el === document.body || el === document.documentElement) return '';"
-      u"    if (el.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(el.id)) return '#' + CSS.escape(el.id);"
+      u"  const HOST_ID = '__velvy_element_picker_host__';"
+      u"  const prev = document.getElementById(HOST_ID);"
+      u"  if (prev) prev.remove();"
+      u"  const host = document.createElement('div');"
+      u"  host.id = HOST_ID;"
+      u"  host.style.position = 'fixed';"
+      u"  host.style.inset = '0';"
+      u"  host.style.zIndex = '2147483647';"
+      u"  host.style.pointerEvents = 'none';"
+      u"  const shadow = host.attachShadow({ mode: 'closed' });"
+      u"  const cssText = `"
+      u"    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; }"
+      u"    .box { position: fixed; pointer-events: none; background: rgba(244, 63, 94, 0.18); border: 2px solid #f43f5e; border-radius: 4px; transition: all 45ms ease-out; box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 4px 20px rgba(244,63,94,0.25); display: none; }"
+      u"    .tag { position: fixed; pointer-events: none; background: #0a0b0f; color: #f8fafc; border: 1px solid rgba(244,63,94,0.55); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 8px 24px rgba(0,0,0,0.65); display: none; }"
+      u"    .tag .dim { color: #94a3b8; margin-left: 6px; }"
+      u"    .hud { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 9999px; background: rgba(10,11,15,0.96); border: 1px solid rgba(255,255,255,0.14); color: #f1f5f9; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.75); backdrop-filter: blur(8px); }"
+      u"    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }"
+      u"    .hint { color: rgba(255,255,255,0.55); font-size: 11px; }"
+      u"    .cancel { appearance: none; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.08); color: #e2e8f0; border-radius: 9999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }"
+      u"    .cancel:hover { background: rgba(255,255,255,0.16); color: #fff; }"
+      u"  `;"
+      u"  let adopted = false;"
+      u"  try {"
+      u"    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {"
+      u"      const sh = new CSSStyleSheet();"
+      u"      sh.replaceSync(cssText);"
+      u"      shadow.adoptedStyleSheets = [sh];"
+      u"      adopted = true;"
+      u"    }"
+      u"  } catch {}"
+      u"  if (!adopted) {"
+      u"    const st = document.createElement('style');"
+      u"    st.textContent = cssText;"
+      u"    shadow.appendChild(st);"
+      u"  }"
+      u"  let iframeSheet = null;"
+      u"  try {"
+      u"    if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {"
+      u"      iframeSheet = new CSSStyleSheet();"
+      u"      iframeSheet.replaceSync('iframe { pointer-events: none !important; }');"
+      u"      document.adoptedStyleSheets = [...document.adoptedStyleSheets, iframeSheet];"
+      u"    }"
+      u"  } catch {}"
+      u"  const box = document.createElement('div'); box.className = 'box';"
+      u"  const tag = document.createElement('div'); tag.className = 'tag';"
+      u"  const hud = document.createElement('div'); hud.className = 'hud';"
+      u"  const dot = document.createElement('span'); dot.className = 'dot';"
+      u"  const titleEl = document.createElement('strong'); titleEl.textContent = 'Remove an Element';"
+      u"  const hintEl = document.createElement('span'); hintEl.className = 'hint'; hintEl.textContent = 'Click to hide \\u2022 \\u2191/\\u2193 parent/child \\u2022 Esc cancel';"
+      u"  const cancelBtn = document.createElement('button'); cancelBtn.className = 'cancel'; cancelBtn.type = 'button'; cancelBtn.textContent = 'Cancel';"
+      u"  hud.appendChild(dot); hud.appendChild(titleEl); hud.appendChild(hintEl); hud.appendChild(cancelBtn);"
+      u"  shadow.appendChild(box); shadow.appendChild(tag); shadow.appendChild(hud);"
+      u"  document.documentElement.appendChild(host);"
+      u"  const prevCursor = document.documentElement.style.cursor;"
+      u"  document.documentElement.style.cursor = 'crosshair';"
+      u"  let currentEl = null;"
+      u"  const childHistory = [];"
+      u"  let finished = false;"
+      u"  const isUsable = (el) => Boolean(el && el.nodeType === 1 && el !== host && el !== document.documentElement && el !== document.body);"
+      u"  const isStableId = (id) => Boolean(id && id.length <= 64 && !/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id) && !/^:r[0-9a-z]+:$/i.test(id) && !/^(cdk-|mat-|mdc-|ng-)/i.test(id) && !/\\d{5,}/.test(id));"
+      u"  const getStableClasses = (el) => {"
+      u"    if (!el.classList || !el.classList.length) return [];"
+      u"    const out = [];"
+      u"    for (const c of el.classList) {"
+      u"      if (!c || c.length > 48) continue;"
+      u"      if (/^(hover:|focus:|active:|is-|has-|ng-tns-|ng-trigger-|ng-star-inserted|_ngcontent-|_nghost-|cdk-focused|cdk-mouse-focused|cdk-program-focused)/.test(c)) continue;"
+      u"      out.push(c);"
+      u"      if (out.length >= 2) break;"
+      u"    }"
+      u"    return out;"
+      u"  };"
+      u"  const getParentAcrossShadow = (el) => {"
+      u"    if (!el) return null;"
+      u"    if (el.parentElement) return el.parentElement;"
+      u"    const r = el.getRootNode && el.getRootNode();"
+      u"    return (r && r instanceof ShadowRoot && r.host) ? r.host : null;"
+      u"  };"
+      u"  const deepElementFromPoint = (x, y) => {"
+      u"    let el = document.elementFromPoint(x, y);"
+      u"    let guard = 0;"
+      u"    while (el && el.shadowRoot && guard < 8) {"
+      u"      guard += 1;"
+      u"      const inner = el.shadowRoot.elementFromPoint(x, y);"
+      u"      if (!inner || inner === el) break;"
+      u"      el = inner;"
+      u"    }"
+      u"    return el;"
+      u"  };"
+      u"  const buildInRoot = (target, root) => {"
+      u"    if (!isUsable(target)) return '';"
+      u"    const isUnique = (s) => { try { return root.querySelectorAll(s).length === 1; } catch { return false; } };"
+      u"    if (isStableId(target.id)) { const idSel = '#' + CSS.escape(target.id); if (isUnique(idSel)) return idSel; }"
+      u"    const escAttr = (s) => String(s).replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"');"
+      u"    for (const attr of ['data-testid', 'data-test', 'data-qa', 'aria-label', 'name']) {"
+      u"      const v = target.getAttribute(attr);"
+      u"      if (v && v.length <= 80) {"
+      u"        const aSel = target.tagName.toLowerCase() + '[' + attr + '=\"' + escAttr(v) + '\"]';"
+      u"        if (isUnique(aSel)) return aSel;"
+      u"      }"
+      u"    }"
       u"    const parts = [];"
-      u"    let cur = el;"
-      u"    for (let depth = 0; cur && cur !== document.body && depth < 4; depth++) {"
-      u"      let seg = cur.tagName.toLowerCase();"
-      u"      if (cur.id && /^[A-Za-z][A-Za-z0-9_-]*$/.test(cur.id)) { parts.unshift('#' + CSS.escape(cur.id)); break; }"
-      u"      const cls = Array.from(cur.classList || []).filter((c) => c.length < 32 && !/^[0-9]/.test(c)).slice(0, 2);"
+      u"    let node = target;"
+      u"    while (node && node.nodeType === 1 && node !== document.documentElement) {"
+      u"      if (node !== target && isStableId(node.id)) {"
+      u"        parts.unshift('#' + CSS.escape(node.id));"
+      u"        if (isUnique(parts.join(' > '))) return parts.join(' > ');"
+      u"        parts.shift();"
+      u"      }"
+      u"      let seg = node.tagName.toLowerCase();"
+      u"      const cls = getStableClasses(node);"
       u"      if (cls.length) seg += '.' + cls.map((c) => CSS.escape(c)).join('.');"
-      u"      else if (cur.parentElement) {"
-      u"        const sibs = Array.from(cur.parentElement.children).filter((x) => x.tagName === cur.tagName);"
-      u"        if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';"
+      u"      const parent = node.parentElement || (node.parentNode === root ? root : null);"
+      u"      if (parent && parent.children) {"
+      u"        const same = Array.from(parent.children).filter((x) => x.tagName === node.tagName);"
+      u"        if (same.length > 1) {"
+      u"          const segNth = seg + ':nth-of-type(' + (same.indexOf(node) + 1) + ')';"
+      u"          const matching = Array.from(parent.children).filter((x) => { try { return x.matches(seg); } catch { return false; } });"
+      u"          seg = matching.length === 1 ? seg : segNth;"
+      u"        }"
       u"      }"
       u"      parts.unshift(seg);"
-      u"      cur = cur.parentElement;"
+      u"      const cand = parts.join(' > ');"
+      u"      if (isUnique(cand)) return cand;"
+      u"      node = node.parentElement;"
       u"    }"
       u"    return parts.join(' > ');"
       u"  };"
-      u"  const onMove = (e) => {"
-      u"    const el = document.elementFromPoint(e.clientX, e.clientY);"
-      u"    if (!el || el === box || el === tip) return;"
-      u"    hovered = el;"
+      u"  const buildSel = (target) => {"
+      u"    if (!isUsable(target)) return '';"
+      u"    const chain = [];"
+      u"    let cur = target;"
+      u"    let guard = 0;"
+      u"    while (cur && guard < 8) {"
+      u"      guard += 1;"
+      u"      const root = (cur.getRootNode && cur.getRootNode()) || document;"
+      u"      const part = buildInRoot(cur, root);"
+      u"      if (!part) return '';"
+      u"      chain.unshift(part);"
+      u"      if (root instanceof ShadowRoot && root.host) cur = root.host;"
+      u"      else break;"
+      u"    }"
+      u"    return chain.join(' >>> ');"
+      u"  };"
+      u"  const describe = (el) => {"
+      u"    let lbl = el.tagName.toLowerCase();"
+      u"    if (el.id) lbl += '#' + el.id;"
+      u"    else if (el.classList && el.classList.length) lbl += '.' + Array.from(el.classList).slice(0, 2).join('.');"
+      u"    return lbl;"
+      u"  };"
+      u"  const updateHighlight = (el) => {"
+      u"    if (!isUsable(el)) { currentEl = null; box.style.display = 'none'; tag.style.display = 'none'; return; }"
+      u"    currentEl = el;"
       u"    const r = el.getBoundingClientRect();"
-      u"    box.style.left = r.left + 'px'; box.style.top = r.top + 'px';"
-      u"    box.style.width = r.width + 'px'; box.style.height = r.height + 'px';"
-      u"    const sel = buildSel(el);"
-      u"    tip.textContent = (sel || el.tagName.toLowerCase()) + ' — Click to hide • Esc to cancel';"
+      u"    if (r.width <= 0 && r.height <= 0) { box.style.display = 'none'; tag.style.display = 'none'; return; }"
+      u"    box.style.display = 'block'; box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';"
+      u"    tag.style.display = 'block';"
+      u"    const ns = document.createElement('span'); ns.textContent = describe(el);"
+      u"    const ds = document.createElement('span'); ds.className = 'dim'; ds.textContent = Math.round(r.width) + ' \\u00d7 ' + Math.round(r.height);"
+      u"    tag.replaceChildren(ns, ds);"
+      u"    tag.style.top = (r.top >= 32 ? r.top - 28 : Math.min(window.innerHeight - 28, r.bottom + 6)) + 'px';"
+      u"    tag.style.left = Math.max(8, Math.min(window.innerWidth - 260, r.left)) + 'px';"
       u"  };"
-      u"  const cleanup = () => {"
-      u"    document.removeEventListener('mousemove', onMove, true);"
-      u"    document.removeEventListener('click', onClick, true);"
-      u"    document.removeEventListener('keydown', onKey, true);"
-      u"    box.remove(); tip.remove();"
+      u"  const cleanup = (sel, suppressClick) => {"
+      u"    if (finished) return;"
+      u"    finished = true;"
+      u"    document.documentElement.style.cursor = prevCursor;"
+      u"    if (iframeSheet && Array.isArray(document.adoptedStyleSheets)) {"
+      u"      try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== iframeSheet); } catch {}"
+      u"    }"
+      u"    window.removeEventListener('mousemove', onMove, true);"
+      u"    window.removeEventListener('pointerdown', onPointerDown, true);"
+      u"    window.removeEventListener('mousedown', onMouseDown, true);"
+      u"    window.removeEventListener('mouseup', onMouseUp, true);"
+      u"    window.removeEventListener('click', onClick, true);"
+      u"    window.removeEventListener('contextmenu', onContextMenu, true);"
+      u"    window.removeEventListener('keydown', onKey, true);"
+      u"    window.removeEventListener('scroll', onScroll, true);"
+      u"    if (suppressClick) {"
+      u"      const blk = (ev) => { ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation(); };"
+      u"      window.addEventListener('mousedown', blk, true);"
+      u"      window.addEventListener('mouseup', blk, true);"
+      u"      window.addEventListener('click', blk, true);"
+      u"      setTimeout(() => { window.removeEventListener('mousedown', blk, true); window.removeEventListener('mouseup', blk, true); window.removeEventListener('click', blk, true); }, 450);"
+      u"    }"
+      u"    host.remove();"
       u"    window.__velvyPickerCleanup = null;"
-      u"  };"
-      u"  const onClick = (e) => {"
-      u"    e.preventDefault(); e.stopPropagation();"
-      u"    const sel = buildSel(hovered || e.target);"
-      u"    cleanup();"
       u"    window.__velvyPickerResult = sel ? { selector: sel } : { cancelled: true };"
       u"  };"
-      u"  const onKey = (e) => {"
-      u"    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup(); window.__velvyPickerResult = { cancelled: true }; }"
+      u"  const onCancelBtn = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); cleanup('', true); };"
+      u"  cancelBtn.addEventListener('pointerdown', onCancelBtn);"
+      u"  cancelBtn.addEventListener('mousedown', onCancelBtn);"
+      u"  const onMove = (e) => {"
+      u"    const el = deepElementFromPoint(e.clientX, e.clientY);"
+      u"    if (!el || el === host || host.contains(el)) return;"
+      u"    childHistory.length = 0;"
+      u"    updateHighlight(el);"
       u"  };"
-      u"  window.__velvyPickerCleanup = cleanup;"
-      u"  document.addEventListener('mousemove', onMove, true);"
-      u"  document.addEventListener('click', onClick, true);"
-      u"  document.addEventListener('keydown', onKey, true);"
+      u"  const onScroll = () => { if (currentEl) updateHighlight(currentEl); };"
+      u"  const onPointerDown = (e) => {"
+      u"    if (finished || e.composedPath().includes(hud)) return;"
+      u"    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();"
+      u"    if (e.button !== 0) { cleanup('', true); return; }"
+      u"    const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);"
+      u"    cleanup(buildSel(picked), true);"
+      u"  };"
+      u"  const onMouseDown = (e) => {"
+      u"    if (finished || e.composedPath().includes(hud)) return;"
+      u"    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();"
+      u"    if (e.button !== 0) { cleanup('', true); return; }"
+      u"    const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);"
+      u"    cleanup(buildSel(picked), true);"
+      u"  };"
+      u"  const onMouseUp = (e) => { if (e.composedPath().includes(hud)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
+      u"  const onClick = (e) => { if (e.composedPath().includes(hud)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
+      u"  const onContextMenu = (e) => { e.preventDefault(); e.stopPropagation(); cleanup('', false); };"
+      u"  const onKey = (e) => {"
+      u"    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup('', false); }"
+      u"    else if (e.key === 'ArrowUp' && currentEl) { const up = getParentAcrossShadow(currentEl); if (isUsable(up)) { e.preventDefault(); e.stopPropagation(); childHistory.push(currentEl); updateHighlight(up); } }"
+      u"    else if (e.key === 'ArrowDown' && childHistory.length) { e.preventDefault(); e.stopPropagation(); updateHighlight(childHistory.pop()); }"
+      u"    else if (e.key === 'Enter' && currentEl) { e.preventDefault(); e.stopPropagation(); cleanup(buildSel(currentEl), false); }"
+      u"  };"
+      u"  window.__velvyPickerCleanup = () => cleanup('', false);"
+      u"  window.addEventListener('mousemove', onMove, true);"
+      u"  window.addEventListener('pointerdown', onPointerDown, true);"
+      u"  window.addEventListener('mousedown', onMouseDown, true);"
+      u"  window.addEventListener('mouseup', onMouseUp, true);"
+      u"  window.addEventListener('click', onClick, true);"
+      u"  window.addEventListener('contextmenu', onContextMenu, true);"
+      u"  window.addEventListener('keydown', onKey, true);"
+      u"  window.addEventListener('scroll', onScroll, true);"
       u"})();";
 
   wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
@@ -8675,12 +8998,20 @@ void VelvyBrowserHost::PollElementPickerResult() {
             self->element_picker_wc_.reset();
             self->element_picker_poll_timer_.Stop();
             const std::string* sel = result.GetDict().FindString("selector");
-            if (!sel || sel->empty() || self->is_private_window_) return;
+            if (!sel || sel->empty() || sel->size() > 512 ||
+                self->is_private_window_) {
+              return;
+            }
+            if (sel->find_first_of("{};@") != std::string::npos ||
+                sel->find("/*") != std::string::npos ||
+                sel->find("*/") != std::string::npos ||
+                sel->find("</") != std::string::npos) {
+              return;
+            }
             const std::string host = NormalizeHost(url);
             if (host.empty()) return;
             auto* store = VelvyConfigStore::GetInstance();
-            auto* mods = store->mutable_config().FindList("pageModifications");
-            if (!mods) return;
+            auto* mods = store->mutable_config().EnsureList("pageModifications");
             base::DictValue* entry = nullptr;
             for (auto& m : *mods) {
               if (m.is_dict() && m.GetDict().FindString("host") &&

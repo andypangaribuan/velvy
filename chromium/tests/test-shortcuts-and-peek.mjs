@@ -20,11 +20,21 @@ const { results, record } = createRecorder();
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (u.pathname === '/page-a') {
-    res.end(`<!doctype html><html><head><title>Page Alpha</title></head><body>
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy':
+        "script-src 'unsafe-inline'; style-src 'nonce-velvy-test'; require-trusted-types-for 'script'"
+    });
+    res.end(`<!doctype html><html><head><title>Page Alpha</title>
+      <style nonce="velvy-test">
+        body { min-height: 2400px; margin: 0; padding: 20px; }
+        #zap-banner { width: 320px; height: 80px; background: #ef4444; color: #fff; }
+      </style>
+    </head><body>
       <h1>Velvy Find Test</h1>
-      <div id="zap-banner" style="width:320px;height:80px;background:#ef4444;color:#fff;">Removable Banner</div>
+      <div id="zap-banner">Removable Banner</div>
+      <div id="shadow-host"></div>
       <p>Velvy is fast. Velvy is native. Velvy is private.</p>
       <a id="blank-link" href="/page-blank" target="_blank">Open Blank Target</a>
       <script>
@@ -32,9 +42,21 @@ const server = http.createServer((req, res) => {
         window.addEventListener('keydown', (e) => {
           window.__keys.push({ key: e.key, meta: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey });
         });
+        // Attach a mousedown handler that would interfere if picker didn't capture pointerdown/mousedown
+        document.getElementById('zap-banner').addEventListener('mousedown', () => {
+          window.__bannerMousedownLeaked = true;
+        });
+        const sh = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+        const inner = document.createElement('div');
+        inner.id = 'shadow-promo';
+        inner.textContent = 'Shadow DOM Banner';
+        sh.appendChild(inner);
       </script>
     </body></html>`);
-  } else if (u.pathname === '/page-b') {
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  if (u.pathname === '/page-b') {
     res.end(`<!doctype html><html><head><title>Page Beta</title></head><body><h1>Beta</h1></body></html>`);
   } else if (u.pathname === '/page-blank') {
     res.end(`<!doctype html><html><head><title>Adopted Target Blank</title></head><body><h1>Adopted Blank!</h1></body></html>`);
@@ -260,23 +282,65 @@ try {
   await shell.eval(`window.velvy.activateTab(${JSON.stringify(tabA.id)})`);
   await sleep(300);
 
-  // 6. Cmd+F Find in Page + live FindResultObserver match counter
+  // 6. Cmd+F Find in Page + live FindResultObserver + page stays scrollable while open
   dispatchMacKey(pageACdp, { key: 'f', code: 'KeyF', vk: 70, modifiers: 4 });
   await sleep(250);
   snap = await shell.eval('window.velvy.getSnapshot()');
   const findOpened = snap.overlay?.type === 'find';
+  const findOverlayDims = await overlay.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+  const findCompactBounds = findOverlayDims.w <= 460 && findOverlayDims.h <= 120;
   await shell.eval(`window.velvy.findInPage('Velvy', true, false)`);
   await sleep(400);
   snap = await shell.eval('window.velvy.getSnapshot()');
   const matchCount = snap.overlay?.matches ?? 0;
   const activeOrd = snap.overlay?.activeMatchOrdinal ?? 0;
+
+  // Verify real macOS wheel scrolling on the webpage center works while Find Bar is open!
+  await pageACdp.eval('window.scrollTo(0, 0)');
+  const geomForScroll = await shell.eval(
+    '({ x: window.screenX, y: window.screenY, w: window.outerWidth, h: window.outerHeight })'
+  );
+  execFileSync(
+    'swift',
+    [
+      '-e',
+      `import Foundation; import AppKit; import CoreGraphics
+       if let app = NSRunningApplication(processIdentifier: ${child.pid}) {
+         app.activate(options: [.activateAllWindows])
+       }
+       Thread.sleep(forTimeInterval: 0.25)
+       let pt = CGPoint(x: ${geomForScroll.x + Math.round(geomForScroll.w * 0.6)}, y: ${geomForScroll.y + Math.round(geomForScroll.h * 0.5)})
+       CGWarpMouseCursorPosition(pt)
+       Thread.sleep(forTimeInterval: 0.1)
+       let src = CGEventSource(stateID: .privateState)
+       for _ in 0..<4 {
+         let scroll = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: -120, wheel2: 0, wheel3: 0)!
+         scroll.location = pt
+         scroll.post(tap: .cghidEventTap)
+         Thread.sleep(forTimeInterval: 0.05)
+       }`
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+  );
+  await sleep(250);
+  const scrollYDuringFind = await pageACdp.eval('window.scrollY');
+  const findStillOpenAfterScroll =
+    (await shell.eval('window.velvy.getSnapshot()')).overlay?.type === 'find';
+  await pageACdp.eval('window.scrollTo(0, 0)');
+
   await shell.eval('window.velvy.stopFind()');
   await sleep(200);
   const snapAfterStopFind = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '6. Cmd+F opens Find Bar and FindResultObserver reports live matches/ordinal',
-    findOpened && matchCount === 4 && activeOrd >= 1 && snapAfterStopFind.overlay === null,
-    `matches=${matchCount}, ordinal=${activeOrd}`
+    '6. Cmd+F opens compact Find Bar, reports live matches & allows page scrolling while open',
+    findOpened &&
+      findCompactBounds &&
+      matchCount === 4 &&
+      activeOrd >= 1 &&
+      scrollYDuringFind > 20 &&
+      findStillOpenAfterScroll &&
+      snapAfterStopFind.overlay === null,
+    `bounds=${findOverlayDims.w}x${findOverlayDims.h}, matches=${matchCount}, ordinal=${activeOrd}, scrollY=${Math.round(scrollYDuringFind)}`
   );
 
   // 7. Cmd+Shift+D Toggle Split View (picker + close)
@@ -619,7 +683,7 @@ try {
   for (let i = 0; i < 15; i++) {
     await sleep(100);
     pickerMounted = await pageACdp.eval(
-      `Array.from(document.documentElement.children).some((el) => (el.textContent || '').includes('Esc to cancel'))`
+      `Boolean(document.getElementById('__velvy_element_picker_host__'))`
     );
     if (pickerMounted) break;
   }
@@ -654,6 +718,7 @@ try {
     );
     if (bannerZapped) break;
   }
+  const mousedownBlocked = await pageACdp.eval(`!window.__bannerMousedownLeaked`);
   const ctx2 = await openAndClickPageMenuItem('Restore All Removed Elements (1)');
   let bannerRestoredViaMenu = false;
   for (let i = 0; i < 15; i++) {
@@ -664,16 +729,17 @@ try {
     if (bannerRestoredViaMenu) break;
   }
   record(
-    '15. Page right-click menu exposes "Remove an Element…" + Undo & Restore All Removed Elements',
+    '15. Page right-click menu exposes "Remove an Element…" (CSP/Trusted-Types safe) + Undo & Restore',
     ctx1.titles.some((t) => t.includes('Remove an Element')) &&
       ctx1.clicked &&
       pickerMounted &&
       bannerZapped &&
+      mousedownBlocked &&
       ctx2.titles.some((t) => t.includes('Undo Last Removed Element')) &&
       ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)')) &&
       ctx2.clicked &&
       bannerRestoredViaMenu,
-    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, c1=${ctx1.clicked}, picker=${pickerMounted}, zapped=${bannerZapped}, undo=${ctx2.titles.some((t) => t.includes('Undo Last Removed Element'))}, restore=${ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)'))}, c2=${ctx2.clicked}, restored=${bannerRestoredViaMenu}`
+    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, c1=${ctx1.clicked}, picker=${pickerMounted}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, undo=${ctx2.titles.some((t) => t.includes('Undo Last Removed Element'))}, restore=${ctx2.titles.some((t) => t.includes('Restore All Removed Elements (1)'))}, c2=${ctx2.clicked}, restored=${bannerRestoredViaMenu}`
   );
 
   // 16. Clean shutdown

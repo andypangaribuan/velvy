@@ -40,9 +40,6 @@ export const FindBar: React.FC<Props> = ({
 
   return (
     <div
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) void window.velvy.stopFind();
-      }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -54,7 +51,7 @@ export const FindBar: React.FC<Props> = ({
       }}
       className="h-full w-full flex items-start justify-end p-5 pointer-events-auto"
     >
-      <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-white/[0.1] bg-[var(--velvy-surface-glass)] shadow-[0_16px_48px_rgba(0,0,0,0.8)]">
+      <div className="flex items-center gap-2 px-3 py-2 rounded-xl border border-white/[0.1] bg-[var(--velvy-surface-glass)] shadow-[0_10px_28px_rgba(0,0,0,0.65)]">
         <Search className="w-3.5 h-3.5 text-white/45" />
         <input
           ref={inputRef}

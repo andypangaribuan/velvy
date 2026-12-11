@@ -19,7 +19,10 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
 
     const host = document.createElement('div');
     host.id = HOST_ID;
-    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+    host.style.position = 'fixed';
+    host.style.inset = '0';
+    host.style.zIndex = '2147483647';
+    host.style.pointerEvents = 'none';
     const shadow = host.attachShadow({ mode: 'closed' });
     const cssText = \`
       * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
@@ -105,19 +108,50 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       shadow.appendChild(style);
     }
 
+    // Temporarily disable iframe pointer-events while picking so embedded
+    // cross-origin iframes can be highlighted and hidden cleanly.
+    let iframeSheet = null;
+    let iframeStyleFallback = null;
+    try {
+      if (typeof CSSStyleSheet === 'function' && Array.isArray(document.adoptedStyleSheets)) {
+        iframeSheet = new CSSStyleSheet();
+        iframeSheet.replaceSync('iframe { pointer-events: none !important; }');
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, iframeSheet];
+      }
+    } catch {}
+    if (!iframeSheet) {
+      try {
+        iframeStyleFallback = document.createElement('style');
+        iframeStyleFallback.textContent = 'iframe { pointer-events: none !important; }';
+        (document.head || document.documentElement).appendChild(iframeStyleFallback);
+      } catch {}
+    }
+
     const box = document.createElement('div');
     box.className = 'box';
 
     const tag = document.createElement('div');
     tag.className = 'tag';
 
+    // Pure DOM construction (zero innerHTML) so strict Trusted Types CSP
+    // (e.g. antigravity.google.com) never blocks the Element Picker HUD.
     const hud = document.createElement('div');
     hud.className = 'hud';
-    hud.innerHTML =
-      '<span class="dot"></span>' +
-      '<strong>Remove an Element</strong>' +
-      '<span class="hint">Click to hide &bull; ↑/↓ parent/child &bull; Esc cancel</span>' +
-      '<button class="cancel" type="button">Cancel</button>';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = 'Remove an Element';
+    const hintEl = document.createElement('span');
+    hintEl.className = 'hint';
+    hintEl.textContent = 'Click to hide \u2022 \u2191/\u2193 parent/child \u2022 Esc cancel';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'cancel';
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = 'Cancel';
+    hud.appendChild(dot);
+    hud.appendChild(titleEl);
+    hud.appendChild(hintEl);
+    hud.appendChild(cancelBtn);
 
     shadow.appendChild(box);
     shadow.appendChild(tag);
@@ -139,10 +173,11 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
 
     const isStableId = (id) => {
       if (!id || id.length > 64) return false;
-      // Avoid obviously random/UUID-like dynamic IDs
+      // Avoid obviously random/UUID-like or framework-generated dynamic IDs
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(id)) return false;
       if (/^:r[0-9a-z]+:$/i.test(id)) return false;
-      if (/\\d{6,}/.test(id)) return false;
+      if (/^(cdk-|mat-|mdc-|ng-)/i.test(id)) return false;
+      if (/\\d{5,}/.test(id)) return false;
       return true;
     };
 
@@ -151,50 +186,68 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       const out = [];
       for (const cls of el.classList) {
         if (!cls || cls.length > 48) continue;
-        // Skip dynamic utility/state prefixes that frequently change
-        if (/^(hover:|focus:|active:|is-|has-)/.test(cls)) continue;
+        // Skip dynamic utility/state and Angular/Material runtime classes
+        if (/^(hover:|focus:|active:|is-|has-|ng-tns-|ng-trigger-|ng-star-inserted|_ngcontent-|_nghost-|cdk-focused|cdk-mouse-focused|cdk-program-focused)/.test(cls)) continue;
         out.push(cls);
         if (out.length >= 2) break;
       }
       return out;
     };
 
-    const isUnique = (sel) => {
-      try {
-        return document.querySelectorAll(sel).length === 1;
-      } catch {
-        return false;
-      }
+    const getParentAcrossShadow = (el) => {
+      if (!el) return null;
+      if (el.parentElement) return el.parentElement;
+      const root = el.getRootNode && el.getRootNode();
+      if (root && root instanceof ShadowRoot && root.host) return root.host;
+      return null;
     };
 
-    const buildSelector = (target) => {
+    const deepElementFromPoint = (x, y) => {
+      let el = document.elementFromPoint(x, y);
+      let guard = 0;
+      while (el && el.shadowRoot && guard < 8) {
+        guard += 1;
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      return el;
+    };
+
+    const buildSelectorInRoot = (target, root) => {
       if (!isUsableElement(target)) return null;
+      const isUniqueInRoot = (sel) => {
+        try {
+          return root.querySelectorAll(sel).length === 1;
+        } catch {
+          return false;
+        }
+      };
 
       // 1. Direct stable ID
       if (isStableId(target.id)) {
         const idSel = '#' + CSS.escape(target.id);
-        if (isUnique(idSel)) return idSel;
+        if (isUniqueInRoot(idSel)) return idSel;
       }
 
-      // 2. Semantic stable attributes (data-testid, aria-label, data-cy, role+aria-label)
+      // 2. Semantic stable attributes
       const escAttrVal = (s) => String(s).replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
       for (const attr of ['data-testid', 'data-test', 'data-qa', 'aria-label', 'name']) {
         const val = target.getAttribute(attr);
         if (val && val.length <= 80) {
           const attrSel = target.tagName.toLowerCase() + '[' + attr + '="' + escAttrVal(val) + '"]';
-          if (isUnique(attrSel)) return attrSel;
+          if (isUniqueInRoot(attrSel)) return attrSel;
         }
       }
 
-      // 3. Walk up ancestors building concise unique CSS path
+      // 3. Walk up ancestors within this root building a concise unique CSS path
       const parts = [];
       let node = target;
       while (node && node.nodeType === 1 && node !== document.documentElement) {
         if (node !== target && isStableId(node.id)) {
           parts.unshift('#' + CSS.escape(node.id));
           const candidate = parts.join(' > ');
-          if (isUnique(candidate)) return candidate;
-          // Revert non-unique duplicate ID before building tag/class segment for this node
+          if (isUniqueInRoot(candidate)) return candidate;
           parts.shift();
         }
 
@@ -206,15 +259,14 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
           segment += '.' + classes.map((c) => CSS.escape(c)).join('.');
         }
 
-        const parent = node.parentElement;
-        if (parent) {
+        const parent = node.parentElement || (node.parentNode === root ? root : null);
+        if (parent && parent.children) {
           const sameTagSiblings = Array.from(parent.children).filter(
             (sib) => sib.tagName === node.tagName
           );
           if (sameTagSiblings.length > 1) {
             const idx = sameTagSiblings.indexOf(node) + 1;
             const segWithNth = segment + ':nth-of-type(' + idx + ')';
-            // Prefer without :nth-of-type if classes already uniquely distinguish among siblings
             const matchingSibs = Array.from(parent.children).filter((sib) => {
               try { return sib.matches(segment); } catch { return false; }
             });
@@ -224,12 +276,32 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
 
         parts.unshift(segment);
         const candidate = parts.join(' > ');
-        if (isUnique(candidate)) return candidate;
+        if (isUniqueInRoot(candidate)) return candidate;
 
-        node = parent;
+        node = node.parentElement;
       }
 
       return parts.join(' > ') || null;
+    };
+
+    const buildSelector = (target) => {
+      if (!isUsableElement(target)) return null;
+      const chain = [];
+      let cur = target;
+      let guard = 0;
+      while (cur && guard < 8) {
+        guard += 1;
+        const root = (cur.getRootNode && cur.getRootNode()) || document;
+        const part = buildSelectorInRoot(cur, root);
+        if (!part) return null;
+        chain.unshift(part);
+        if (root instanceof ShadowRoot && root.host) {
+          cur = root.host;
+        } else {
+          break;
+        }
+      }
+      return chain.join(' >>> ') || null;
     };
 
     const describeEl = (el) => {
@@ -263,14 +335,12 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       box.style.height = rect.height + 'px';
 
       tag.style.display = 'block';
-      tag.innerHTML = '';
       const nameSpan = document.createElement('span');
       nameSpan.textContent = describeEl(el);
       const dimSpan = document.createElement('span');
       dimSpan.className = 'dim';
       dimSpan.textContent = Math.round(rect.width) + ' × ' + Math.round(rect.height);
-      tag.appendChild(nameSpan);
-      tag.appendChild(dimSpan);
+      tag.replaceChildren(nameSpan, dimSpan);
 
       const tagTop = rect.top >= 32 ? rect.top - 28 : Math.min(window.innerHeight - 28, rect.bottom + 6);
       const tagLeft = Math.max(8, Math.min(window.innerWidth - 260, rect.left));
@@ -282,22 +352,38 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       if (finished) return;
       finished = true;
       document.documentElement.style.cursor = prevCursor;
+      if (iframeSheet && Array.isArray(document.adoptedStyleSheets)) {
+        try {
+          document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== iframeSheet);
+        } catch {}
+      }
+      if (iframeStyleFallback) {
+        try { iframeStyleFallback.remove(); } catch {}
+      }
       window.removeEventListener('mousemove', onMouseMove, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('mousedown', onMouseDown, true);
+      window.removeEventListener('mouseup', onMouseUp, true);
       window.removeEventListener('click', onClick, true);
       window.removeEventListener('contextmenu', onContextMenu, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('beforeunload', onCancel);
       if (suppressNextClick) {
-        const blockClick = (ev) => {
+        const blockTrailing = (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
           ev.stopImmediatePropagation();
-          window.removeEventListener('click', blockClick, true);
         };
-        window.addEventListener('click', blockClick, true);
-        setTimeout(() => window.removeEventListener('click', blockClick, true), 450);
+        const detachTrailing = () => {
+          window.removeEventListener('mousedown', blockTrailing, true);
+          window.removeEventListener('mouseup', blockTrailing, true);
+          window.removeEventListener('click', blockTrailing, true);
+        };
+        window.addEventListener('mousedown', blockTrailing, true);
+        window.addEventListener('mouseup', blockTrailing, true);
+        window.addEventListener('click', blockTrailing, true);
+        setTimeout(detachTrailing, 450);
       }
       host.remove();
       resolve(result);
@@ -306,17 +392,21 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     const onCancel = () => cleanup(null);
     host.addEventListener('velvy-cancel-picker', onCancel);
 
-    const cancelBtn = hud.querySelector('.cancel');
-    if (cancelBtn) {
-      cancelBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        cleanup(null, true);
-      });
-    }
+    cancelBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      cleanup(null, true);
+    });
+    cancelBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      cleanup(null, true);
+    });
 
     const onMouseMove = (e) => {
-      const target = document.elementFromPoint(e.clientX, e.clientY);
+      const target = deepElementFromPoint(e.clientX, e.clientY);
       if (target === host || (target && host.contains(target))) return;
       childHistory.length = 0;
       updateHighlight(target);
@@ -326,7 +416,8 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
       if (currentEl) updateHighlight(currentEl);
     };
 
-    const onMouseDown = (e) => {
+    const onPointerDown = (e) => {
+      if (finished) return;
       if (e.composedPath().includes(hud)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -335,9 +426,31 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
         cleanup(null, true);
         return;
       }
-      const picked = currentEl || document.elementFromPoint(e.clientX, e.clientY);
+      const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);
       const selector = buildSelector(picked);
       cleanup(selector, true);
+    };
+
+    const onMouseDown = (e) => {
+      if (finished) return;
+      if (e.composedPath().includes(hud)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (e.button !== 0) {
+        cleanup(null, true);
+        return;
+      }
+      const picked = currentEl || deepElementFromPoint(e.clientX, e.clientY);
+      const selector = buildSelector(picked);
+      cleanup(selector, true);
+    };
+
+    const onMouseUp = (e) => {
+      if (e.composedPath().includes(hud)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
     };
 
     const onClick = (e) => {
@@ -358,11 +471,14 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
         e.preventDefault();
         e.stopPropagation();
         cleanup(null);
-      } else if (e.key === 'ArrowUp' && currentEl && isUsableElement(currentEl.parentElement)) {
-        e.preventDefault();
-        e.stopPropagation();
-        childHistory.push(currentEl);
-        updateHighlight(currentEl.parentElement);
+      } else if (e.key === 'ArrowUp' && currentEl) {
+        const up = getParentAcrossShadow(currentEl);
+        if (isUsableElement(up)) {
+          e.preventDefault();
+          e.stopPropagation();
+          childHistory.push(currentEl);
+          updateHighlight(up);
+        }
       } else if (e.key === 'ArrowDown' && childHistory.length > 0) {
         e.preventDefault();
         e.stopPropagation();
@@ -375,7 +491,9 @@ export const ELEMENT_PICKER_SCRIPT = `(() => {
     };
 
     window.addEventListener('mousemove', onMouseMove, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
     window.addEventListener('click', onClick, true);
     window.addEventListener('contextmenu', onContextMenu, true);
     window.addEventListener('keydown', onKeyDown, true);
@@ -435,7 +553,7 @@ export function sanitizeCssSelector(raw: string): string | null {
 export function buildHideElementsCss(selectors: string[]): string {
   const valid = selectors
     .map((s) => sanitizeCssSelector(s))
-    .filter((s): s is string => Boolean(s));
+    .filter((s): s is string => typeof s === 'string' && !s.includes('>>>'));
   if (valid.length === 0) return '';
   // Emit one rule per selector so a single malformed selector cannot invalidate all others
   return valid
@@ -444,4 +562,67 @@ export function buildHideElementsCss(selectors: string[]): string {
         `${sel} {\n  display: none !important;\n  visibility: hidden !important;\n  pointer-events: none !important;\n}`
     )
     .join('\n');
+}
+
+export function buildShadowHideElementsScript(selectors: string[]): string {
+  const shadowChains = selectors
+    .map((s) => sanitizeCssSelector(s))
+    .filter((s): s is string => typeof s === 'string' && s.includes('>>>'))
+    .map((s) => s.split('>>>').map((part) => part.trim()).filter(Boolean))
+    .filter((parts) => parts.length >= 2);
+  return `(() => {
+    const chains = ${JSON.stringify(shadowChains)};
+    const prevSheets = window.__velvyShadowModSheets || [];
+    for (const item of prevSheets) {
+      try {
+        if (item.root && Array.isArray(item.root.adoptedStyleSheets)) {
+          item.root.adoptedStyleSheets = item.root.adoptedStyleSheets.filter((s) => s !== item.sheet);
+        }
+      } catch {}
+    }
+    window.__velvyShadowModSheets = [];
+    if (window.__velvyShadowModObserver) {
+      try { window.__velvyShadowModObserver.disconnect(); } catch {}
+      window.__velvyShadowModObserver = null;
+    }
+    if (!chains.length) return;
+    const apply = () => {
+      const applied = window.__velvyShadowModSheets || [];
+      for (const chain of chains) {
+        let roots = [document];
+        for (let i = 0; i < chain.length - 1; i++) {
+          const next = [];
+          for (const r of roots) {
+            try {
+              r.querySelectorAll(chain[i]).forEach((el) => {
+                if (el && el.shadowRoot) next.push(el.shadowRoot);
+              });
+            } catch {}
+          }
+          roots = next;
+          if (!roots.length) break;
+        }
+        const leaf = chain[chain.length - 1];
+        const css = leaf + ' { display: none !important; visibility: hidden !important; pointer-events: none !important; }';
+        for (const sr of roots) {
+          if (applied.some((x) => x.root === sr && x.css === css)) continue;
+          try {
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(css);
+            sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sheet];
+            applied.push({ root: sr, sheet, css });
+          } catch {}
+        }
+      }
+      window.__velvyShadowModSheets = applied;
+    };
+    apply();
+    let timer = null;
+    const obs = new MutationObserver(() => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = null; apply(); }, 180);
+    });
+    obs.observe(document.documentElement || document, { childList: true, subtree: true });
+    window.__velvyShadowModObserver = obs;
+  })();`;
 }

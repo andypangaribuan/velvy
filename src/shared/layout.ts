@@ -9,6 +9,8 @@ export { DEFAULT_WINDOW_BEZEL_WIDTH, MAX_WINDOW_BEZEL_WIDTH, MIN_WINDOW_BEZEL_WI
 
 export const GLANCE_HEADER_HEIGHT = 40;
 export const GLANCE_INSET = 4;
+export const FIND_BAR_WIDTH = 448;
+export const FIND_BAR_HEIGHT = 104;
 
 export const WINDOW_BEZEL_WIDTH = DEFAULT_WINDOW_BEZEL_WIDTH;
 export const WINDOW_BEZEL_TOP = WINDOW_BEZEL_WIDTH;
@@ -98,5 +100,26 @@ export function computeGlanceFrame(
     width,
     height,
     headerHeight: GLANCE_HEADER_HEIGHT
+  };
+}
+
+/**
+ * Compact top-right floating bounds for the Find Bar (`Cmd+F`) inside the
+ * content area so Layer 3 never blocks trackpad/wheel scrolling or mouse clicks
+ * on the webpage underneath.
+ */
+export function computeFindBarBounds(content: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}): { x: number; y: number; width: number; height: number } {
+  const width = Math.min(FIND_BAR_WIDTH, Math.max(240, content.width));
+  const height = Math.min(FIND_BAR_HEIGHT, Math.max(64, content.height));
+  return {
+    x: content.x + Math.max(0, content.width - width),
+    y: content.y,
+    width,
+    height
   };
 }

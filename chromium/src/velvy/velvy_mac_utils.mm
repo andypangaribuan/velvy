@@ -105,7 +105,6 @@ constexpr char kVaultKeychainService[] = "Velvy Vault Master Key";
 constexpr char kVaultKeychainAccount[] = "Velvy";
 constexpr size_t kVaultMasterKeyBytes = 32;
 
-id g_control_release_monitor = nil;
 NSMenu* __weak g_active_context_menu = nil;
 
 NSWindow* ToNSWindow(gfx::NativeWindow window) {
@@ -677,38 +676,6 @@ void CancelActiveNativeContextMenu() {
   if (g_active_context_menu) {
     [g_active_context_menu cancelTrackingWithoutAnimation];
     g_active_context_menu = nil;
-  }
-}
-
-void StartControlReleaseMonitor(base::OnceClosure on_release) {
-  StopControlReleaseMonitor();
-  // Only install the Control-release monitor when Control is physically held
-  // (e.g. real Ctrl+Tab). Menu/programmatic triggers stay open until Enter/Esc.
-  if (([NSEvent modifierFlags] & NSEventModifierFlagControl) == 0) {
-    return;
-  }
-
-  auto task_runner = base::SequencedTaskRunner::GetCurrentDefault();
-  __block base::OnceClosure cb = std::move(on_release);
-  g_control_release_monitor = [NSEvent
-      addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
-                                   handler:^NSEvent*(NSEvent* event) {
-                                     if ((event.modifierFlags &
-                                          NSEventModifierFlagControl) == 0) {
-                                       StopControlReleaseMonitor();
-                                       if (cb) {
-                                         task_runner->PostTask(FROM_HERE,
-                                                               std::move(cb));
-                                       }
-                                     }
-                                     return event;
-                                   }];
-}
-
-void StopControlReleaseMonitor() {
-  if (g_control_release_monitor != nil) {
-    [NSEvent removeMonitor:g_control_release_monitor];
-    g_control_release_monitor = nil;
   }
 }
 

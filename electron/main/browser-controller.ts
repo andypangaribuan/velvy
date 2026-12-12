@@ -895,9 +895,6 @@ export class BrowserController {
       this.metaKeyDown = false;
       this.shiftKeyDown = false;
       this.clearActiveLinkPreviews();
-      if (this.overlay?.type === 'tab-switcher') {
-        this.setOverlay(null);
-      }
       if (this.draggingResize) {
         this.setDraggingResize(null);
       }
@@ -1358,7 +1355,6 @@ export class BrowserController {
       endResizeDrag: () => this.setDraggingResize(null),
       isTabSwitcherOpen: () => this.overlay?.type === 'tab-switcher',
       stepTabSwitcher: (delta) => this.stepTabSwitcher(delta),
-      commitTabSwitcher: (inSplit) => void this.commitTabSwitcher(undefined, Boolean(inSplit)),
       hideOverlay: () => {
         if (this.overlay !== null) {
           this.dismissOverlay();
@@ -5706,7 +5702,15 @@ export class BrowserController {
       const len = this.overlay.entries.length;
       if (len === 0) return;
       const nextIdx = (this.overlay.selectedIndex + delta + len) % len;
-      this.overlay = { ...this.overlay, selectedIndex: nextIdx };
+      this.overlay = {
+        ...this.overlay,
+        selectedIndex: nextIdx,
+        stepNonce: (this.overlay.stepNonce ?? 0) + 1,
+        stepDelta: delta
+      };
+      if (!this.overlayView.webContents.isDestroyed()) {
+        this.overlayView.webContents.focus();
+      }
       this.broadcastSnapshot();
       return;
     }
@@ -5729,7 +5733,8 @@ export class BrowserController {
     this.setOverlay({
       type: 'tab-switcher',
       entries,
-      selectedIndex: initialIndex
+      selectedIndex: initialIndex,
+      stepNonce: 0
     });
   }
 

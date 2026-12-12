@@ -1,7 +1,6 @@
 import type { Input, WebContents } from 'electron';
 import {
   buildComboFromEvent,
-  getPrimaryModifierForCombo,
   normalizeComboString,
   type ShortcutMap
 } from '@shared/shortcuts';
@@ -19,7 +18,6 @@ export interface ShortcutActions {
   endResizeDrag?: () => void;
   isTabSwitcherOpen: () => boolean;
   stepTabSwitcher: (delta: -1 | 1) => void;
-  commitTabSwitcher: (inSplit?: boolean) => void;
   hideOverlay: () => void;
   toggleSidebar: () => void;
   newWindow: () => void;
@@ -110,27 +108,6 @@ export function attachShortcutHandler(
       actions.onModifierState(effectiveMeta, effectiveShift);
     }
 
-    // Release primary modifier of the switcher shortcut commits the Ctrl+Tab switcher HUD
-    if (input.type === 'keyUp') {
-      if (actions.isTabSwitcherOpen()) {
-        const shortcuts = actions.getShortcuts();
-        const commitMod = getPrimaryModifierForCombo(shortcuts.switchPageNext) ?? 'control';
-        const releasedCommitMod =
-          (commitMod === 'control' &&
-            (key === 'control' || input.code === 'ControlLeft' || input.code === 'ControlRight')) ||
-          (commitMod === 'alt' &&
-            (key === 'alt' || input.code === 'AltLeft' || input.code === 'AltRight')) ||
-          (commitMod === 'meta' &&
-            (key === 'meta' || input.code === 'MetaLeft' || input.code === 'MetaRight'));
-
-        if (releasedCommitMod) {
-          event.preventDefault();
-          actions.commitTabSwitcher(false);
-        }
-      }
-      return;
-    }
-
     if (input.type !== 'keyDown') return;
 
     // Escape closes active Resize Drag, Tab Switcher (including Ctrl+Esc), or Overlay/Glance.
@@ -169,23 +146,13 @@ export function attachShortcutHandler(
 
     const tabSwitcherOpen = actions.isTabSwitcherOpen();
 
-    // Fast O(1) bailout for regular text typing (no Cmd/Ctrl/Opt modifier, not Fn key, switcher closed)
+    // Fast O(1) bailout for regular text typing (no Cmd/Ctrl/Opt modifier, not Fn key).
+    // When Tab Switcher is open, Tab / Shift+Tab / ArrowUp / ArrowDown / Enter / typing
+    // flow straight to TabSwitcherModal so the regex search input and filtered list own them.
     const rawCombo = buildComboFromEvent(input);
     const eventCombo = rawCombo ? rawCombo.toLowerCase() : null;
 
     if (!eventCombo) {
-      if (tabSwitcherOpen && !cmd && !alt) {
-        if (key === 'arrowdown' || key === 'arrowright') {
-          event.preventDefault();
-          actions.stepTabSwitcher(1);
-        } else if (key === 'arrowup' || key === 'arrowleft') {
-          event.preventDefault();
-          actions.stepTabSwitcher(-1);
-        } else if (key === 'enter') {
-          event.preventDefault();
-          actions.commitTabSwitcher(shift);
-        }
-      }
       return;
     }
 
@@ -204,16 +171,12 @@ export function attachShortcutHandler(
       return;
     }
 
-    // While Tab Switcher HUD is open, ignore other modified shortcuts
-    if (tabSwitcherOpen) {
-      return;
-    }
-
-    // While transient bar (Command Bar or Find Bar) is open:
-    // - Cmd+W / Cmd+Opt+W closes the bar (never the tab behind it)
-    // - Re-pressing Command Bar / Edit URL / Find re-focuses or switches the bar
-    // - All other tab/navigation shortcuts (Cmd+1..9, Cmd+R, etc.) are blocked behind the bar
-    if (actions.isTransientBarOpen?.()) {
+    // While Tab Switcher or a transient bar (Command Bar / Find Bar) is open:
+    // - Cmd+W / Cmd+Opt+W closes the overlay (never the tab behind it)
+    // - Command Bar / Edit URL / Find chords switch directly to those overlays
+    // - Standard text-editing chords (Cmd+A/C/V/X/Z, Opt typing) pass to the input
+    // - All other tab/navigation shortcuts (Cmd+1..9, Cmd+R, etc.) are ignored behind it
+    if (tabSwitcherOpen || actions.isTransientBarOpen?.()) {
       if (input.isAutoRepeat) return;
       if (hit(s.closeTab) || hit(s.ideCloseTab)) {
         event.preventDefault();

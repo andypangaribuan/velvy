@@ -132,12 +132,6 @@ void ShowNativeContextMenu(const std::vector<NativeMenuItem>& items,
                            base::OnceCallback<void(int)> on_select);
 void CancelActiveNativeContextMenu();
 
-// Monitors `NSEventMaskFlagsChanged` while `Ctrl+Tab` Switcher is open and
-// invokes `on_release` once when the Control modifier key is released.
-// Does nothing if Control is not currently physically held.
-void StartControlReleaseMonitor(base::OnceClosure on_release);
-void StopControlReleaseMonitor();
-
 // Normalized macOS AppKit keyboard / modifier event captured by the per-window
 // local NSEvent monitor before Chrome's NSMenu or CommandDispatcher runs.
 struct NativeKeyEventInfo {

@@ -1147,7 +1147,6 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   peek_close_timer_.Stop();
   sidebar_peek_closing_ = false;
   SetObservedFindHelper(nullptr);
-  StopControlReleaseMonitor();
   CancelActiveNativeContextMenu();
   auto_sleep_timer_.Stop();
   element_picker_poll_timer_.Stop();
@@ -2015,10 +2014,6 @@ void VelvyBrowserHost::CheckHoverPeek() {
 }
 
 void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
-  const std::string* type = ov.FindString("type");
-  if (!type || *type != "tab-switcher") {
-    StopControlReleaseMonitor();
-  }
   if (sidebar_peeking_ || sidebar_peek_closing_) {
     sidebar_peeking_ = false;
     sidebar_peek_closing_ = false;
@@ -2037,7 +2032,6 @@ void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
 }
 
 void VelvyBrowserHost::DismissOverlay() {
-  StopControlReleaseMonitor();
   if (overlay_state_.has_value()) {
     const std::string* type = overlay_state_->FindString("type");
     const std::string* req_id = overlay_state_->FindString("requestId");
@@ -2152,24 +2146,9 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
     return false;
   }
 
-  // Handle modifier release to commit Ctrl+Tab Switcher HUD immediately!
+  // Modifier-only FlagsChanged events never dismiss or commit the Tab Switcher
+  // (Ctrl+Tab opens a sticky searchable modal navigated with Tab / arrows / Enter).
   if (ev.is_flags_changed) {
-    if (IsTabSwitcherOpen()) {
-      const std::string next_combo = ResolveShortcutCombo("switchPageNext");
-      bool released = false;
-      if (next_combo.find("ctrl+") != std::string::npos) {
-        released = !ev.ctrl;
-      } else if (next_combo.find("opt+") != std::string::npos) {
-        released = !ev.opt;
-      } else if (next_combo.find("cmd+") != std::string::npos) {
-        released = !ev.cmd;
-      } else {
-        released = !ev.ctrl;
-      }
-      if (released) {
-        CommitTabSwitcher(std::nullopt, /*in_split=*/false);
-      }
-    }
     return false;
   }
 
@@ -2216,21 +2195,9 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
   const std::string combo = BuildCanonicalCombo(ev);
 
   // Fast O(1) bailout on plain typing (no Cmd/Ctrl/Opt modifier, not Fn key).
+  // When Tab Switcher is open, Tab / Shift+Tab / ArrowUp / ArrowDown / Enter /
+  // typing flow directly to TabSwitcherModal for regex filtering & selection.
   if (combo.empty()) {
-    if (switcher_open && !ev.cmd && !ev.opt) {
-      if (ev.key_token == "ArrowDown" || ev.key_token == "ArrowRight") {
-        OpenTabSwitcher(/*reverse=*/false);
-        return true;
-      }
-      if (ev.key_token == "ArrowUp" || ev.key_token == "ArrowLeft") {
-        OpenTabSwitcher(/*reverse=*/true);
-        return true;
-      }
-      if (ev.key_token == "Enter") {
-        CommitTabSwitcher(std::nullopt, /*in_split=*/ev.shift);
-        return true;
-      }
-    }
     return false;
   }
 
@@ -2239,7 +2206,7 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
     return !expected.empty() && combo == expected;
   };
 
-  // Space Page Switcher (Ctrl+Tab / Ctrl+Shift+Tab) — universal & repeatable!
+  // Space Page Switcher (Ctrl+Tab / Ctrl+Shift+Tab) — opens modal or steps filtered list.
   if (hit("switchPagePrev")) {
     OpenTabSwitcher(/*reverse=*/true);
     return true;
@@ -2249,8 +2216,38 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
     return true;
   }
 
-  // Ignore other modified shortcuts while Tab Switcher HUD is active.
+  // While Tab Switcher is open: allow Cmd+W to dismiss, Command/Find shortcuts
+  // to switch overlays, and macOS text-editing / Option typing chords to reach
+  // the regex search input; block other browser shortcuts behind the modal.
   if (switcher_open) {
+    if (ev.is_repeat) return false;
+    if (hit("closeTab") || hit("ideCloseTab")) {
+      DismissOverlay();
+      return true;
+    }
+    if (hit("commandBar") || hit("ideCommandBar")) {
+      OpenCommandBar("new-tab");
+      return true;
+    }
+    if (hit("editUrl") || hit("ideEditUrl")) {
+      OpenCommandBar("current-tab");
+      return true;
+    }
+    if (hit("findInPage") || hit("ideFindInPage")) {
+      OpenFindBar();
+      return true;
+    }
+    if (ev.cmd && !ev.ctrl && !ev.opt) {
+      if (ev.key_token == "A" || ev.key_token == "C" || ev.key_token == "V" ||
+          ev.key_token == "X" || ev.key_token == "Z" ||
+          ev.key_token == "ArrowLeft" || ev.key_token == "ArrowRight" ||
+          ev.key_token == "Backspace" || ev.key_token == "Delete") {
+        return false;
+      }
+    }
+    if (ev.opt && !ev.cmd && !ev.ctrl) {
+      return false;
+    }
     return true;
   }
 
@@ -2613,6 +2610,10 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
 
     case IDC_CLOSE_TAB:
+      if (IsTabSwitcherOpen() || IsTransientBarOpen() || IsBlockingModalOpen()) {
+        DismissOverlay();
+        return true;
+      }
       if (ide_mode) return true;
       CloseFocusedTabOrPane();
       return true;
@@ -2812,7 +2813,10 @@ content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
   const bool is_key_down =
       event.GetType() == blink::WebInputEvent::Type::kRawKeyDown ||
       event.GetType() == blink::WebInputEvent::Type::kKeyDown;
-  const bool is_key_up = event.GetType() == blink::WebInputEvent::Type::kKeyUp;
+
+  if (!is_key_down) {
+    return content::KeyboardEventProcessingResult::NOT_HANDLED;
+  }
 
   const int mods = event.GetModifiers();
   const bool meta = (mods & blink::WebInputEvent::kMetaKey) != 0;
@@ -2820,18 +2824,6 @@ content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
   const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
   const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
   const int key = event.windows_key_code;
-
-  const bool switcher_open = IsTabSwitcherOpen();
-
-  // Fallback Ctrl keyUp (primary path on macOS is AppKit FlagsChanged monitor).
-  if (is_key_up && key == ui::VKEY_CONTROL && switcher_open) {
-    CommitTabSwitcher(std::nullopt, /*in_split=*/false);
-    return content::KeyboardEventProcessingResult::HANDLED;
-  }
-
-  if (!is_key_down) {
-    return content::KeyboardEventProcessingResult::NOT_HANDLED;
-  }
 
   // Convert NativeWebKeyboardEvent into NativeKeyEventInfo so synthetic CDP /
   // non-AppKit keyboard events share the exact same shortcut engine!
@@ -5184,6 +5176,34 @@ bool VelvyBrowserHost::AutofillPasswordOnActivePage(
 // ---------------------------------------------------------------------------
 
 void VelvyBrowserHost::OpenTabSwitcher(bool reverse) {
+  // Fast-path when already open: keep the existing entries intact and emit
+  // stepNonce + stepDelta so TabSwitcherModal steps through its filtered list.
+  if (overlay_state_.has_value()) {
+    if (const std::string* type = overlay_state_->FindString("type");
+        type && *type == "tab-switcher") {
+      if (const auto* existing = overlay_state_->FindList("entries");
+          existing && !existing->empty()) {
+        const int n = static_cast<int>(existing->size());
+        const int cur = overlay_state_->FindInt("selectedIndex").value_or(0);
+        const int delta = reverse ? -1 : 1;
+        const int next_index = (cur + delta + n) % n;
+        const int next_nonce =
+            overlay_state_->FindInt("stepNonce").value_or(0) + 1;
+        overlay_state_->Set("selectedIndex", next_index);
+        overlay_state_->Set("stepNonce", next_nonce);
+        overlay_state_->Set("stepDelta", delta);
+        if (overlay_web_view_ && !IsOverlayFocused()) {
+          overlay_web_view_->RequestFocus();
+          if (overlay_web_view_->GetWebContents()) {
+            overlay_web_view_->GetWebContents()->Focus();
+          }
+        }
+        BroadcastSnapshotNow();
+        return;
+      }
+    }
+  }
+
   base::ListValue entries;
   const std::string active_id = space_active_tab_id_[active_space_id_];
   const std::string split_id = space_split_right_tab_id_[active_space_id_];
@@ -5289,43 +5309,25 @@ void VelvyBrowserHost::OpenTabSwitcher(bool reverse) {
   if (entries.empty()) return;
 
   const int n = static_cast<int>(entries.size());
-  int next_index = 0;
-  const bool already_open =
-      overlay_state_.has_value() && overlay_state_->FindString("type") &&
-      *overlay_state_->FindString("type") == "tab-switcher";
-  if (already_open) {
-    int cur = overlay_state_->FindInt("selectedIndex").value_or(0);
-    next_index = (cur + (reverse ? -1 : 1) + n) % n;
-  } else {
-    int active_idx = 0;
-    for (int i = 0; i < n; ++i) {
-      if (entries[i].GetDict().FindBool("isActive").value_or(false)) {
-        active_idx = i;
-        break;
-      }
+  int active_idx = 0;
+  for (int i = 0; i < n; ++i) {
+    if (entries[i].GetDict().FindBool("isActive").value_or(false)) {
+      active_idx = i;
+      break;
     }
-    next_index = (active_idx + (reverse ? -1 : 1) + n) % n;
   }
+  const int next_index = (active_idx + (reverse ? -1 : 1) + n) % n;
 
   base::DictValue ov;
   ov.Set("type", "tab-switcher");
   ov.Set("entries", std::move(entries));
   ov.Set("selectedIndex", next_index);
+  ov.Set("stepNonce", 0);
   ShowOverlayState(std::move(ov));
-
-  // Commit automatically the moment the user releases the Control key on macOS!
-  if (!already_open) {
-    StartControlReleaseMonitor(base::BindOnce(
-        [](base::WeakPtr<VelvyBrowserHost> self) {
-          if (self) self->CommitTabSwitcher(std::nullopt, /*in_split=*/false);
-        },
-        weak_factory_.GetWeakPtr()));
-  }
 }
 
 void VelvyBrowserHost::CommitTabSwitcher(std::optional<int> explicit_index,
                                          bool in_split) {
-  StopControlReleaseMonitor();
   std::string chosen_tab_id;
   if (overlay_state_.has_value()) {
     const std::string* type = overlay_state_->FindString("type");

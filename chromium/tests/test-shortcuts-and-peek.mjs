@@ -266,24 +266,67 @@ try {
     `tabs=${snap.tabs.length}/${tabCountBefore}`
   );
 
-  // 5. Ctrl+Tab & Ctrl+Shift+Tab Space Page Switcher + Enter commit
+  // 5. Sticky Ctrl+Tab Space Page Switcher: stays open on Ctrl release, Tab/Shift+Tab cycles, regex search filters + Enter commits
   dispatchMacKey(pageACdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 });
   await sleep(250);
+  // Releasing Control must NOT dismiss or auto-commit the switcher
+  dispatchMacKey(overlay, { key: 'Control', code: 'ControlLeft', vk: 17, modifiers: 0, type: 'keyUp' });
+  await sleep(200);
   snap = await shell.eval('window.velvy.getSnapshot()');
   const openedSwitcher = snap.overlay?.type === 'tab-switcher' && snap.overlay.entries.length === 2;
   const sel1 = snap.overlay?.selectedIndex;
+  const inputFocused = await overlay.eval(
+    `document.activeElement?.tagName === 'INPUT' && document.activeElement?.getAttribute('aria-label')?.includes('regular expression')`
+  );
+  // Plain Tab cycles selection forward; Shift+Tab cycles back; Ctrl+Shift+Tab also steps
+  dispatchMacKey(overlay, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 0 });
+  await sleep(200);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const selAfterTab = snap.overlay?.selectedIndex;
+  dispatchMacKey(overlay, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 8 });
+  await sleep(200);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const selAfterShiftTab = snap.overlay?.selectedIndex;
   dispatchMacKey(overlay, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 | 8 });
   await sleep(200);
   snap = await shell.eval('window.velvy.getSnapshot()');
-  const sel2 = snap.overlay?.selectedIndex;
-  const chosenId = snap.overlay?.entries?.[snap.overlay.selectedIndex]?.tabId;
+  const selAfterCtrlShiftTab = snap.overlay?.selectedIndex;
+  // Type regex matching only Page B URL/title via CDP Input.insertText
+  await overlay.send('Input.insertText', { text: '^Page\\s+B$|/page-b' });
+  await sleep(200);
+  const regexCheck = await overlay.eval(`(() => {
+    const input = document.querySelector('input[type="text"]');
+    const rows = Array.from(document.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Page A') || b.textContent?.includes('Page B')
+    );
+    const hasRegexBadge = document.body.innerText.includes('1 / 2 pages');
+    return { val: input?.value || '', rowCount: rows.length, rowText: rows[0]?.textContent || '', hasRegexBadge };
+  })()`);
+  // Verify invalid/incomplete regex degrades cleanly to Literal mode without throwing
+  await overlay.send('Input.insertText', { text: '(' });
+  await sleep(150);
+  const literalFallbackOk = await overlay.eval(`document.body.innerText.includes('Literal')`);
+  // Clear trailing '(' with Backspace so regex matches Page B again, then commit with Enter
+  dispatchMacKey(overlay, { key: 'Backspace', code: 'Backspace', vk: 8 });
+  await sleep(200);
   dispatchMacKey(overlay, { key: 'Enter', code: 'Enter', vk: 13 });
   await sleep(300);
   snap = await shell.eval('window.velvy.getSnapshot()');
+  const tabBId = snap.tabs.find((t) => t.url.includes('/page-b'))?.id;
   record(
-    '5. Ctrl+Tab / Ctrl+Shift+Tab switcher cycles and commits cleanly',
-    openedSwitcher && sel1 !== sel2 && snap.overlay === null && snap.activeTabId === chosenId,
-    `sel=${sel1}->${sel2}`
+    '5. Sticky Ctrl+Tab switcher: Control release keeps open, Tab cycles, regex filters & Enter commits',
+    openedSwitcher &&
+      inputFocused &&
+      selAfterTab !== sel1 &&
+      selAfterShiftTab === sel1 &&
+      selAfterCtrlShiftTab !== sel1 &&
+      regexCheck.rowCount === 1 &&
+      regexCheck.rowText.includes('Page B') &&
+      regexCheck.hasRegexBadge &&
+      literalFallbackOk &&
+      snap.overlay === null &&
+      snap.activeTabId === tabBId,
+    `sel=${sel1}->${selAfterTab}->${selAfterShiftTab}->${selAfterCtrlShiftTab}, regexRows=${regexCheck.rowCount}, literalFallback=${literalFallbackOk}`
   );
 
   await shell.eval(`window.velvy.activateTab(${JSON.stringify(tabA.id)})`);

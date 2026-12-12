@@ -443,6 +443,8 @@ export type OverlayState =
       type: 'tab-switcher';
       entries: TabSwitcherEntry[];
       selectedIndex: number;
+      stepNonce?: number;
+      stepDelta?: -1 | 1;
     }
   | {
       type: 'find';

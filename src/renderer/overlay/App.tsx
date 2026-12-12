@@ -197,6 +197,8 @@ export const OverlayApp: React.FC = () => {
           snapshot={snapshot}
           entries={ov.entries}
           selectedIndex={ov.selectedIndex}
+          stepNonce={ov.stepNonce}
+          stepDelta={ov.stepDelta}
         />
       );
     case 'find':

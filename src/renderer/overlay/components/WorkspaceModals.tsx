@@ -22,7 +22,7 @@ export const ShortcutsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snapsh
   const s = resolveShortcuts(snapshot.config.shortcuts);
   const rows: Array<[string, string, string]> = [
     [
-      'Switch Space Page (Active + Pinned)',
+      'Switch Space Page (Regex Search + Tab)',
       `${formatShortcutDisplay(s.switchPageNext)} / ${formatShortcutDisplay(s.switchPagePrev)}`,
       `${formatShortcutDisplay(s.switchPageNext)} / ${formatShortcutDisplay(s.switchPagePrev)}`
     ],

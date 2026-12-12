@@ -17,6 +17,7 @@ export interface LayoutState {
   windowOuterCornerRadius: number;
   sidebarCollapsed: boolean;
   sidebarPeeking: boolean;
+  sidebarPeekClosing: boolean;
   sidebarWidth: number;
   sidebarOffset: number; // Animated current width: 0 .. sidebarWidth
   splitRatio: number; // 0.2 .. 0.8
@@ -250,7 +251,7 @@ export class LayoutManager {
     const glanceView = state.glanceView;
     const peekingOnly =
       state.sidebarCollapsed &&
-      state.sidebarPeeking &&
+      (state.sidebarPeeking || state.sidebarPeekClosing) &&
       !state.overlayVisible &&
       !state.draggingResize &&
       !glanceView &&

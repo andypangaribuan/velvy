@@ -400,6 +400,8 @@ try {
   let realCursorPeeked = false;
   let realCursorRetracted = false;
   let peekOverlayMounted = false;
+  let peekOverlayShown = false;
+  let peekOverlayUnmountedAfterRetract = false;
   let peekOverlayCompact = false;
   let pageUnresizedOnPeek = false;
   let pageUnresizedOnRetract = false;
@@ -418,16 +420,17 @@ try {
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
     );
-    await sleep(350);
+    await sleep(380);
     const snapPeeking = await shell.eval('window.velvy.getSnapshot()');
     realCursorPeeked =
       snapPeeking.config.sidebarCollapsed === true &&
       snapPeeking.sidebarCollapsed === false &&
       snapPeeking.sidebarPeeking === true;
     const peekInfo = await overlay.eval(
-      `({ mounted: Boolean(document.querySelector('[data-velvy-peek-sidebar]')), w: window.innerWidth })`
+      `(() => { const el = document.querySelector('[data-velvy-peek-sidebar]'); return { mounted: Boolean(el), shown: el?.getAttribute('data-velvy-peek-shown') === 'true', w: window.innerWidth }; })()`
     );
     peekOverlayMounted = peekInfo.mounted === true;
+    peekOverlayShown = peekInfo.shown === true;
     peekOverlayCompact = peekInfo.w >= 200 && peekInfo.w < Math.round(winGeom.w * 0.5);
     const pageWidthPeeking = await pageACdp.eval('window.innerWidth');
     pageUnresizedOnPeek = pageWidthPeeking === pageWidthCollapsed;
@@ -440,15 +443,18 @@ try {
       ],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
     );
-    await sleep(450);
+    await sleep(500);
     const snapRetracted = await shell.eval('window.velvy.getSnapshot()');
     realCursorRetracted =
       snapRetracted.config.sidebarCollapsed === true &&
       snapRetracted.sidebarCollapsed === true &&
       snapRetracted.sidebarPeeking === false;
+    peekOverlayUnmountedAfterRetract = !(await overlay.eval(
+      `Boolean(document.querySelector('[data-velvy-peek-sidebar]'))`
+    ));
     const pageWidthRetracted = await pageACdp.eval('window.innerWidth');
     pageUnresizedOnRetract = pageWidthRetracted === pageWidthCollapsed;
-    hoverDetail = `win=(${winGeom.x},${winGeom.y}), pageW=${pageWidthCollapsed}->${pageWidthPeeking}->${pageWidthRetracted}, ovW=${peekInfo.w}, mounted=${peekOverlayMounted}, peeked=${realCursorPeeked}, retracted=${realCursorRetracted}`;
+    hoverDetail = `win=(${winGeom.x},${winGeom.y}), pageW=${pageWidthCollapsed}->${pageWidthPeeking}->${pageWidthRetracted}, ovW=${peekInfo.w}, shown=${peekOverlayShown}, unmounted=${peekOverlayUnmountedAfterRetract}`;
   } catch (err) {
     hoverDetail = `cursor warp error: ${err.message}`;
   }
@@ -464,13 +470,15 @@ try {
     pageWidthExpanded < pageWidthCollapsed;
 
   record(
-    '9. Cmd+. sidebar toggle & floating overlay Hover-to-Peek (zero page resize, compact Layer 3)',
+    '9. Cmd+. sidebar toggle & smooth floating overlay Hover-to-Peek (zero page resize, clean slide-out unmount)',
     collapsedByCmdDot &&
       realCursorPeeked &&
       peekOverlayMounted &&
+      peekOverlayShown &&
       peekOverlayCompact &&
       pageUnresizedOnPeek &&
       realCursorRetracted &&
+      peekOverlayUnmountedAfterRetract &&
       pageUnresizedOnRetract &&
       expandedAgain,
     hoverDetail

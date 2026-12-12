@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { getWindowFrameInsets } from '@shared/layout';
 import { Sidebar } from '../shared/Sidebar';
 import { useSnapshot } from '../shared/useSnapshot';
@@ -71,13 +71,53 @@ export const OverlayApp: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeOverlay]);
 
-  // Dismiss floating Hover-to-Peek sidebar on Escape when focused inside it
+  // Smooth GPU slide-in / slide-out lifecycle for floating Hover-to-Peek Sidebar.
+  // Double-rAF defers the entrance transition until after React commit + GPU layer paint
+  // so frame 1 never stutters; 210ms exit hold lets it glide smoothly off the left edge.
   const isFloatingPeek = Boolean(
     snapshot?.sidebarPeeking &&
       !activeOverlay &&
       !snapshot?.glance &&
       !snapshot?.draggingResize
   );
+  const [peekRendered, setPeekRendered] = useState(false);
+  const [peekShown, setPeekShown] = useState(false);
+
+  const hasSnapshot = Boolean(snapshot);
+  const hasOverlay = Boolean(activeOverlay);
+  const hasGlance = Boolean(snapshot?.glance);
+  const hasDrag = Boolean(snapshot?.draggingResize);
+  const isDockedCollapsed = Boolean(snapshot?.config.sidebarCollapsed);
+
+  useEffect(() => {
+    if (!hasSnapshot || hasOverlay || hasGlance || hasDrag || !isDockedCollapsed) {
+      setPeekShown(false);
+      setPeekRendered(false);
+      return;
+    }
+
+    if (isFloatingPeek) {
+      setPeekRendered(true);
+      let raf1 = 0;
+      let raf2 = 0;
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setPeekShown(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+
+    setPeekShown(false);
+    const timer = setTimeout(() => {
+      setPeekRendered(false);
+    }, 210);
+    return () => clearTimeout(timer);
+  }, [isFloatingPeek, hasSnapshot, hasOverlay, hasGlance, hasDrag, isDockedCollapsed]);
+
   useEffect(() => {
     if (!isFloatingPeek) return;
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -135,8 +175,8 @@ export const OverlayApp: React.FC = () => {
         />
       );
     }
-    if (snapshot.sidebarPeeking) {
-      return <Sidebar snapshot={snapshot} mode="peek" />;
+    if (peekRendered || snapshot.sidebarPeeking) {
+      return <Sidebar snapshot={snapshot} mode="peek" peekShown={peekShown} />;
     }
     return null;
   }

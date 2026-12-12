@@ -37,6 +37,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view.h"
 #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
 #include "chrome/browser/ui/views/frame/top_container_view.h"
@@ -69,6 +70,7 @@
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/storage_partition.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/disable_reason.h"
 #include "extensions/browser/extension_registrar.h"
@@ -95,6 +97,7 @@
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/image/image.h"
 #include "ui/native_theme/native_theme.h"
+#include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
@@ -1141,6 +1144,8 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   RemoveWindowKeyMonitor(native_key_monitor_id_);
   native_key_monitor_id_ = 0;
   hover_peek_timer_.Stop();
+  peek_close_timer_.Stop();
+  sidebar_peek_closing_ = false;
   SetObservedFindHelper(nullptr);
   StopControlReleaseMonitor();
   CancelActiveNativeContextMenu();
@@ -1327,6 +1332,13 @@ void VelvyBrowserHost::LayoutBrowserView() {
     }
     if (active_wc) {
       SetBoundsIfChanged(mcv, left_rect);
+      if (active_wc->GetVisibility() != content::Visibility::VISIBLE) {
+        mcv->DeprecatedLayoutImmediately();
+        if (auto* acv = mcv->GetActiveContentsView(); acv && acv->holder()) {
+          acv->holder()->DeprecatedLayoutImmediately();
+        }
+        active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
+      }
       if (mcv->layer()) {
         if (mcv->layer()->opacity() != 1.0f) {
           mcv->layer()->SetOpacity(1.0f);
@@ -1352,11 +1364,27 @@ void VelvyBrowserHost::LayoutBrowserView() {
         child_count >= 3 ? child_count - 3 : (child_count > 0 ? child_count - 1 : 0);
     EnsureChildIndex(browser_view_, split_right_web_view_, split_idx);
     if (has_split) {
-      if (split_right_web_view_->GetWebContents() != right_wc) {
+      const bool right_wc_changed =
+          (split_right_web_view_->GetWebContents() != right_wc);
+      if (right_wc_changed) {
         split_right_web_view_->SetWebContents(right_wc);
       }
+      const bool was_hidden = !split_right_web_view_->GetVisible();
       SetVisibleIfChanged(split_right_web_view_, true);
       SetBoundsIfChanged(split_right_web_view_, right_rect);
+      if (right_wc_changed || was_hidden ||
+          right_wc->GetVisibility() != content::Visibility::VISIBLE) {
+        // Detaching a WebContents from multi_contents_view_ (e.g. SwapSplitPanes
+        // or opening a background tab into Split View) calls ViewsHostableDetach()
+        // which hides its macOS NSView and sets Visibility::HIDDEN. When
+        // split_right_web_view_ already has the same bounds & visibility, neither
+        // SetVisible nor SetBounds triggers NativeViewHost::Layout() -> ShowWidget().
+        // Force holder layout and mark WebContents VISIBLE so the pane paints immediately.
+        if (split_right_web_view_->holder()) {
+          split_right_web_view_->holder()->DeprecatedLayoutImmediately();
+        }
+        right_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
+      }
       if (split_right_web_view_->layer() && last_split_inner_radius_ != inner_r) {
         last_split_inner_radius_ = inner_r;
         split_right_web_view_->layer()->SetRoundedCornerRadius(
@@ -1373,7 +1401,8 @@ void VelvyBrowserHost::LayoutBrowserView() {
   }
 
   // Layer 3: Transparent Overlay WebView above Layer 2 (also hosts floating Hover-to-Peek Sidebar).
-  const bool peeking_only = !fullscreen && collapsed && sidebar_peeking_ &&
+  const bool peeking_only = !fullscreen && collapsed &&
+                            (sidebar_peeking_ || sidebar_peek_closing_) &&
                             !overlay_state_.has_value() && !glance_active_ &&
                             dragging_resize_.empty();
   const bool overlay_needed = overlay_state_.has_value() || glance_active_ ||
@@ -1715,6 +1744,8 @@ void VelvyBrowserHost::ToggleSidebar() {
   store->mutable_config().Set("sidebarCollapsed", next_collapsed);
   store->Save();
   sidebar_peeking_ = false;
+  sidebar_peek_closing_ = false;
+  peek_close_timer_.Stop();
   hover_leave_since_.reset();
   SyncHoverPeekWatcher();
   LayoutBrowserView();
@@ -1875,6 +1906,24 @@ void VelvyBrowserHost::SetSidebarPeek(bool peeking) {
   }
   sidebar_peeking_ = peeking;
   hover_leave_since_.reset();
+  if (peeking) {
+    peek_close_timer_.Stop();
+    sidebar_peek_closing_ = false;
+  } else {
+    // Keep overlay_web_view_ visible slightly past the 200ms slide-out + 210ms
+    // React unmount so background throttling never defers unmount.
+    peek_close_timer_.Stop();
+    sidebar_peek_closing_ = true;
+    peek_close_timer_.Start(
+        FROM_HERE, base::Milliseconds(250),
+        base::BindOnce(
+            [](base::WeakPtr<VelvyBrowserHost> self) {
+              if (!self) return;
+              self->sidebar_peek_closing_ = false;
+              self->LayoutBrowserView();
+            },
+            weak_factory_.GetWeakPtr()));
+  }
   LayoutBrowserView();
   BroadcastSnapshotNow();
   if (!peeking && !overlay_state_.has_value()) {
@@ -1890,9 +1939,11 @@ void VelvyBrowserHost::SyncHoverPeekWatcher() {
   const bool peek_enabled = cfg.FindBool("hoverPeekEnabled").value_or(true);
   if (!collapsed || !peek_enabled) {
     hover_peek_timer_.Stop();
+    peek_close_timer_.Stop();
     hover_leave_since_.reset();
-    if (sidebar_peeking_) {
+    if (sidebar_peeking_ || sidebar_peek_closing_) {
       sidebar_peeking_ = false;
+      sidebar_peek_closing_ = false;
       LayoutBrowserView();
       BroadcastSnapshotNow();
     }
@@ -1900,7 +1951,7 @@ void VelvyBrowserHost::SyncHoverPeekWatcher() {
   }
   if (!hover_peek_timer_.IsRunning()) {
     hover_peek_timer_.Start(
-        FROM_HERE, base::Milliseconds(65),
+        FROM_HERE, base::Milliseconds(40),
         base::BindRepeating(&VelvyBrowserHost::CheckHoverPeek,
                             base::Unretained(this)));
   }
@@ -1968,8 +2019,10 @@ void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
   if (!type || *type != "tab-switcher") {
     StopControlReleaseMonitor();
   }
-  if (sidebar_peeking_) {
+  if (sidebar_peeking_ || sidebar_peek_closing_) {
     sidebar_peeking_ = false;
+    sidebar_peek_closing_ = false;
+    peek_close_timer_.Stop();
     hover_leave_since_.reset();
   }
   overlay_state_ = std::move(ov);
@@ -2920,12 +2973,19 @@ void VelvyBrowserHost::OnTabStripModelChanged(
             std::string dead_id = (*it)->id;
             std::string sp = (*it)->space_id;
             tabs_.erase(it);
+            ClearSavedSplitPairIfContains(sp, dead_id);
             if (space_split_right_tab_id_[sp] == dead_id) {
               space_split_right_tab_id_[sp].clear();
               space_focused_pane_[sp] = "left";
             }
             if (space_active_tab_id_[sp] == dead_id) {
-              space_active_tab_id_[sp] = FindClosestAwakeTabId(sp, dead_id);
+              space_active_tab_id_[sp] = !space_split_right_tab_id_[sp].empty()
+                                             ? space_split_right_tab_id_[sp]
+                                             : FindClosestAwakeTabId(sp, dead_id);
+              if (space_active_tab_id_[sp] == space_split_right_tab_id_[sp]) {
+                space_split_right_tab_id_[sp].clear();
+                space_focused_pane_[sp] = "left";
+              }
             }
           }
           break;
@@ -3069,6 +3129,7 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
   tabs_.push_back(std::move(rec));
 
   if (activate) {
+    ParkActiveSplitPairIfNeeded(active_space_id_, new_id);
     space_active_tab_id_[active_space_id_] = new_id;
     space_focused_pane_[active_space_id_] = "left";
   }
@@ -3419,6 +3480,7 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
   rec->last_activated_at = base::TimeTicks::Now();
 
   if (activate) {
+    ParkActiveSplitPairIfNeeded(target_space_id, rec->id);
     if (space_split_right_tab_id_[active_space_id_] == rec->id) {
       space_split_right_tab_id_[active_space_id_].clear();
     }
@@ -3438,20 +3500,39 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
 }
 
 void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
+  const std::string tab_id = tab.id;
+  const std::string sp = tab.space_id;
   tab.last_activated_at = base::TimeTicks::Now();
   if (!tab.is_sleeping && tab.web_contents) {
     if (activate) {
-      if (space_split_right_tab_id_[tab.space_id] == tab.id) {
-        space_focused_pane_[tab.space_id] = "right";
-        if (tab.web_contents) tab.web_contents->Focus();
-        ScheduleSnapshotBroadcast();
-        return;
+      const std::string& cur_left = space_active_tab_id_[sp];
+      const std::string& cur_right = space_split_right_tab_id_[sp];
+      if (!cur_left.empty() && !cur_right.empty()) {
+        if (cur_right == tab_id) {
+          space_focused_pane_[sp] = "right";
+          if (tab.web_contents) tab.web_contents->Focus();
+          ScheduleSnapshotBroadcast();
+          return;
+        }
+        if (cur_left == tab_id) {
+          space_focused_pane_[sp] = "left";
+          if (tab.web_contents) tab.web_contents->Focus();
+          ScheduleSnapshotBroadcast();
+          return;
+        }
+        // Clicking an unrelated tab parks the Split View pair and shows the clicked tab alone.
+        ParkActiveSplitPairIfNeeded(sp, tab_id);
+        space_active_tab_id_[sp] = tab_id;
+        space_focused_pane_[sp] = "left";
+      } else if (!TryRestoreSavedSplitPair(sp, tab_id)) {
+        space_active_tab_id_[sp] = tab_id;
+        space_focused_pane_[sp] = "left";
       }
-      space_active_tab_id_[tab.space_id] = tab.id;
-      space_focused_pane_[tab.space_id] = "left";
       SyncActiveWebContentsToTabStrip();
       if (!overlay_state_.has_value()) {
-        tab.web_contents->Focus();
+        if (auto* target = FindTabById(tab_id); target && target->web_contents) {
+          target->web_contents->Focus();
+        }
       }
       ScheduleSnapshotBroadcast();
     }
@@ -3461,21 +3542,28 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
       browser_view_->browser(), GURL(tab.url), -1, activate);
   if (!wc) return;
   tabs_.erase(std::remove_if(tabs_.begin(), tabs_.end(),
-                             [wc, &tab](const std::unique_ptr<TabRecord>& t) {
-                               return t.get() != &tab && t->web_contents == wc;
+                             [wc, &tab_id](const std::unique_ptr<TabRecord>& t) {
+                               return t->id != tab_id && t->web_contents == wc;
                              }),
               tabs_.end());
-  tab.web_contents = wc;
-  tab.observer = std::make_unique<TabObserver>(this, wc);
-  tab.is_sleeping = false;
-  tab.last_activated_at = base::TimeTicks::Now();
+  TabRecord* woken = FindTabById(tab_id);
+  if (!woken) return;
+  woken->web_contents = wc;
+  woken->observer = std::make_unique<TabObserver>(this, wc);
+  woken->is_sleeping = false;
+  woken->last_activated_at = base::TimeTicks::Now();
   if (activate) {
-    space_active_tab_id_[tab.space_id] = tab.id;
-    space_focused_pane_[tab.space_id] = "left";
+    ParkActiveSplitPairIfNeeded(sp, tab_id);
+    if (!TryRestoreSavedSplitPair(sp, tab_id)) {
+      space_active_tab_id_[sp] = tab_id;
+      space_focused_pane_[sp] = "left";
+    }
     SyncActiveWebContentsToTabStrip();
     CleanupPlaceholderTabs();
     if (!overlay_state_.has_value()) {
-      wc->Focus();
+      if (auto* target = FindTabById(tab_id); target && target->web_contents) {
+        target->web_contents->Focus();
+      }
     }
   } else {
     CleanupPlaceholderTabs();
@@ -3566,6 +3654,7 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
 
   content::WebContents* wc = (*it)->web_contents;
   tabs_.erase(it);
+  ClearSavedSplitPairIfContains(sp, tab_id);
   space_active_tab_id_[sp] = next_active;
 
   if (wc) {
@@ -3618,38 +3707,147 @@ void VelvyBrowserHost::ReopenClosedTab(const std::string& space_id) {
 // 2-Pane Split View, Favorites, Pinned & Auto-Sleep Policies
 // ---------------------------------------------------------------------------
 
+const VelvyBrowserHost::SavedSplitPair*
+VelvyBrowserHost::GetValidSavedSplitPair(const std::string& space_id) const {
+  auto it = space_saved_split_pair_.find(space_id);
+  if (it == space_saved_split_pair_.end()) return nullptr;
+  const TabRecord* left = FindTabById(it->second.left_tab_id);
+  const TabRecord* right = FindTabById(it->second.right_tab_id);
+  if (!left || !right || left->id == right->id ||
+      left->space_id != space_id || right->space_id != space_id) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+void VelvyBrowserHost::ParkActiveSplitPairIfNeeded(
+    const std::string& space_id,
+    const std::string& incoming_tab_id) {
+  const std::string cur_left = space_active_tab_id_[space_id];
+  const std::string cur_right = space_split_right_tab_id_[space_id];
+  if (!cur_left.empty() && !cur_right.empty() &&
+      incoming_tab_id != cur_left && incoming_tab_id != cur_right) {
+    space_saved_split_pair_[space_id] = {
+        cur_left, cur_right,
+        space_focused_pane_[space_id] == "right" ? "right" : "left"};
+    if (space_id == active_space_id_ && split_right_web_view_) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
+    space_split_right_tab_id_[space_id].clear();
+  }
+}
+
+void VelvyBrowserHost::ClearSavedSplitPairIfContains(
+    const std::string& space_id,
+    const std::string& tab_id) {
+  auto it = space_saved_split_pair_.find(space_id);
+  if (it != space_saved_split_pair_.end() &&
+      (it->second.left_tab_id == tab_id || it->second.right_tab_id == tab_id)) {
+    space_saved_split_pair_.erase(it);
+  }
+}
+
+bool VelvyBrowserHost::TryRestoreSavedSplitPair(const std::string& space_id,
+                                                const std::string& tab_id) {
+  const SavedSplitPair* pair_ptr = GetValidSavedSplitPair(space_id);
+  if (!pair_ptr) {
+    space_saved_split_pair_.erase(space_id);
+    return false;
+  }
+  if (tab_id != pair_ptr->left_tab_id && tab_id != pair_ptr->right_tab_id) {
+    return false;
+  }
+  const SavedSplitPair pair = *pair_ptr;
+  space_saved_split_pair_.erase(space_id);
+
+  // Wake partner tab if it went to sleep while parked.
+  const std::string partner_id =
+      (tab_id == pair.left_tab_id) ? pair.right_tab_id : pair.left_tab_id;
+  if (TabRecord* partner = FindTabById(partner_id);
+      partner && (partner->is_sleeping || !partner->web_contents)) {
+    WakeTab(*partner, /*activate=*/false);
+  }
+
+  space_active_tab_id_[space_id] = pair.left_tab_id;
+  space_split_right_tab_id_[space_id] = pair.right_tab_id;
+  space_focused_pane_[space_id] =
+      (tab_id == pair.right_tab_id) ? "right" : "left";
+  return true;
+}
+
+std::string VelvyBrowserHost::GetOpenInSplitViewMenuLabel(
+    const std::string& space_id,
+    const std::string& target_tab_id) const {
+  auto left_it = space_active_tab_id_.find(space_id);
+  auto right_it = space_split_right_tab_id_.find(space_id);
+  const bool in_split =
+      left_it != space_active_tab_id_.end() && !left_it->second.empty() &&
+      right_it != space_split_right_tab_id_.end() && !right_it->second.empty();
+  if (in_split) {
+    if (!target_tab_id.empty() && target_tab_id == left_it->second) {
+      return "Focus Left Split Pane";
+    }
+    if (!target_tab_id.empty() && target_tab_id == right_it->second) {
+      return "Focus Right Split Pane";
+    }
+    auto fp_it = space_focused_pane_.find(space_id);
+    const bool left_selected =
+        (fp_it == space_focused_pane_.end() || fp_it->second != "right");
+    return left_selected ? "Open in Split View (Replace Left)"
+                         : "Open in Split View (Replace Right)";
+  }
+  return "Open in Split View";
+}
+
 void VelvyBrowserHost::OpenSplitView(const std::string& tab_id_or_url) {
   if (tab_id_or_url.empty()) return;
   const std::string& sp = active_space_id_;
-  std::string right_id;
+  std::string target_id;
 
   if (TabRecord* existing = FindTabById(tab_id_or_url)) {
     if (existing->is_sleeping) {
       WakeTab(*existing, /*activate=*/false);
     }
-    right_id = existing->id;
+    target_id = existing->id;
   } else {
-    right_id = CreateOrNavigateTab(tab_id_or_url, "today", "", "", "", false,
-                                   false, /*activate=*/false);
+    target_id = CreateOrNavigateTab(tab_id_or_url, "today", "", "", "", false,
+                                    false, /*activate=*/false);
   }
-  if (right_id.empty()) return;
+  if (target_id.empty()) return;
+
+  space_saved_split_pair_.erase(sp);
 
   // If no left tab is active yet, open as the primary active tab instead.
-  if (space_active_tab_id_[sp].empty() ||
-      space_active_tab_id_[sp] == right_id) {
-    if (auto* t = FindTabById(right_id)) {
-      WakeTab(*t, true);
+  if (space_active_tab_id_[sp].empty()) {
+    space_active_tab_id_[sp] = target_id;
+    space_split_right_tab_id_[sp].clear();
+    space_focused_pane_[sp] = "left";
+  } else if (!space_split_right_tab_id_[sp].empty()) {
+    // Already in Split View: focus if already one of the two panes, otherwise
+    // replace whichever pane (left or right) is currently selected!
+    if (target_id == space_active_tab_id_[sp]) {
+      space_focused_pane_[sp] = "left";
+    } else if (target_id == space_split_right_tab_id_[sp]) {
+      space_focused_pane_[sp] = "right";
+    } else if (space_focused_pane_[sp] == "left") {
+      space_active_tab_id_[sp] = target_id;
+      space_focused_pane_[sp] = "left";
+    } else {
+      space_split_right_tab_id_[sp] = target_id;
+      space_focused_pane_[sp] = "right";
     }
-    return;
+  } else if (space_active_tab_id_[sp] == target_id) {
+    space_focused_pane_[sp] = "left";
+  } else {
+    space_split_right_tab_id_[sp] = target_id;
+    if (space_split_ratio_.find(sp) == space_split_ratio_.end()) {
+      space_split_ratio_[sp] = 0.5;
+    }
+    space_focused_pane_[sp] = "right";
   }
 
-  space_split_right_tab_id_[sp] = right_id;
-  if (space_split_ratio_.find(sp) == space_split_ratio_.end()) {
-    space_split_ratio_[sp] = 0.5;
-  }
-  space_focused_pane_[sp] = "right";
   SyncActiveWebContentsToTabStrip();
-  if (auto* t = FindTabById(right_id); t && t->web_contents) {
+  if (auto* t = FindTabById(target_id); t && t->web_contents) {
     t->web_contents->Focus();
   }
   SchedulePersistSession();
@@ -3658,6 +3856,7 @@ void VelvyBrowserHost::OpenSplitView(const std::string& tab_id_or_url) {
 
 void VelvyBrowserHost::CloseSplitView(const std::string& pane) {
   const std::string& sp = active_space_id_;
+  space_saved_split_pair_.erase(sp);
   const std::string right_id = space_split_right_tab_id_[sp];
   if (right_id.empty()) return;
 
@@ -3974,7 +4173,7 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                          },
                          weak, tab_id));
     }
-    menu.AddAction("Open in Split View",
+    menu.AddAction(GetOpenInSplitViewMenuLabel(tab->space_id, tab_id),
                    base::BindOnce(
                        [](base::WeakPtr<VelvyBrowserHost> self, std::string id) {
                          if (self) self->OpenSplitView(id);
@@ -4071,6 +4270,7 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                     if (auto* t = self->FindTabById(tid)) {
                       std::string old_sp = t->space_id;
                       t->space_id = target_sp;
+                      self->ClearSavedSplitPairIfContains(old_sp, tid);
                       if (self->space_active_tab_id_[old_sp] == tid) {
                         self->space_active_tab_id_[old_sp] =
                             self->FindClosestAwakeTabId(old_sp, tid);
@@ -4230,7 +4430,7 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                          weak, space_id, pin_id));
     }
     menu.AddSeparator();
-    menu.AddAction("Open in Split View",
+    menu.AddAction(GetOpenInSplitViewMenuLabel(space_id, rt_id),
                    base::BindOnce(
                        [](base::WeakPtr<VelvyBrowserHost> self,
                           std::string sp_id, std::string pid) {
@@ -4438,7 +4638,7 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                          self->ShowOverlayState(std::move(ov));
                        },
                        weak, space_id, fav_id));
-    menu.AddAction("Open in Split View",
+    menu.AddAction(GetOpenInSplitViewMenuLabel(space_id, rt_id),
                    base::BindOnce(
                        [](base::WeakPtr<VelvyBrowserHost> self,
                           std::string sp_id, std::string fid) {
@@ -4573,7 +4773,7 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                        if (self) self->OpenGlance(u);
                      },
                      weak, url));
-  menu.AddAction("Open in Split View",
+  menu.AddAction(GetOpenInSplitViewMenuLabel(space_id, ""),
                  base::BindOnce(
                      [](base::WeakPtr<VelvyBrowserHost> self, std::string u) {
                        if (self) self->OpenSplitView(u);
@@ -5160,8 +5360,10 @@ void VelvyBrowserHost::CommitTabSwitcher(std::optional<int> explicit_index,
 void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
   const std::string url = ResolveUrlOrSearch(raw_url);
   if (url.empty()) return;
-  if (sidebar_peeking_) {
+  if (sidebar_peeking_ || sidebar_peek_closing_) {
     sidebar_peeking_ = false;
+    sidebar_peek_closing_ = false;
+    peek_close_timer_.Stop();
     hover_leave_since_.reset();
   }
   CloseGlance();
@@ -5532,6 +5734,15 @@ base::DictValue VelvyBrowserHost::BuildSnapshot() const {
     snap.Set("splitRightTabId", split_it->second);
   } else {
     snap.Set("splitRightTabId", base::Value());
+  }
+
+  if (const SavedSplitPair* sp_pair = GetValidSavedSplitPair(active_space_id_)) {
+    base::DictValue pair_dict;
+    pair_dict.Set("leftTabId", sp_pair->left_tab_id);
+    pair_dict.Set("rightTabId", sp_pair->right_tab_id);
+    snap.Set("savedSplitPair", std::move(pair_dict));
+  } else {
+    snap.Set("savedSplitPair", base::Value());
   }
 
   auto fp_it = space_focused_pane_.find(active_space_id_);
@@ -6582,6 +6793,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     if (auto* t = FindTabById(args[0].GetString())) {
       std::string old_sp = t->space_id;
       t->space_id = args[1].GetString();
+      ClearSavedSplitPairIfContains(old_sp, t->id);
       if (space_split_right_tab_id_[old_sp] == t->id) {
         CloseSplitView("right");
       }
@@ -6794,6 +7006,12 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:begin-resize-drag" && !args.empty() &&
       args[0].is_string()) {
+    if (sidebar_peeking_ || sidebar_peek_closing_) {
+      sidebar_peeking_ = false;
+      sidebar_peek_closing_ = false;
+      peek_close_timer_.Stop();
+      hover_leave_since_.reset();
+    }
     dragging_resize_ = args[0].GetString();
     LayoutBrowserView();
     ScheduleSnapshotBroadcast();

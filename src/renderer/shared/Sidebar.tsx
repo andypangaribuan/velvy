@@ -86,6 +86,7 @@ const FaviconImg: React.FC<{ src?: string; fallback: React.ReactNode; className?
 export interface SidebarProps {
   snapshot: BrowserSnapshot;
   mode: 'docked' | 'peek';
+  peekShown?: boolean;
   activeDragMode?: 'sidebar' | 'split' | null;
   onStartResizeDrag?: (e: React.MouseEvent, mode: 'sidebar' | 'split') => void;
 }
@@ -93,6 +94,7 @@ export interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({
   snapshot,
   mode,
+  peekShown = true,
   activeDragMode = null,
   onStartResizeDrag
 }) => {
@@ -272,6 +274,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ): React.ReactNode => {
     const rt = findRuntimeTabForFavorite(fav.id);
     const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
+    const isActiveLeft = Boolean(rt && leftTab && rightTab && rt.id === snapshot.activeTabId);
+    const isActiveRight = Boolean(rt && leftTab && rightTab && rt.id === snapshot.splitRightTabId);
+    const isSavedLeft = Boolean(rt && !rightTab && snapshot.savedSplitPair?.leftTabId === rt.id);
+    const isSavedRight = Boolean(rt && !rightTab && snapshot.savedSplitPair?.rightTabId === rt.id);
     const isMounted = Boolean(rt && !rt.isSleeping);
     const isSleeping = Boolean(rt && rt.isSleeping);
     const isDragOver =
@@ -379,6 +385,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
               style={isActive ? undefined : { backgroundColor: accent }}
             />
           )
+        )}
+
+        {/* Split View pair badge (hidden on hover while quick action buttons appear) */}
+        {(isActiveLeft || isActiveRight || isSavedLeft || isSavedRight) && (
+          <span
+            title={
+              isActiveLeft || isActiveRight
+                ? `Split View (${isActiveLeft ? 'Left' : 'Right'} pane)`
+                : `Paired in Split View (${isSavedLeft ? 'Left' : 'Right'} pane) — click to restore`
+            }
+            className={`absolute top-1 right-1 group-hover:hidden text-[8px] leading-none px-1 py-0.5 rounded ${
+              isActiveLeft || isActiveRight
+                ? (isActiveLeft && snapshot.focusedPane === 'left') ||
+                  (isActiveRight && snapshot.focusedPane === 'right')
+                  ? 'bg-indigo-500/40 text-indigo-100 font-semibold'
+                  : 'bg-indigo-500/20 text-indigo-200/80'
+                : 'bg-white/[0.08] text-white/45'
+            }`}
+          >
+            {isActiveLeft || isSavedLeft ? 'L' : 'R'}
+          </span>
         )}
 
         {/* Quick hover edit / split buttons */}
@@ -512,6 +539,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
     const rt = findRuntimeTabForPinned(item.id);
     const isActive = rt && (rt.id === snapshot.activeTabId || rt.id === snapshot.splitRightTabId);
+    const isActiveLeft = Boolean(rt && leftTab && rightTab && rt.id === snapshot.activeTabId);
+    const isActiveRight = Boolean(rt && leftTab && rightTab && rt.id === snapshot.splitRightTabId);
+    const isSavedLeft = Boolean(rt && !rightTab && snapshot.savedSplitPair?.leftTabId === rt.id);
+    const isSavedRight = Boolean(rt && !rightTab && snapshot.savedSplitPair?.rightTabId === rt.id);
     const isMounted = Boolean(rt && !rt.isSleeping);
     const isRenaming = renaming?.targetType === 'pinned' && renaming.id === item.id;
     const displayTitle = rt?.customTitle || item.customTitle || rt?.title || item.title;
@@ -680,6 +711,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
             );
           })()}
 
+        {!isRenaming && (isActiveLeft || isActiveRight || isSavedLeft || isSavedRight) && (
+          <span
+            title={
+              isActiveLeft || isActiveRight
+                ? `Split View (${isActiveLeft ? 'Left' : 'Right'} pane)`
+                : `Paired in Split View (${isSavedLeft ? 'Left' : 'Right'} pane) — click to restore`
+            }
+            className={`text-[9px] px-1 rounded shrink-0 ${
+              isActiveLeft || isActiveRight
+                ? (isActiveLeft && snapshot.focusedPane === 'left') ||
+                  (isActiveRight && snapshot.focusedPane === 'right')
+                  ? 'bg-indigo-500/35 text-indigo-100 font-semibold'
+                  : 'bg-indigo-500/20 text-indigo-200/80'
+                : 'bg-white/[0.08] text-white/45'
+            }`}
+          >
+            {isActiveLeft || isSavedLeft ? 'L' : 'R'}
+          </span>
+        )}
+
         {!isRenaming && isMounted && (
           <span
             data-velvy-pinned-dot={isActive ? 'active' : 'open'}
@@ -742,6 +793,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const isLeft = tab.id === snapshot.activeTabId;
     const isRight = tab.id === snapshot.splitRightTabId;
     const isActive = isLeft || isRight;
+    const isActiveSplitLeft = Boolean(leftTab && rightTab && isLeft);
+    const isSavedSplitLeft = Boolean(!rightTab && snapshot.savedSplitPair?.leftTabId === tab.id);
+    const isSavedSplitRight = Boolean(!rightTab && snapshot.savedSplitPair?.rightTabId === tab.id);
     const isRenaming = renaming?.targetType === 'tab' && renaming.id === tab.id;
     const displayTitle = tab.customTitle || tab.title || getDisplayHost(tab.url);
     const isDragOver = dragItem?.kind === 'today' && dragOverId === tab.id && dragItem.id !== tab.id;
@@ -912,9 +966,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
             IDE
           </span>
         )}
-        {!isRenaming && isRight && (
-          <span className="text-[9px] px-1 rounded bg-indigo-500/25 text-indigo-200 shrink-0">
-            R
+        {!isRenaming && (isActiveSplitLeft || isRight || isSavedSplitLeft || isSavedSplitRight) && (
+          <span
+            title={
+              isActiveSplitLeft || isRight
+                ? `Split View (${isActiveSplitLeft ? 'Left' : 'Right'} pane)`
+                : `Paired in Split View (${isSavedSplitLeft ? 'Left' : 'Right'} pane) — click to restore`
+            }
+            className={`text-[9px] px-1 rounded shrink-0 ${
+              isActiveSplitLeft || isRight
+                ? (isActiveSplitLeft && snapshot.focusedPane === 'left') ||
+                  (isRight && snapshot.focusedPane === 'right')
+                  ? 'bg-indigo-500/35 text-indigo-100 font-semibold'
+                  : 'bg-indigo-500/20 text-indigo-200/80'
+                : 'bg-white/[0.08] text-white/45'
+            }`}
+          >
+            {isActiveSplitLeft || isSavedSplitLeft ? 'L' : 'R'}
           </span>
         )}
 
@@ -957,7 +1025,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   // Docked sidebar stays collapsed during floating Hover-to-Peek so the webpage never resizes
   const dockedCollapsed = snapshot.config.sidebarCollapsed;
-  const isSidebarVisible = isPeek ? snapshot.sidebarPeeking : !dockedCollapsed;
+  const isSidebarVisible = isPeek ? true : !dockedCollapsed;
   const peekBounds = isPeek
     ? computePeekSidebarBounds(
         window.innerWidth,
@@ -2022,6 +2090,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="h-full w-full relative pointer-events-none select-none overflow-hidden">
         <aside
           data-velvy-peek-sidebar="true"
+          data-velvy-peek-shown={peekShown ? 'true' : 'false'}
           style={{
             position: 'absolute',
             top: `${peekBounds.cardTop}px`,
@@ -2038,9 +2107,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
               : '1px solid rgba(255, 255, 255, 0.13)',
             boxShadow: isLight
               ? '0 16px 40px rgba(15, 23, 42, 0.18), 0 3px 10px rgba(15, 23, 42, 0.08)'
-              : '0 20px 50px rgba(0, 0, 0, 0.68), 0 4px 16px rgba(0, 0, 0, 0.4)'
+              : '0 20px 50px rgba(0, 0, 0, 0.68), 0 4px 16px rgba(0, 0, 0, 0.4)',
+            transform: peekShown
+              ? 'translate3d(0, 0, 0)'
+              : 'translate3d(calc(-100% - 16px), 0, 0)',
+            opacity: peekShown ? 1 : 0,
+            transition: peekShown
+              ? 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1), opacity 180ms ease-out'
+              : 'transform 200ms cubic-bezier(0.4, 0, 0.2, 1), opacity 150ms ease-in',
+            pointerEvents: peekShown ? 'auto' : 'none',
+            willChange: 'transform, opacity'
           }}
-          className="velvy-peek-sidebar pointer-events-auto flex flex-col overflow-hidden"
+          className="velvy-peek-sidebar flex flex-col overflow-hidden"
         >
           {asideInner}
         </aside>

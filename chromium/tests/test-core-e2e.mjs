@@ -337,7 +337,7 @@ try {
   await shell.eval(`window.velvy.deletePassword(${JSON.stringify(savedPw.id)})`);
   await sleep(150);
 
-  // 8. 2-Pane Split View
+  // 8. 2-Pane Split View (open, ratio=0.62, double swap, Arc-style park/restore on tab click, replace selected pane, close)
   await shell.eval(`window.velvy.openSplitView(${JSON.stringify(tabBId)})`);
   await sleep(300);
   await shell.eval('window.velvy.setSplitRatio(0.62)');
@@ -345,19 +345,111 @@ try {
   const snapSplit = await shell.eval('window.velvy.getSnapshot()');
   const leftBefore = snapSplit.activeTabId;
   const rightBefore = snapSplit.splitRightTabId;
+  const favAlphaTab = snapSplit.tabs.find((t) => t.url.includes('/page-a'));
+  const splitTargets = await fetchTargets(CDP_PORT);
+  const splitTargetA = splitTargets.find((t) => t.url === baseUrl + '/page-a');
+  const splitTargetB = splitTargets.find((t) => t.url === baseUrl + '/page-b');
+  const cdpA = splitTargetA ? new CdpClient(splitTargetA.webSocketDebuggerUrl) : null;
+  const cdpB = splitTargetB ? new CdpClient(splitTargetB.webSocketDebuggerUrl) : null;
+  if (cdpA) await cdpA.connect();
+  if (cdpB) await cdpB.connect();
+  const probePaneVisible = async (cdpClient) => {
+    if (!cdpClient) return false;
+    const res = await cdpClient.eval(`new Promise((resolve) => {
+      let raf = false;
+      const timer = setTimeout(() => resolve({ vis: document.visibilityState, raf }), 350);
+      requestAnimationFrame(() => {
+        raf = true;
+        clearTimeout(timer);
+        resolve({ vis: document.visibilityState, raf });
+      });
+    })`);
+    return res?.vis === 'visible' && res?.raf === true;
+  };
+  const bothVisBefore = (await probePaneVisible(loginCdp)) && (await probePaneVisible(cdpB));
+
   await shell.eval('window.velvy.swapSplitPanes()');
-  await sleep(200);
+  await sleep(250);
   const snapSwapped = await shell.eval('window.velvy.getSnapshot()');
-  await shell.eval(`window.velvy.closeSplitView('right')`);
+  const bothVisSwap1 = (await probePaneVisible(loginCdp)) && (await probePaneVisible(cdpB));
+
+  await shell.eval('window.velvy.swapSplitPanes()');
+  await sleep(250);
+  const snapSwappedBack = await shell.eval('window.velvy.getSnapshot()');
+  const bothVisSwap2 = (await probePaneVisible(loginCdp)) && (await probePaneVisible(cdpB));
+
+  // Clicking a 3rd tab must NOT replace a Split View pane: parks (leftBefore | rightBefore) and opens 3rd tab alone
+  await shell.eval(`window.velvy.activateTab(${JSON.stringify(favAlphaTab.id)})`);
+  await sleep(250);
+  const snapParked = await shell.eval('window.velvy.getSnapshot()');
+  const thirdTabSoloOk =
+    snapParked.activeTabId === favAlphaTab.id &&
+    snapParked.splitRightTabId === null &&
+    snapParked.savedSplitPair?.leftTabId === leftBefore &&
+    snapParked.savedSplitPair?.rightTabId === rightBefore;
+
+  // Clicking back to either paired tab restores the (leftBefore | rightBefore) Split View pair
+  await shell.eval(`window.velvy.activateTab(${JSON.stringify(rightBefore)})`);
+  await sleep(250);
+  const snapRestored = await shell.eval('window.velvy.getSnapshot()');
+  const restoredPairOk =
+    snapRestored.activeTabId === leftBefore &&
+    snapRestored.splitRightTabId === rightBefore &&
+    snapRestored.focusedPane === 'right' &&
+    snapRestored.savedSplitPair === null &&
+    (await probePaneVisible(loginCdp)) &&
+    (await probePaneVisible(cdpB));
+
+  // Right-click -> Open in Split View replaces the SELECTED pane (Left when left focused, Right when right focused)
+  await shell.eval(`window.velvy.focusPane('left')`);
+  await sleep(120);
+  await shell.eval(`window.velvy.openSplitView(${JSON.stringify(favAlphaTab.id)})`);
+  await sleep(250);
+  const snapReplaceLeft = await shell.eval('window.velvy.getSnapshot()');
+  const replaceLeftOk =
+    snapReplaceLeft.activeTabId === favAlphaTab.id &&
+    snapReplaceLeft.splitRightTabId === rightBefore &&
+    snapReplaceLeft.focusedPane === 'left' &&
+    (await probePaneVisible(cdpA)) &&
+    (await probePaneVisible(cdpB));
+
+  await shell.eval(`window.velvy.focusPane('right')`);
+  await sleep(120);
+  await shell.eval(`window.velvy.openSplitView(${JSON.stringify(leftBefore)})`);
+  await sleep(250);
+  const snapReplaceRight = await shell.eval('window.velvy.getSnapshot()');
+  const replaceRightOk =
+    snapReplaceRight.activeTabId === favAlphaTab.id &&
+    snapReplaceRight.splitRightTabId === leftBefore &&
+    snapReplaceRight.focusedPane === 'right' &&
+    (await probePaneVisible(cdpA)) &&
+    (await probePaneVisible(loginCdp));
+
+  if (cdpA) cdpA.close();
+  if (cdpB) cdpB.close();
+  // Close left pane so loginTabId returns as active single tab for Check #9+
+  await shell.eval(`window.velvy.closeSplitView('left')`);
   await sleep(200);
   const snapClosedSplit = await shell.eval('window.velvy.getSnapshot()');
   record(
-    '8. 2-Pane Split View (open, ratio=0.62, swap, close)',
+    '8. 2-Pane Split View (open, ratio=0.62, double swap, Arc park/restore, replace selected pane, close)',
     rightBefore === tabBId &&
       Math.abs(snapSplit.splitRatio - 0.62) < 0.01 &&
       snapSwapped.activeTabId === rightBefore &&
       snapSwapped.splitRightTabId === leftBefore &&
-      snapClosedSplit.splitRightTabId === null
+      snapSwappedBack.activeTabId === leftBefore &&
+      snapSwappedBack.splitRightTabId === rightBefore &&
+      bothVisBefore &&
+      bothVisSwap1 &&
+      bothVisSwap2 &&
+      thirdTabSoloOk &&
+      restoredPairOk &&
+      replaceLeftOk &&
+      replaceRightOk &&
+      snapClosedSplit.activeTabId === leftBefore &&
+      snapClosedSplit.splitRightTabId === null &&
+      snapClosedSplit.savedSplitPair === null,
+    `vis=${bothVisBefore}/${bothVisSwap1}/${bothVisSwap2}, park=${thirdTabSoloOk}, restore=${restoredPairOk}, repL=${replaceLeftOk}, repR=${replaceRightOk}`
   );
 
   // 9. Sidebar mutations

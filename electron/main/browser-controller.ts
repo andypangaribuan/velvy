@@ -247,9 +247,16 @@ interface RuntimeGlance {
   faviconSeq: number;
 }
 
+interface SavedSplitPair {
+  leftTabId: string;
+  rightTabId: string;
+  focusedPane: 'left' | 'right';
+}
+
 interface SpaceRuntime {
   activeTabId: string | null;
   splitRightTabId: string | null;
+  savedSplitPair: SavedSplitPair | null;
   splitRatio: number;
   focusedPane: 'left' | 'right';
 }
@@ -308,9 +315,11 @@ export class BrowserController {
   private readonly windowOuterCornerRadius: number;
   private sidebarCollapsed: boolean;
   private sidebarPeeking = false;
+  private sidebarPeekClosing = false;
   private sidebarWidth: number;
   private sidebarOffset: number;
   private sidebarAnimTimer: NodeJS.Timeout | null = null;
+  private peekCloseTimer: NodeJS.Timeout | null = null;
   private hoverLeaveSince: number | null = null;
   private overlay: OverlayState = null;
   private overlayNonce = 0;
@@ -742,6 +751,7 @@ export class BrowserController {
       clearInterval(this.sidebarAnimTimer);
       this.sidebarAnimTimer = null;
     }
+    this.clearPeekCloseTimer();
     for (const t of this.linkPreviewTimers.values()) {
       clearTimeout(t);
     }
@@ -1013,7 +1023,7 @@ export class BrowserController {
       return;
     }
     if (!this.hoverPeekTimer) {
-      this.hoverPeekTimer = setInterval(() => this.checkHoverPeek(), 75);
+      this.hoverPeekTimer = setInterval(() => this.checkHoverPeek(), 40);
     }
   }
 
@@ -1555,10 +1565,74 @@ export class BrowserController {
   private getSpaceRuntime(spaceId: string): SpaceRuntime {
     let rt = this.spaceRuntime.get(spaceId);
     if (!rt) {
-      rt = { activeTabId: null, splitRightTabId: null, splitRatio: 0.5, focusedPane: 'left' };
+      rt = {
+        activeTabId: null,
+        splitRightTabId: null,
+        savedSplitPair: null,
+        splitRatio: 0.5,
+        focusedPane: 'left'
+      };
       this.spaceRuntime.set(spaceId, rt);
     }
     return rt;
+  }
+
+  private getValidSavedSplitPair(spaceId: string): SavedSplitPair | null {
+    const rt = this.getSpaceRuntime(spaceId);
+    const pair = rt.savedSplitPair;
+    if (!pair) return null;
+    const left = this.tabs.get(pair.leftTabId);
+    const right = this.tabs.get(pair.rightTabId);
+    if (
+      !left ||
+      !right ||
+      left.info.id === right.info.id ||
+      left.info.spaceId !== spaceId ||
+      right.info.spaceId !== spaceId
+    ) {
+      rt.savedSplitPair = null;
+      return null;
+    }
+    return pair;
+  }
+
+  private parkActiveSplitPairIfNeeded(spaceId: string, incomingTabId: string): void {
+    const rt = this.getSpaceRuntime(spaceId);
+    if (
+      rt.activeTabId &&
+      rt.splitRightTabId &&
+      incomingTabId !== rt.activeTabId &&
+      incomingTabId !== rt.splitRightTabId
+    ) {
+      rt.savedSplitPair = {
+        leftTabId: rt.activeTabId,
+        rightTabId: rt.splitRightTabId,
+        focusedPane: rt.focusedPane
+      };
+      rt.splitRightTabId = null;
+    }
+  }
+
+  private clearSavedSplitPairIfContains(spaceId: string, tabId: string): void {
+    const rt = this.getSpaceRuntime(spaceId);
+    if (
+      rt.savedSplitPair &&
+      (rt.savedSplitPair.leftTabId === tabId || rt.savedSplitPair.rightTabId === tabId)
+    ) {
+      rt.savedSplitPair = null;
+    }
+  }
+
+  private getOpenInSplitViewMenuLabel(spaceId: string, targetTabId?: string): string {
+    const rt = this.getSpaceRuntime(spaceId);
+    if (rt.activeTabId && rt.splitRightTabId) {
+      if (targetTabId && targetTabId === rt.activeTabId) return 'Focus Left Split Pane';
+      if (targetTabId && targetTabId === rt.splitRightTabId) return 'Focus Right Split Pane';
+      return rt.focusedPane === 'left'
+        ? 'Open in Split View (Replace Left)'
+        : 'Open in Split View (Replace Right)';
+    }
+    return 'Open in Split View';
   }
 
   private getLayoutState(): LayoutState {
@@ -1570,6 +1644,7 @@ export class BrowserController {
       windowOuterCornerRadius: this.windowOuterCornerRadius,
       sidebarCollapsed: this.sidebarCollapsed,
       sidebarPeeking: this.sidebarPeeking,
+      sidebarPeekClosing: this.sidebarPeekClosing,
       sidebarWidth: this.sidebarWidth,
       sidebarOffset: this.sidebarOffset,
       splitRatio: rt.splitRatio,
@@ -1700,9 +1775,13 @@ export class BrowserController {
 
     // Only mount into right Split pane when a left active tab already exists; otherwise promote to left pane
     if (opts?.targetPane === 'right' && rt.activeTabId) {
+      rt.savedSplitPair = null;
       rt.splitRightTabId = id;
       rt.focusedPane = 'right';
     } else if (opts?.activate !== false || opts?.targetPane === 'right') {
+      // Never silently replace a pane of an active Split View when opening a regular new tab;
+      // park the active Split View pair so returning to either paired tab restores it.
+      this.parkActiveSplitPairIfNeeded(space.id, id);
       if (rt.splitRightTabId === id) {
         rt.splitRightTabId = null;
       }
@@ -2581,11 +2660,36 @@ export class BrowserController {
     }
 
     const rt = this.getSpaceRuntime(tab.info.spaceId);
-    if (rt.splitRightTabId === tabId) {
-      rt.focusedPane = 'right';
+    if (rt.activeTabId && rt.splitRightTabId) {
+      if (rt.splitRightTabId === tabId) {
+        rt.focusedPane = 'right';
+      } else if (rt.activeTabId === tabId) {
+        rt.focusedPane = 'left';
+      } else {
+        // Clicking an unrelated tab parks the Split View pair and shows the clicked tab full-width alone.
+        this.parkActiveSplitPairIfNeeded(tab.info.spaceId, tabId);
+        rt.activeTabId = tabId;
+        rt.focusedPane = 'left';
+      }
     } else {
-      rt.activeTabId = tabId;
-      rt.focusedPane = 'left';
+      const savedPair = this.getValidSavedSplitPair(tab.info.spaceId);
+      if (savedPair && (tabId === savedPair.leftTabId || tabId === savedPair.rightTabId)) {
+        // Clicking back to either paired tab restores the Split View pair (waking partner if sleeping).
+        const partnerId =
+          tabId === savedPair.leftTabId ? savedPair.rightTabId : savedPair.leftTabId;
+        const partner = this.tabs.get(partnerId);
+        if (partner && (partner.info.isSleeping || !partner.view)) {
+          partner.info.isLoading = true;
+          this.mountTabView(partner, partner.info.url);
+        }
+        rt.savedSplitPair = null;
+        rt.activeTabId = savedPair.leftTabId;
+        rt.splitRightTabId = savedPair.rightTabId;
+        rt.focusedPane = tabId === savedPair.rightTabId ? 'right' : 'left';
+      } else {
+        rt.activeTabId = tabId;
+        rt.focusedPane = 'left';
+      }
     }
 
     this.relayout();
@@ -2667,17 +2771,18 @@ export class BrowserController {
     }
 
     this.tabs.delete(tabId);
+    this.clearSavedSplitPairIfContains(spaceId, tabId);
 
     if (rt.splitRightTabId === tabId) {
       rt.splitRightTabId = null;
       rt.focusedPane = 'left';
     }
     if (rt.activeTabId === tabId) {
-      if (nextFallbackId && this.tabs.has(nextFallbackId)) {
-        rt.activeTabId = nextFallbackId;
-      } else if (rt.splitRightTabId) {
+      if (rt.splitRightTabId) {
         rt.activeTabId = rt.splitRightTabId;
         rt.splitRightTabId = null;
+      } else if (nextFallbackId && this.tabs.has(nextFallbackId)) {
+        rt.activeTabId = nextFallbackId;
       } else {
         rt.activeTabId = null;
       }
@@ -3478,7 +3583,7 @@ export class BrowserController {
         click: () => void this.openGlance(bm.url, space.id)
       },
       {
-        label: 'Open in Split View',
+        label: this.getOpenInSplitViewMenuLabel(space.id),
         click: () => void this.openSplitView(bm.url)
       },
       { type: 'separator' },
@@ -3551,7 +3656,7 @@ export class BrowserController {
             ]
           : []),
         {
-          label: 'Open in Split View',
+          label: this.getOpenInSplitViewMenuLabel(tab.info.spaceId, tab.info.id),
           click: () => void this.openSplitView(tab.info.id)
         },
         ...(!this.isPrivateWindow
@@ -3676,7 +3781,7 @@ export class BrowserController {
           : []),
         { type: 'separator' },
         {
-          label: 'Open in Split View',
+          label: this.getOpenInSplitViewMenuLabel(space.id, rt?.info.id),
           click: () => void this.openPinned(space.id, entry.id, true)
         },
         (() => {
@@ -3790,7 +3895,7 @@ export class BrowserController {
             })
         },
         {
-          label: 'Open in Split View',
+          label: this.getOpenInSplitViewMenuLabel(space.id, rt?.info.id),
           click: () => void this.openFavorite(space.id, fav.id, true)
         },
         ...(rt
@@ -3903,50 +4008,71 @@ export class BrowserController {
     }
     this.exitHtmlFullScreen();
 
-    const existingTab = this.tabs.get(tabIdOrUrl);
+    let targetTab = this.tabs.get(tabIdOrUrl);
 
-    if (existingTab) {
-      // Never mix a tab from another Space into the current Space's splitRightTabId
-      if (existingTab.info.spaceId !== this.activeSpaceId) {
-        await this.switchSpace(existingTab.info.spaceId);
-        if (this.win.isDestroyed() || this.isClosing || !this.tabs.has(existingTab.info.id)) {
+    if (targetTab) {
+      // Never mix a tab from another Space into the current Space's Split View
+      if (targetTab.info.spaceId !== this.activeSpaceId) {
+        await this.switchSpace(targetTab.info.spaceId);
+        if (this.win.isDestroyed() || this.isClosing || !this.tabs.has(targetTab.info.id)) {
           return;
         }
       }
-      const rt = this.getSpaceRuntime(existingTab.info.spaceId);
-      if (existingTab.info.isSleeping || !existingTab.view) {
-        this.mountTabView(existingTab, existingTab.info.url);
+      if (targetTab.info.isSleeping || !targetTab.view) {
+        this.mountTabView(targetTab, targetTab.info.url);
       }
-      if (!rt.activeTabId) {
-        rt.activeTabId = existingTab.info.id;
-        rt.focusedPane = 'left';
-      } else if (rt.activeTabId !== existingTab.info.id) {
-        rt.splitRightTabId = existingTab.info.id;
-        rt.focusedPane = 'right';
+    } else {
+      // Create a brand new tab without disturbing the current Split View panes first
+      targetTab = await this.createTab(this.activeSpaceId, tabIdOrUrl, 'today', {
+        activate: false
+      });
+      if (this.win.isDestroyed() || this.isClosing || !this.tabs.has(targetTab.info.id)) {
+        return;
       }
-      this.relayout();
-      if (existingTab.view && !existingTab.view.webContents.isDestroyed()) {
-        this.syncExtensionActiveTab(existingTab.partition, existingTab.view.webContents);
-        if (!this.overlay && !this.glance) {
-          existingTab.view.webContents.focus();
-        }
-      }
-      this.schedulePersistSession();
-      this.scheduleBroadcast();
-      return;
     }
 
-    const rt = this.getSpaceRuntime(this.activeSpaceId);
-    // Create a brand new tab in right pane (or left if workspace was empty)
-    const targetPane: 'left' | 'right' = rt.activeTabId ? 'right' : 'left';
-    await this.createTab(this.activeSpaceId, tabIdOrUrl, 'today', {
-      activate: true,
-      targetPane
-    });
+    const rt = this.getSpaceRuntime(targetTab.info.spaceId);
+    const targetId = targetTab.info.id;
+    rt.savedSplitPair = null;
+
+    if (!rt.activeTabId) {
+      rt.activeTabId = targetId;
+      rt.splitRightTabId = null;
+      rt.focusedPane = 'left';
+    } else if (rt.splitRightTabId) {
+      // Already in Split View: focus if already one of the two panes; otherwise replace the SELECTED pane!
+      if (targetId === rt.activeTabId) {
+        rt.focusedPane = 'left';
+      } else if (targetId === rt.splitRightTabId) {
+        rt.focusedPane = 'right';
+      } else if (rt.focusedPane === 'left') {
+        rt.activeTabId = targetId;
+        rt.focusedPane = 'left';
+      } else {
+        rt.splitRightTabId = targetId;
+        rt.focusedPane = 'right';
+      }
+    } else if (rt.activeTabId !== targetId) {
+      rt.splitRightTabId = targetId;
+      rt.focusedPane = 'right';
+    } else {
+      rt.focusedPane = 'left';
+    }
+
+    this.relayout();
+    if (targetTab.view && !targetTab.view.webContents.isDestroyed()) {
+      this.syncExtensionActiveTab(targetTab.partition, targetTab.view.webContents);
+      if (!this.overlay && !this.glance) {
+        targetTab.view.webContents.focus();
+      }
+    }
+    this.schedulePersistSession();
+    this.scheduleBroadcast();
   }
 
   closeSplitView(pane: 'left' | 'right' = 'right'): void {
     const rt = this.getSpaceRuntime(this.activeSpaceId);
+    rt.savedSplitPair = null;
     if (!rt.splitRightTabId) return;
 
     if (pane === 'left') {
@@ -4004,6 +4130,11 @@ export class BrowserController {
   setDraggingResize(mode: 'sidebar' | 'split' | null): void {
     const prevMode = this.draggingResize;
     this.draggingResize = mode;
+    if (mode !== null && (this.sidebarPeeking || this.sidebarPeekClosing)) {
+      this.sidebarPeeking = false;
+      this.clearPeekCloseTimer();
+      this.hoverLeaveSince = null;
+    }
     // Persist sidebarWidth once drag ends rather than writing config.json at 60fps
     if (prevMode === 'sidebar' && mode === null) {
       this.configStore.update((d) => {
@@ -4018,9 +4149,18 @@ export class BrowserController {
   // Sidebar
   // ---------------------------------------------------------------------------
 
+  private clearPeekCloseTimer(): void {
+    if (this.peekCloseTimer) {
+      clearTimeout(this.peekCloseTimer);
+      this.peekCloseTimer = null;
+    }
+    this.sidebarPeekClosing = false;
+  }
+
   toggleSidebar(): void {
     this.sidebarCollapsed = !this.sidebarCollapsed;
     this.sidebarPeeking = false;
+    this.clearPeekCloseTimer();
     this.hoverLeaveSince = null;
     this.configStore.update((d) => {
       d.sidebarCollapsed = this.sidebarCollapsed;
@@ -4070,6 +4210,24 @@ export class BrowserController {
       this.sidebarAnimTimer = null;
     }
     this.sidebarOffset = 0;
+
+    if (peeking) {
+      this.clearPeekCloseTimer();
+    } else {
+      // Hold overlayView visible slightly past the 200ms slide-out + 210ms React unmount
+      // so Chromium never throttles the unmount timer before hiding the view.
+      this.clearPeekCloseTimer();
+      this.sidebarPeekClosing = true;
+      this.peekCloseTimer = setTimeout(() => {
+        this.peekCloseTimer = null;
+        this.sidebarPeekClosing = false;
+        if (!this.win.isDestroyed() && !this.isClosing) {
+          this.layoutManager.layout(this.getLayoutState());
+          this.broadcastSnapshot();
+        }
+      }, 250);
+    }
+
     this.layoutManager.layout(this.getLayoutState());
     this.broadcastSnapshot();
     // When peek retracts, return focus back to the active page/Glance so IDE Mode & shortcuts work
@@ -4324,9 +4482,8 @@ export class BrowserController {
         return;
       }
 
-      await this.createTab(space.id, fav.url, 'favorite', {
-        activate: true,
-        targetPane: inSplit ? 'right' : 'left',
+      const created = await this.createTab(space.id, fav.url, 'favorite', {
+        activate: !inSplit,
         favoriteId: fav.id,
         pinnedUrl: fav.url,
         title: fav.title,
@@ -4334,6 +4491,9 @@ export class BrowserController {
         keepAlive: fav.keepAlive,
         preventAutoSleep: Boolean(fav.preventAutoSleep)
       });
+      if (inSplit) {
+        await this.openSplitView(created.info.id);
+      }
     })().finally(() => {
       if (this.openingShortcutTabs.get(key) === job) {
         this.openingShortcutTabs.delete(key);
@@ -4441,9 +4601,8 @@ export class BrowserController {
         return;
       }
 
-      await this.createTab(space.id, entry.url, 'pinned', {
-        activate: true,
-        targetPane: inSplit ? 'right' : 'left',
+      const created = await this.createTab(space.id, entry.url, 'pinned', {
+        activate: !inSplit,
         pinnedId: entry.id,
         pinnedUrl: entry.url,
         title: entry.title,
@@ -4451,6 +4610,9 @@ export class BrowserController {
         appMode: entry.appMode,
         preventAutoSleep: Boolean(entry.preventAutoSleep)
       });
+      if (inSplit) {
+        await this.openSplitView(created.info.id);
+      }
     })().finally(() => {
       if (this.openingShortcutTabs.get(key) === job) {
         this.openingShortcutTabs.delete(key);
@@ -4565,6 +4727,7 @@ export class BrowserController {
     }
     if (state !== null) {
       this.clearActiveLinkPreviews();
+      this.clearPeekCloseTimer();
       if (this.sidebarPeeking) {
         this.sidebarPeeking = false;
         this.hoverLeaveSince = null;
@@ -4662,9 +4825,11 @@ export class BrowserController {
       clearInterval(this.sidebarAnimTimer);
       this.sidebarAnimTimer = null;
       this.sidebarPeeking = false;
+      this.clearPeekCloseTimer();
       this.sidebarOffset = this.sidebarCollapsed ? 0 : this.sidebarWidth;
-    } else if (this.sidebarPeeking) {
+    } else if (this.sidebarPeeking || this.sidebarPeekClosing) {
       this.sidebarPeeking = false;
+      this.clearPeekCloseTimer();
       this.sidebarOffset = 0;
     }
 
@@ -6229,8 +6394,9 @@ export class BrowserController {
 
   syncHoverPeekFromGlobalSetting(): void {
     if (this.isClosing || this.win.isDestroyed()) return;
-    if (!this.configStore.get().hoverPeekEnabled && this.sidebarPeeking) {
+    if (!this.configStore.get().hoverPeekEnabled && (this.sidebarPeeking || this.sidebarPeekClosing)) {
       this.sidebarPeeking = false;
+      this.clearPeekCloseTimer();
       this.hoverLeaveSince = null;
       this.relayout();
       this.scheduleBroadcast();
@@ -7950,6 +8116,7 @@ export class BrowserController {
       ? { ...rawCfg, sessionRestore: undefined }
       : rawCfg;
 
+    const savedPair = this.getValidSavedSplitPair(activeSpace.id);
     return {
       windowId: this.id,
       isPrivateWindow: this.isPrivateWindow,
@@ -7962,6 +8129,9 @@ export class BrowserController {
       tabs: Array.from(this.tabs.values()).map((t) => ({ ...t.info })),
       activeTabId: rt.activeTabId,
       splitRightTabId: rt.splitRightTabId,
+      savedSplitPair: savedPair
+        ? { leftTabId: savedPair.leftTabId, rightTabId: savedPair.rightTabId }
+        : null,
       focusedPane: rt.focusedPane,
       splitRatio: rt.splitRatio,
       sidebarCollapsed: this.sidebarCollapsed && !this.sidebarPeeking,
@@ -8031,7 +8201,12 @@ export class BrowserController {
       this.broadcastTimer = null;
     }
 
-    const overlayHasContent = Boolean(this.overlay || this.draggingResize || this.glance);
+    const overlayHasContent = Boolean(
+      this.overlay ||
+        this.draggingResize ||
+        this.glance ||
+        (this.sidebarCollapsed && (this.sidebarPeeking || this.sidebarPeekClosing))
+    );
     const resolvedTheme = this.getResolvedTheme();
     const themeChanged = this.lastBroadcastTheme !== resolvedTheme;
     this.lastBroadcastTheme = resolvedTheme;

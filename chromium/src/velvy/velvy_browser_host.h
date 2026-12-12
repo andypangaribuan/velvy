@@ -276,6 +276,20 @@ class VelvyBrowserHost : public TabStripModelObserver,
                                 const std::string& url);
 
   // Split View helpers
+  struct SavedSplitPair {
+    std::string left_tab_id;
+    std::string right_tab_id;
+    std::string focused_pane;  // "left" or "right"
+  };
+  const SavedSplitPair* GetValidSavedSplitPair(const std::string& space_id) const;
+  void ParkActiveSplitPairIfNeeded(const std::string& space_id,
+                                   const std::string& incoming_tab_id);
+  void ClearSavedSplitPairIfContains(const std::string& space_id,
+                                     const std::string& tab_id);
+  bool TryRestoreSavedSplitPair(const std::string& space_id,
+                                const std::string& tab_id);
+  std::string GetOpenInSplitViewMenuLabel(const std::string& space_id,
+                                          const std::string& target_tab_id) const;
   void OpenSplitView(const std::string& tab_id_or_url);
   void CloseSplitView(const std::string& pane);
   void SwapSplitPanes();
@@ -426,6 +440,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   std::vector<std::unique_ptr<TabRecord>> tabs_;
   std::map<std::string, std::string> space_active_tab_id_;
   std::map<std::string, std::string> space_split_right_tab_id_;
+  std::map<std::string, SavedSplitPair> space_saved_split_pair_;
   std::map<std::string, double> space_split_ratio_;
   std::map<std::string, std::string> space_focused_pane_;
   std::vector<ClosedTabRecord> closed_tabs_;
@@ -433,6 +448,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   std::optional<base::DictValue> overlay_state_;
   std::string dragging_resize_;  // "", "sidebar", or "split"
   bool sidebar_peeking_ = false;
+  bool sidebar_peek_closing_ = false;
   bool shortcut_recording_ = false;
   std::string secure_dns_error_;
 
@@ -476,6 +492,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   // per-window AppKit shortcut monitor, Find-in-Page match observer)
   uint64_t native_key_monitor_id_ = 0;
   base::RepeatingTimer hover_peek_timer_;
+  base::OneShotTimer peek_close_timer_;
   std::optional<base::TimeTicks> hover_leave_since_;
   uint64_t overlay_open_nonce_ = 0;
   raw_ptr<find_in_page::FindTabHelper> observed_find_helper_ = nullptr;

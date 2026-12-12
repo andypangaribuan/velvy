@@ -591,6 +591,7 @@ export interface BrowserSnapshot {
   tabs: TabInfo[];
   activeTabId: string | null;
   splitRightTabId: string | null;
+  savedSplitPair?: { leftTabId: string; rightTabId: string } | null;
   focusedPane: 'left' | 'right';
   splitRatio: number;
   sidebarCollapsed: boolean;

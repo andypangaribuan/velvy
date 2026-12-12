@@ -478,6 +478,48 @@ try {
     const pageWidthPeeking = await pageACdp.eval('window.innerWidth');
     pageUnresizedOnPeek = pageWidthPeeking === pageWidthCollapsed;
 
+    // Verify dragging the right edge of the floating Hover-to-Peek Sidebar resizes sidebarWidth live!
+    let peekResizedWidth = snapPeeking.sidebarWidth;
+    const peekHandle = await overlay.eval(`(() => {
+      const h = document.querySelector('[title*="resize sidebar"]');
+      const r = h?.getBoundingClientRect();
+      return r ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null;
+    })()`);
+    let peekResizeOk = false;
+    if (peekHandle) {
+      const rx = winGeom.x + peekHandle.x;
+      const ry = winGeom.y + peekHandle.y;
+      execFileSync(
+        'swift',
+        [
+          '-e',
+          `import Foundation; import CoreGraphics
+           let p0 = CGPoint(x: ${rx}, y: ${ry})
+           CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p0, mouseButton: .left)?.post(tap: .cghidEventTap)
+           usleep(60000)
+           CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p0, mouseButton: .left)?.post(tap: .cghidEventTap)
+           usleep(100000)
+           for dx in stride(from: 10, through: 70, by: 10) {
+             let p = CGPoint(x: ${rx} + dx, y: ${ry})
+             CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+             usleep(35000)
+           }
+           let pf = CGPoint(x: ${rx} + 70, y: ${ry})
+           CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pf, mouseButton: .left)?.post(tap: .cghidEventTap)
+           usleep(120000)`
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const snapAfterPeekResize = await shell.eval('window.velvy.getSnapshot()');
+      peekResizedWidth = snapAfterPeekResize.sidebarWidth;
+      peekResizeOk =
+        snapAfterPeekResize.sidebarWidth >= 300 &&
+        snapAfterPeekResize.sidebarPeeking === true &&
+        snapAfterPeekResize.draggingResize === null;
+      await shell.eval('window.velvy.setSidebarWidth(248)');
+      await sleep(120);
+    }
+
     execFileSync(
       'swift',
       [
@@ -497,7 +539,8 @@ try {
     ));
     const pageWidthRetracted = await pageACdp.eval('window.innerWidth');
     pageUnresizedOnRetract = pageWidthRetracted === pageWidthCollapsed;
-    hoverDetail = `win=(${winGeom.x},${winGeom.y}), pageW=${pageWidthCollapsed}->${pageWidthPeeking}->${pageWidthRetracted}, ovW=${peekInfo.w}, shown=${peekOverlayShown}, unmounted=${peekOverlayUnmountedAfterRetract}`;
+    hoverDetail = `win=(${winGeom.x},${winGeom.y}), pageW=${pageWidthCollapsed}->${pageWidthPeeking}->${pageWidthRetracted}, ovW=${peekInfo.w}, peekResizeW=${peekResizedWidth}(ok=${peekResizeOk}), shown=${peekOverlayShown}, unmounted=${peekOverlayUnmountedAfterRetract}`;
+    if (!peekResizeOk) realCursorPeeked = false;
   } catch (err) {
     hoverDetail = `cursor warp error: ${err.message}`;
   }

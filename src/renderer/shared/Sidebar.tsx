@@ -2444,13 +2444,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </button>
                 </div>
               </div>
-              {/* Draggable Sidebar Resize Handle (flush on right edge in Bezel-less docked mode) */}
-              {!isPeek && !windowBezel && !dockedCollapsed && onStartResizeDrag && (
+              {/* Draggable Sidebar Resize Handle (Bezel-less docked mode & floating Hover-to-Peek card) */}
+              {((!isPeek && !windowBezel && !dockedCollapsed) || isPeek) && onStartResizeDrag && (
                 <div
                   onMouseDown={(e) => onStartResizeDrag(e, 'sidebar')}
                   onDoubleClick={() => void window.velvy.setSidebarWidth(248)}
                   title="Drag to resize sidebar (double-click to reset)"
-                  className={`app-no-drag absolute top-0 right-0 bottom-0 w-2 cursor-col-resize transition-colors z-30 ${
+                  className={`app-no-drag absolute top-0 right-0 bottom-0 w-2.5 cursor-col-resize transition-colors z-30 ${
                     activeDragMode === 'sidebar'
                       ? 'bg-indigo-400/70'
                       : 'hover:bg-indigo-400/50'

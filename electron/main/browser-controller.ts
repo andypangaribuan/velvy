@@ -4347,8 +4347,12 @@ export class BrowserController {
   setDraggingResize(mode: 'sidebar' | 'split' | null): void {
     const prevMode = this.draggingResize;
     this.draggingResize = mode;
-    if (mode !== null && (this.sidebarPeeking || this.sidebarPeekClosing)) {
+    if (mode === 'split' && (this.sidebarPeeking || this.sidebarPeekClosing)) {
       this.sidebarPeeking = false;
+      this.clearPeekCloseTimer();
+      this.hoverLeaveSince = null;
+    } else if (mode === 'sidebar' && this.sidebarPeeking) {
+      // Keep the floating Hover-to-Peek Sidebar open while dragging its right edge
       this.clearPeekCloseTimer();
       this.hoverLeaveSince = null;
     }
@@ -4396,7 +4400,7 @@ export class BrowserController {
 
   setSidebarWidth(width: number): void {
     if (!Number.isFinite(width)) return;
-    const clamped = Math.max(190, Math.min(380, Math.round(width)));
+    const clamped = Math.max(190, Math.min(400, Math.round(width)));
     if (clamped === this.sidebarWidth) return;
     if (this.sidebarAnimTimer) {
       clearInterval(this.sidebarAnimTimer);

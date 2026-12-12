@@ -1,8 +1,8 @@
 diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
-index 5aa5b0447d..275071e342 100644
+index b2a20a729e..72b4eeeadc 100644
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
-@@ -882,6 +882,7 @@ source_set("core") {
+@@ -1049,6 +1049,7 @@ source_set("core") {
  
    deps = [
      ":active_use_util",
@@ -11,10 +11,10 @@ index 5aa5b0447d..275071e342 100644
      ":bad_message",
      ":browser_about_handler",
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index ead883ef95..d8befedf01 100644
+index 448c4bbef8..fe117078e8 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
-@@ -2101,7 +2101,7 @@ - (IBAction)showPreferencesForProfile:(Profile*)profile {
+@@ -2110,7 +2110,7 @@ - (IBAction)showPreferencesForProfile:(Profile*)profile {
    }
    // Re-use an existing browser, or create a new one.
    if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
@@ -24,10 +24,10 @@ index ead883ef95..d8befedf01 100644
      chrome::OpenOptionsWindow(profile);
    }
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 2f59d6b750..64d371fb29 100644
+index 3e90c02af7..3d5102209c 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -68,6 +68,7 @@
+@@ -72,6 +72,7 @@
  #include "chrome/browser/bluetooth/chrome_bluetooth_delegate_impl_client.h"
  #include "chrome/browser/browser_about_handler.h"
  #include "chrome/browser/browser_features.h"
@@ -35,7 +35,7 @@ index 2f59d6b750..64d371fb29 100644
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/browsing_data/chrome_browsing_data_model_delegate.h"
  #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
-@@ -3980,6 +3981,11 @@ void ChromeContentBrowserClient::AllowCertificateError(
+@@ -4087,6 +4088,11 @@ void ChromeContentBrowserClient::AllowCertificateError(
      return;
    }
  
@@ -47,7 +47,7 @@ index 2f59d6b750..64d371fb29 100644
    std::move(callback).Run(content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
    return;
  }
-@@ -6124,6 +6130,11 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+@@ -6370,6 +6376,11 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
  
    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> result;
  
@@ -56,19 +56,19 @@ index 2f59d6b750..64d371fb29 100644
 +    result.push_back(std::move(velvy_adblock_throttle));
 +  }
 +
-   DCHECK(browser_context);
+   CHECK(browser_context, base::NotFatalUntil::M163);
    Profile* profile = Profile::FromBrowserContext(browser_context);
-   DCHECK(profile);
-@@ -6880,6 +6891,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+   CHECK(profile, base::NotFatalUntil::M163);
+@@ -7122,6 +7133,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
  #endif  // BUILDFLAG(ENABLE_GUEST_VIEW)
  
    if (type == URLLoaderFactoryType::kDocumentSubResource) {
 +    velvy::VelvyHooks::MaybeProxySubresourceFactory(frame, request_initiator,
 +                                                    factory_builder);
-     glic::GlicSubresourceProxyingURLLoaderFactory::MaybeProxyRequest(
-         frame, factory_builder);
+     contextual_tasks::ContextualTasksSubresourceProxyingURLLoaderFactory::
+         MaybeProxyRequest(browser_context, isolation_info, factory_builder);
    }
-@@ -7377,6 +7390,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
+@@ -7688,6 +7701,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -81,10 +81,10 @@ index 2f59d6b750..64d371fb29 100644
      http_auth_coordinator_ = CreateHttpAuthCoordinator();
    }
 diff --git a/chrome/browser/password_manager/chrome_password_manager_client.cc b/chrome/browser/password_manager/chrome_password_manager_client.cc
-index f7819e353a..51fbbe8c67 100644
+index 59e45f1f1c..8dcd02121c 100644
 --- a/chrome/browser/password_manager/chrome_password_manager_client.cc
 +++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
-@@ -444,6 +444,10 @@ bool ChromePasswordManagerClient::PromptUserToSaveOrUpdatePassword(
+@@ -493,6 +493,10 @@ bool ChromePasswordManagerClient::PromptUserToSaveOrUpdatePassword(
  
  void ChromePasswordManagerClient::PromptUserToMovePasswordToAccount(
      std::unique_ptr<password_manager::PasswordFormManagerForUI> form_to_move) {
@@ -95,7 +95,7 @@ index f7819e353a..51fbbe8c67 100644
  #if !BUILDFLAG(IS_ANDROID)
    PasswordsClientUIDelegate* manage_passwords_ui_controller =
        PasswordsClientUIDelegateFromWebContents(web_contents());
-@@ -543,6 +547,10 @@ bool ChromePasswordManagerClient::PromptUserToChooseCredentials(
+@@ -596,6 +600,10 @@ bool ChromePasswordManagerClient::PromptUserToChooseCredentials(
      std::vector<std::unique_ptr<PasswordForm>> local_forms,
      const url::Origin& origin,
      CredentialsCallback callback) {
@@ -106,7 +106,7 @@ index f7819e353a..51fbbe8c67 100644
    // Set up an intercept callback if the prompt is zero-clickable (e.g. just one
    // form provided).
    CredentialsCallback intercept = base::BindOnce(
-@@ -1834,6 +1842,10 @@ void ChromePasswordManagerClient::SetTestObserver(
+@@ -1892,6 +1900,10 @@ void ChromePasswordManagerClient::SetTestObserver(
  
  // static
  bool ChromePasswordManagerClient::CanShowBubbleOnURL(const GURL& url) {
@@ -117,7 +117,7 @@ index f7819e353a..51fbbe8c67 100644
    std::string scheme = url.GetScheme();
    return (content::ChildProcessSecurityPolicy::GetInstance()->IsWebSafeScheme(
                scheme) &&
-@@ -2163,6 +2175,10 @@ void ChromePasswordManagerClient::HideFillingUI() {
+@@ -2278,6 +2290,10 @@ void ChromePasswordManagerClient::HideFillingUI() {
  
  bool ChromePasswordManagerClient::IsPasswordManagementEnabledForCurrentPage(
      const GURL& url) const {
@@ -129,30 +129,30 @@ index f7819e353a..51fbbe8c67 100644
      BUILDFLAG(IS_CHROMEOS)
    if (IsPasswordManagerForUrlDisallowedByPolicy(url)) {
 diff --git a/chrome/browser/renderer_context_menu/BUILD.gn b/chrome/browser/renderer_context_menu/BUILD.gn
-index beb9606cb6..020dd22b52 100644
+index 6ab8934048..96ed7c1cfb 100644
 --- a/chrome/browser/renderer_context_menu/BUILD.gn
 +++ b/chrome/browser/renderer_context_menu/BUILD.gn
-@@ -193,6 +193,7 @@ source_set("impl") {
+@@ -199,6 +199,7 @@ source_set("impl") {
        "//ui/gfx",
        "//ui/menus",
        "//url",
 +      "//velvy/host:velvy_hooks",
      ]
  
-     if (enable_print_preview) {
+     if (enable_printing) {
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index b55c138d48..9f74edb41c 100644
+index 153960cb89..411f687ef5 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -54,6 +54,7 @@
- #include "chrome/browser/context_hub/memory_bank/memory_bank_entry.h"
+@@ -59,6 +59,7 @@
  #include "chrome/browser/custom_handlers/protocol_handler_registry_factory.h"
+ #include "chrome/browser/devtools/devtools_availability_checker.h"
  #include "chrome/browser/devtools/devtools_window.h"
 +#include "velvy/host/velvy_hooks.h"
  #include "chrome/browser/dictation/features.h"
  #include "chrome/browser/download/download_prefs.h"
  #include "chrome/browser/download/download_stats.h"
-@@ -1657,6 +1658,9 @@ std::u16string RenderViewContextMenu::GetImageSearchProviderName(
+@@ -1736,6 +1737,9 @@ std::u16string RenderViewContextMenu::GetImageSearchProviderName(
  }
  
  void RenderViewContextMenu::RecordUsedItem(int id) {
@@ -162,7 +162,7 @@ index b55c138d48..9f74edb41c 100644
    // Log general ID.
  
    int enum_id =
-@@ -1774,7 +1778,7 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+@@ -1852,7 +1856,7 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
  
  void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
    // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
@@ -171,7 +171,7 @@ index b55c138d48..9f74edb41c 100644
      return;
    }
  
-@@ -1890,6 +1894,10 @@ void RenderViewContextMenu::AppendDeveloperItems() {
+@@ -1968,6 +1972,10 @@ void RenderViewContextMenu::AppendDeveloperItems() {
      }
    }
  
@@ -182,7 +182,7 @@ index b55c138d48..9f74edb41c 100644
    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_INSPECTELEMENT,
                                    IDS_CONTENT_CONTEXT_INSPECTELEMENT);
  }
-@@ -3426,6 +3434,10 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+@@ -3603,6 +3611,10 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
    }
  #endif
  
@@ -193,7 +193,7 @@ index b55c138d48..9f74edb41c 100644
    bool enabled = false;
    if (RenderViewContextMenuBase::IsCommandIdKnown(id, &enabled)) {
      return enabled;
-@@ -3818,6 +3830,11 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+@@ -4000,6 +4012,11 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
  }
  
  void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
@@ -206,46 +206,46 @@ index b55c138d48..9f74edb41c 100644
    if (command_executed_) {
      return;
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
-index 238f8625e4..4961c82d24 100644
+index 3dacee3a72..235288963e 100644
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
-@@ -712,6 +712,7 @@ if (!is_android) {
-       "//chrome/browser/ui/toolbar/chrome_labs",
-       "//chrome/browser/ui/user_education",
-       "//chrome/browser/ui/views/frame:browser_view_header",
-+      "//velvy/host:velvy_host",
+@@ -94,6 +94,7 @@ if (!is_android) {
+       "//chrome/browser/ui/navigator",
+       "//chrome/browser/ui/tabs:tab_enums",
+       "//chrome/browser/ui/tabs:tab_strip",
++      "//chrome/browser/ui/views/frame:browser_view_header",
        "//chrome/browser/ui/web_applications",
-       "//chrome/browser/ui/web_applications:launch_utils",
-       "//chrome/browser/ui/webui/inspect",
-@@ -1867,6 +1868,7 @@ static_library("ui") {
-     # - c/b/ui/browser.h
-     # - c/b/ui/views/frame/browser_view.h
-     "//chrome/browser/ui/views/file_system_access:impl",
-+    "//velvy/host:velvy_host",
-   ]
- 
-   # Desktop-Android-only dependencies.
-@@ -1917,6 +1919,7 @@ static_library("ui") {
-       "//chrome/browser/ui/views/search_engines",
-       "//chrome/browser/ui/views/search_engines:impl",
-       "//chrome/browser/ui/webui:chrome_web_contents_handler",
+       "//chrome/browser/ui/window_feature_controller",
+       "//chrome/common",
+@@ -103,6 +104,7 @@ if (!is_android) {
+       "//content/public/common",
+       "//ui/base",
+       "//url",
 +      "//velvy/host:velvy_host",
      ]
    }
  
+@@ -699,6 +701,7 @@ if (!is_android) {
+       "//chrome/browser/ui/toolbar",
+       "//chrome/browser/ui/toolbar/chrome_labs",
+       "//chrome/browser/ui/views/frame:browser_view_header",
++      "//velvy/host:velvy_host",
+       "//chrome/browser/ui/views/side_panel",
+       "//chrome/browser/ui/web_applications",
+       "//chrome/browser/ui/webui/side_panel/customize_chrome",
 diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
-index 921461b9e9..eee5a1dd24 100644
+index d9c2776a57..8b12a1bb63 100644
 --- a/chrome/browser/ui/browser_command_controller.cc
 +++ b/chrome/browser/ui/browser_command_controller.cc
-@@ -95,6 +95,7 @@
- #include "chrome/browser/ui/ui_features.h"
- #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+@@ -51,6 +51,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/toolbar/chrome_labs/chrome_labs_utils.h"
  #include "chrome/browser/ui/views/frame/browser_view.h"
 +#include "velvy/host/velvy_browser_host.h"
  #include "chrome/browser/ui/views/side_panel/tabs_from_other_devices/tabs_from_other_devices_side_panel_coordinator.h"
  #include "chrome/browser/ui/web_applications/app_browser_controller.h"
  #include "chrome/browser/ui/web_applications/web_app_dialog_utils.h"
-@@ -474,6 +475,14 @@ BrowserCommandController::~BrowserCommandController() {
+@@ -372,6 +373,14 @@ BrowserCommandController::~BrowserCommandController() {
  bool BrowserCommandController::IsReservedCommandOrKey(
      int command_id,
      const input::NativeWebKeyboardEvent& event) {
@@ -260,7 +260,7 @@ index 921461b9e9..eee5a1dd24 100644
    // In Apps mode, no keys are reserved.
    if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
        browser_->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP) {
-@@ -632,6 +641,10 @@ bool BrowserCommandController::SupportsCommand(int id) const {
+@@ -523,6 +532,10 @@ bool BrowserCommandController::SupportsCommand(int id) const {
  }
  
  bool BrowserCommandController::IsCommandEnabled(int id) const {
@@ -271,8 +271,8 @@ index 921461b9e9..eee5a1dd24 100644
    return command_updater_->IsCommandEnabled(id);
  }
  
-@@ -640,6 +653,11 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
-     WindowOpenDisposition disposition,
+@@ -531,6 +544,11 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+     ui::mojom::WindowOpenDisposition disposition,
      std::optional<actions::ActionInvocationContext> context,
      base::TimeTicks time_stamp) {
 +  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_);
@@ -283,20 +283,8 @@ index 921461b9e9..eee5a1dd24 100644
    if (!SupportsCommand(id) || !IsCommandEnabled(id)) {
      return false;
    }
-@@ -667,6 +685,11 @@ void BrowserCommandController::HandleCommandWithDisposition(
-     base::TimeTicks time_stamp) {
-   DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
- 
-+  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser_);
-+      bv && bv->velvy_host() && bv->velvy_host()->HandleChromeCommand(id)) {
-+    return;
-+  }
-+
-   // The order of commands in this switch statement must match the function
-   // declaration order in browser.h!
-   switch (id) {
 diff --git a/chrome/browser/ui/browser_tabstrip.cc b/chrome/browser/ui/browser_tabstrip.cc
-index 039a885a6e..f2904677a9 100644
+index 351ef28f48..70a1df2658 100644
 --- a/chrome/browser/ui/browser_tabstrip.cc
 +++ b/chrome/browser/ui/browser_tabstrip.cc
 @@ -15,6 +15,8 @@
@@ -308,12 +296,12 @@ index 039a885a6e..f2904677a9 100644
  #include "chrome/browser/ui/web_applications/app_browser_controller.h"
  #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
  #include "chrome/common/chrome_switches.h"
-@@ -109,6 +111,16 @@ content::WebContents* AddWebContents(
-   // Can't create a new contents for the current tab - invalid case.
-   DCHECK(disposition != WindowOpenDisposition::CURRENT_TAB);
+@@ -112,6 +114,16 @@ content::WebContents* AddWebContents(
+   CHECK(disposition != ui::mojom::WindowOpenDisposition::kCurrentTab,
+         base::NotFatalUntil::M162);
  
 +  if (source_contents &&
-+      disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB) {
++      disposition != ui::mojom::WindowOpenDisposition::kNewBackgroundTab) {
 +    if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
 +        bv && bv->velvy_host() &&
 +        bv->velvy_host()->ShouldBlockWebPopup(
@@ -326,7 +314,7 @@ index 039a885a6e..f2904677a9 100644
    params.source_contents = source_contents;
    params.url = target_url;
 diff --git a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
-index d4dacf5897..94334f1268 100644
+index 7dbf9fb2fd..2f3cd1449b 100644
 --- a/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
 +++ b/chrome/browser/ui/browser_web_contents_delegate/BUILD.gn
 @@ -45,6 +45,7 @@ if (!is_android) {
@@ -338,18 +326,18 @@ index d4dacf5897..94334f1268 100644
      if (use_aura) {
        deps += [ "//chrome/browser/ui:overscroll_pref_manager" ]
 diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-index 3bc40bcc91..53cc087b09 100644
+index 5b0f5bb4ff..1be1a209f3 100644
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -58,6 +58,7 @@
+@@ -60,6 +60,7 @@
  #include "chrome/browser/web_applications/web_app_registrar.h"
  #include "chrome/browser/web_applications/web_app_tab_helper.h"
  #include "chrome/browser/web_applications/web_app_utils.h"
 +#include "velvy/host/velvy_hooks.h"
- #include "chrome/common/webui_url_constants.h"
  #include "components/blocked_content/popup_blocker.h"
  #include "components/blocked_content/popup_tracker.h"
-@@ -796,6 +797,7 @@ void BrowserWebContentsDelegate::SetContentsBounds(content::WebContents* source,
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+@@ -868,6 +869,7 @@ void BrowserWebContentsDelegate::SetContentsBounds(content::WebContents* source,
  
  void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
                                                   const GURL& url) {
@@ -357,7 +345,7 @@ index 3bc40bcc91..53cc087b09 100644
    std::vector<StatusBubble*> status_bubbles =
        browser_ui_controller_->GetStatusBubbles();
    for (StatusBubble* status_bubble : status_bubbles) {
-@@ -1436,6 +1438,10 @@ void BrowserWebContentsDelegate::RequestMediaAccessPermission(
+@@ -1509,6 +1511,10 @@ void BrowserWebContentsDelegate::RequestMediaAccessPermission(
      content::WebContents* web_contents,
      const content::MediaStreamRequest& request,
      content::MediaResponseCallback callback) {
@@ -368,11 +356,23 @@ index 3bc40bcc91..53cc087b09 100644
    const extensions::Extension* extension =
        GetExtensionForOrigin(browser_->GetProfile(), request.security_origin);
    MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index c5d86ed076..f9f5d2aaa8 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -759,6 +759,7 @@ source_set("browser_view") {
+   sources = [ "browser_view.cc" ]
+   public_deps = [ ":browser_view_header" ]
+   deps = [
++    "//velvy/host:velvy_host",
+     ":app_menu_button",
+     ":browser_frame_view",
+     ":browser_native_widget",
 diff --git a/chrome/browser/ui/views/frame/app_menu_button.cc b/chrome/browser/ui/views/frame/app_menu_button.cc
-index 919a1e094e..59b363fbe6 100644
+index 6917e720a4..f53e08aedc 100644
 --- a/chrome/browser/ui/views/frame/app_menu_button.cc
 +++ b/chrome/browser/ui/views/frame/app_menu_button.cc
-@@ -55,10 +55,16 @@ views::BubbleAnchor AppMenuButton::GetAnchor() {
+@@ -57,10 +57,16 @@ views::BubbleAnchor AppMenuButton::GetAnchor() {
    // in certain cases (e.g. content-fullscreen). In this case, use the fallback
    // anchor instead.
    auto* const elements = BrowserElementsViews::From(this);
@@ -394,10 +394,10 @@ index 919a1e094e..59b363fbe6 100644
  
  bool AppMenuButton::IsDrawn() const {
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index b68f089aeb..3d8b79776e 100644
+index 12c6d09eab..3f933eef1e 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -228,6 +228,7 @@
+@@ -222,6 +222,7 @@
  #include "chrome/browser/ui/views/theme_copying_widget.h"
  #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
  #include "chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.h"
@@ -405,7 +405,7 @@ index b68f089aeb..3d8b79776e 100644
  #include "chrome/browser/ui/views/toolbar/browser_app_menu_button.h"
  #include "chrome/browser/ui/views/toolbar/chrome_labs/chrome_labs_coordinator.h"
  #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h"
-@@ -1112,6 +1113,8 @@ BrowserView::~BrowserView() {
+@@ -896,6 +897,8 @@ BrowserView::~BrowserView() {
    // other cleanups that destroy views referenced in the layout manager.
    SetLayoutManager(nullptr);
  
@@ -414,7 +414,7 @@ index b68f089aeb..3d8b79776e 100644
    tab_search_bubble_host_.reset();
  
    global_error_observation_.Reset();
-@@ -1364,6 +1367,9 @@ BrowserView::GetExclusiveAccessBubbleViewsContextForTesting() {
+@@ -1153,6 +1156,9 @@ TabSearchBubbleHost* BrowserView::GetTabSearchBubbleHost() {
  }
  
  bool BrowserView::GetTabStripVisible() const {
@@ -424,7 +424,7 @@ index b68f089aeb..3d8b79776e 100644
    if (!ShouldDrawTabStrip()) {
      return false;
    }
-@@ -3064,6 +3070,9 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -2941,6 +2947,9 @@ void BrowserView::DisableTabStripEditingForTesting() {
  }
  
  bool BrowserView::IsToolbarVisible() const {
@@ -434,7 +434,7 @@ index b68f089aeb..3d8b79776e 100644
  #if BUILDFLAG(IS_MAC)
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
-@@ -3222,6 +3231,12 @@ void BrowserView::ShowAppMenu() {
+@@ -3098,6 +3107,12 @@ void BrowserView::ShowAppMenu() {
  
  content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
      const NativeWebKeyboardEvent& event) {
@@ -447,7 +447,7 @@ index b68f089aeb..3d8b79776e 100644
    if ((event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) &&
        (event.GetType() != blink::WebInputEvent::Type::kKeyUp)) {
      return content::KeyboardEventProcessingResult::NOT_HANDLED;
-@@ -4620,6 +4635,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
+@@ -4520,6 +4535,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
  }
  
  int BrowserView::NonClientHitTest(const gfx::Point& point) {
@@ -457,7 +457,7 @@ index b68f089aeb..3d8b79776e 100644
  #if BUILDFLAG(IS_MAC)
    // The top container while in immersive fullscreen on macOS lives in another
    // Widget (OverlayWidgetMac). This means that BrowserView does not need to
-@@ -4885,6 +4903,32 @@ void BrowserView::Layout(PassKey) {
+@@ -4800,6 +4818,32 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -490,7 +490,7 @@ index b68f089aeb..3d8b79776e 100644
    LayoutSuperclass<views::View>(this);
  
    // TODO(jamescook): Why was this in the middle of layout code?
-@@ -5176,6 +5220,10 @@ void BrowserView::AddedToWidget() {
+@@ -5074,6 +5118,10 @@ void BrowserView::AddedToWidget() {
    fallback_popup_anchor_ = std::make_unique<views::ViewSubregionAnchor>(
        kFallbackPopupAnchorElementId, *this);
  
@@ -499,10 +499,10 @@ index b68f089aeb..3d8b79776e 100644
 +  }
 +
    initialized_ = true;
- }
- 
+   // `View::AddChildViewAtImpl()` runs `PropagateThemeChanged()` before
+   // `AddedToWidget()`, so the initial `OnThemeChanged()` returned early before
 diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
-index 6c4807bbaa..855955eb69 100644
+index 4145694c0e..b062476884 100644
 --- a/chrome/browser/ui/views/frame/browser_view.h
 +++ b/chrome/browser/ui/views/frame/browser_view.h
 @@ -126,6 +126,10 @@ class NativeViewHost;
@@ -524,7 +524,7 @@ index 6c4807bbaa..855955eb69 100644
  
    // Returns either the Horizontal or Vertical TabStrip.
    TabStripRegionView* tab_strip_view() const;
-@@ -1413,6 +1418,8 @@ class BrowserView : public BrowserWindow,
+@@ -1425,6 +1430,8 @@ class BrowserView : public BrowserWindow,
    base::EnumSet<TabStripAndWebAppViewsReparentedState>
        tab_strip_web_apps_reparented_state_;
  
@@ -534,19 +534,19 @@ index 6c4807bbaa..855955eb69 100644
  };
  
 diff --git a/chrome/browser/ui/views/permissions/BUILD.gn b/chrome/browser/ui/views/permissions/BUILD.gn
-index 2a0221a8cf..1ec12ea307 100644
+index f4a74fff7a..0e75d980e1 100644
 --- a/chrome/browser/ui/views/permissions/BUILD.gn
 +++ b/chrome/browser/ui/views/permissions/BUILD.gn
-@@ -158,6 +158,7 @@ if (toolkit_views) {
-       "//content/public/browser",
-       "//ui/base",
+@@ -172,6 +172,7 @@ if (toolkit_views) {
+       "//ui/color",
        "//ui/views",
+       "//url",
 +      "//velvy/host:velvy_hooks",
      ]
  
      if (enable_extensions_core) {
 diff --git a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
-index 12bb0ac5fb..b9b95445b4 100644
+index 45a6f3cc76..3bc0ab0a2e 100644
 --- a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
 +++ b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
 @@ -38,6 +38,7 @@
@@ -555,9 +555,9 @@ index 12bb0ac5fb..b9b95445b4 100644
  #include "url/origin.h"
 +#include "velvy/host/velvy_hooks.h"
  
- #if BUILDFLAG(IS_MAC)
- #include "chrome/browser/ui/views/permissions/permission_prompt_notifications_mac.h"
-@@ -292,6 +293,12 @@ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
+ namespace {
+ 
+@@ -313,6 +314,12 @@ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
  std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
      content::WebContents* web_contents,
      permissions::PermissionPrompt::Delegate* delegate) {
@@ -571,10 +571,10 @@ index 12bb0ac5fb..b9b95445b4 100644
        IsFullScreenMode(web_contents)) {
      return nullptr;
 diff --git a/chrome/browser/ui/views/session_crashed_bubble_view.cc b/chrome/browser/ui/views/session_crashed_bubble_view.cc
-index 3a0abc0d12..05ff861c51 100644
+index fa9552d6ac..e177de4144 100644
 --- a/chrome/browser/ui/views/session_crashed_bubble_view.cc
 +++ b/chrome/browser/ui/views/session_crashed_bubble_view.cc
-@@ -281,7 +281,7 @@ views::BubbleDialogDelegate* SessionCrashedBubbleView::ShowBubble(
+@@ -222,7 +222,7 @@ views::BubbleDialogDelegate* ShowBubbleImpl(BrowserWindowInterface* browser,
    BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
    // TODO(webium): WebUI browser does not use BrowserView. Make an WebUI anchor
    // for the bubble.
@@ -584,22 +584,22 @@ index 3a0abc0d12..05ff861c51 100644
    }
  
 diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
-index 7341632b43..3a1dd9e53b 100644
+index 18acd1f5e5..8058f5abcf 100644
 --- a/chrome/browser/ui/webui/BUILD.gn
 +++ b/chrome/browser/ui/webui/BUILD.gn
-@@ -58,6 +58,7 @@ source_set("configs") {
+@@ -53,6 +53,7 @@ source_set("configs") {
+     "//chrome/browser/browser_actuator/internals",
+     "//chrome/browser/contextual_tasks:ui",
      "//chrome/browser/glic",
-     "//chrome/browser/glic:impl",
-     "//chrome/browser/ui",
 +    "//velvy/host:velvy_host",
      "//chrome/browser/ui/webui/about",
      "//chrome/browser/ui/webui/accessibility",
      "//chrome/browser/ui/webui/actor_internals",
 diff --git a/chrome/browser/ui/webui/chrome_web_ui_configs.cc b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
-index 139fecebd5..842fad2068 100644
+index 85d248f624..e0fb5804f7 100644
 --- a/chrome/browser/ui/webui/chrome_web_ui_configs.cc
 +++ b/chrome/browser/ui/webui/chrome_web_ui_configs.cc
-@@ -86,6 +86,7 @@
+@@ -92,6 +92,7 @@
  #include "chrome/browser/ui/tabs/tab_group_home/tab_group_home_ui.h"
  #include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"
  #include "chrome/browser/ui/webui_browser/webui_browser_ui.h"
@@ -607,7 +607,7 @@ index 139fecebd5..842fad2068 100644
  #if !BUILDFLAG(IS_CHROMEOS)
  #include "chrome/browser/ui/webui/app_home/app_home_ui.h"
  #endif  // !BUILDFLAG(IS_CHROMEOS)
-@@ -510,6 +511,7 @@ void RegisterChromeWebUIConfigs() {
+@@ -516,6 +517,7 @@ void RegisterChromeWebUIConfigs() {
  
  #if BUILDFLAG(IS_MAC)
    map.AddWebUIConfig(std::make_unique<UnexportableKeysInternalsUIConfig>());
@@ -616,10 +616,10 @@ index 139fecebd5..842fad2068 100644
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
 diff --git a/chrome/common/webui_url_constants.h b/chrome/common/webui_url_constants.h
-index a462094cd3..f7162daf2e 100644
+index 110a53af00..ec196983c3 100644
 --- a/chrome/common/webui_url_constants.h
 +++ b/chrome/common/webui_url_constants.h
-@@ -440,6 +440,8 @@ inline constexpr char kChromeUIUntrustedReadAnythingSidePanelURL[] =
+@@ -444,6 +444,8 @@ inline constexpr char kChromeUIUntrustedReadAnythingSidePanelURL[] =
  inline constexpr char kChromeUIWebAppInternalsHost[] = "web-app-internals";
  inline constexpr char kChromeUIWebuiBrowserHost[] = "webui-browser";
  inline constexpr char kChromeUIWebuiBrowserURL[] = "chrome://webui-browser/";

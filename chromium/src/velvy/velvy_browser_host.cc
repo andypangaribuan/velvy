@@ -1291,9 +1291,9 @@ class VelvyBrowserHost::UiWebContentsDelegate
       base::OnceCallback<void(content::NavigationHandle&)>
           navigation_handle_callback) override {
     if (!params.url.is_valid()) return nullptr;
-    if (params.disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB ||
-        params.disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
-        params.disposition == WindowOpenDisposition::NEW_POPUP) {
+    if (params.disposition == WindowOpenDisposition::kNewBackgroundTab ||
+        params.disposition == WindowOpenDisposition::kNewForegroundTab ||
+        params.disposition == WindowOpenDisposition::kNewPopup) {
       host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
                                  false, /*activate=*/false);
       return nullptr;
@@ -1569,9 +1569,9 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
       base::OnceCallback<void(content::NavigationHandle&)>
           navigation_handle_callback) override {
     if (!params.url.is_valid()) return nullptr;
-    if (params.disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB ||
-        params.disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
-        params.disposition == WindowOpenDisposition::NEW_POPUP) {
+    if (params.disposition == WindowOpenDisposition::kNewBackgroundTab ||
+        params.disposition == WindowOpenDisposition::kNewForegroundTab ||
+        params.disposition == WindowOpenDisposition::kNewPopup) {
       host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
                                  false, /*activate=*/false);
       return nullptr;
@@ -7885,15 +7885,21 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:begin-resize-drag" && !args.empty() &&
       args[0].is_string()) {
-    if (sidebar_peeking_ || sidebar_peek_closing_) {
+    const std::string mode = args[0].GetString();
+    if (mode == "split" && (sidebar_peeking_ || sidebar_peek_closing_)) {
       sidebar_peeking_ = false;
       sidebar_peek_closing_ = false;
       peek_close_timer_.Stop();
       hover_leave_since_.reset();
+    } else if (mode == "sidebar" && sidebar_peeking_) {
+      // Keep the floating Hover-to-Peek Sidebar visible while resizing its width.
+      sidebar_peek_closing_ = false;
+      peek_close_timer_.Stop();
+      hover_leave_since_.reset();
     }
-    dragging_resize_ = args[0].GetString();
+    dragging_resize_ = mode;
     LayoutBrowserView();
-    ScheduleSnapshotBroadcast();
+    BroadcastSnapshotNow();
     reply_ok();
     return;
   }
@@ -7909,7 +7915,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       SchedulePersistSession();
     }
     LayoutBrowserView();
-    ScheduleSnapshotBroadcast();
+    BroadcastSnapshotNow();
     reply_ok();
     return;
   }

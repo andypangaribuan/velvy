@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { getWindowFrameInsets } from '@shared/layout';
+import React, { useEffect, useRef, useState } from 'react';
+import { computePeekSidebarBounds, getWindowFrameInsets } from '@shared/layout';
 import { Sidebar } from '../shared/Sidebar';
 import { useSnapshot } from '../shared/useSnapshot';
 import { CommandBarModal } from './components/CommandBarModal';
@@ -27,26 +27,82 @@ import {
 
 export const OverlayApp: React.FC = () => {
   const snapshot = useSnapshot();
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const [localPeekDrag, setLocalPeekDrag] = useState(false);
+  const sawPressedPeekMoveRef = useRef(false);
 
-  // Global mouseup / Escape safety net while dragging sidebar or split divider
+  const isDraggingPeekSidebar = Boolean(
+    (localPeekDrag || snapshot?.draggingResize === 'sidebar') && snapshot?.sidebarPeeking
+  );
+
+  // Sync local peek drag flag when host clears draggingResize
   useEffect(() => {
-    if (!snapshot?.draggingResize) return;
+    if (snapshot && snapshot.draggingResize === null && !snapshot.sidebarPeeking) {
+      setLocalPeekDrag(false);
+      sawPressedPeekMoveRef.current = false;
+    }
+  }, [snapshot?.draggingResize, snapshot?.sidebarPeeking]);
+
+  // Global mousemove / mouseup / Escape safety net while dragging sidebar or split divider
+  useEffect(() => {
+    if (!snapshot?.draggingResize && !localPeekDrag) return;
+    const onMove = (e: MouseEvent): void => {
+      if (!localPeekDrag) return;
+      if ((e.buttons & 1) === 0) {
+        // Ignore Chromium's synthetic initial mousemove (buttons === 0) when overlayView expands
+        if (!sawPressedPeekMoveRef.current) return;
+        setLocalPeekDrag(false);
+        sawPressedPeekMoveRef.current = false;
+        void window.velvy.endResizeDrag();
+        return;
+      }
+      sawPressedPeekMoveRef.current = true;
+      const cur = snapshotRef.current;
+      if (!cur) return;
+      const insets = getWindowFrameInsets(
+        cur.config.windowBezel ?? true,
+        cur.windowOuterCornerRadius,
+        cur.config.windowBezelWidth
+      );
+      const peekBounds = computePeekSidebarBounds(
+        window.innerWidth,
+        window.innerHeight,
+        cur.sidebarWidth,
+        insets
+      );
+      void window.velvy.setSidebarWidth(e.clientX - peekBounds.cardLeft);
+    };
     const onUp = (): void => {
+      setLocalPeekDrag(false);
+      sawPressedPeekMoveRef.current = false;
       void window.velvy.endResizeDrag();
     };
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        setLocalPeekDrag(false);
+        sawPressedPeekMoveRef.current = false;
         void window.velvy.endResizeDrag();
       }
     };
+    window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [snapshot?.draggingResize]);
+  }, [snapshot?.draggingResize, localPeekDrag]);
+
+  const startPeekResizeDrag = (e: React.MouseEvent, mode: 'sidebar' | 'split'): void => {
+    if (e.button !== 0 || mode !== 'sidebar') return;
+    e.preventDefault();
+    sawPressedPeekMoveRef.current = false;
+    setLocalPeekDrag(true);
+    void window.velvy.beginResizeDrag('sidebar');
+  };
 
   const activeOverlay = snapshot?.overlay ?? null;
 
@@ -78,7 +134,7 @@ export const OverlayApp: React.FC = () => {
     snapshot?.sidebarPeeking &&
       !activeOverlay &&
       !snapshot?.glance &&
-      !snapshot?.draggingResize
+      (!snapshot?.draggingResize || snapshot.draggingResize === 'sidebar')
   );
   const [peekRendered, setPeekRendered] = useState(false);
   const [peekShown, setPeekShown] = useState(false);
@@ -86,11 +142,13 @@ export const OverlayApp: React.FC = () => {
   const hasSnapshot = Boolean(snapshot);
   const hasOverlay = Boolean(activeOverlay);
   const hasGlance = Boolean(snapshot?.glance);
-  const hasDrag = Boolean(snapshot?.draggingResize);
+  const hasBlockingDrag = Boolean(
+    snapshot?.draggingResize && snapshot.draggingResize !== 'sidebar'
+  );
   const isDockedCollapsed = Boolean(snapshot?.config.sidebarCollapsed);
 
   useEffect(() => {
-    if (!hasSnapshot || hasOverlay || hasGlance || hasDrag || !isDockedCollapsed) {
+    if (!hasSnapshot || hasOverlay || hasGlance || hasBlockingDrag || !isDockedCollapsed) {
       setPeekShown(false);
       setPeekRendered(false);
       return;
@@ -116,7 +174,7 @@ export const OverlayApp: React.FC = () => {
       setPeekRendered(false);
     }, 210);
     return () => clearTimeout(timer);
-  }, [isFloatingPeek, hasSnapshot, hasOverlay, hasGlance, hasDrag, isDockedCollapsed]);
+  }, [isFloatingPeek, hasSnapshot, hasOverlay, hasGlance, hasBlockingDrag, isDockedCollapsed]);
 
   useEffect(() => {
     if (!isFloatingPeek) return;
@@ -131,8 +189,10 @@ export const OverlayApp: React.FC = () => {
 
   if (!snapshot) return null;
 
-  // Transparent full-screen pointer-capture plane during sidebar/split drag
-  if (snapshot.draggingResize) {
+  // Transparent full-screen pointer-capture plane during docked sidebar / split divider drag.
+  // Peek Sidebar resizing stays inside the unified Peek wrapper below so `<Sidebar mode="peek">`
+  // never unmounts or loses local state mid-drag!
+  if (snapshot.draggingResize && !isDraggingPeekSidebar) {
     const mode = snapshot.draggingResize;
     return (
       <div
@@ -175,8 +235,31 @@ export const OverlayApp: React.FC = () => {
         />
       );
     }
-    if (peekRendered || snapshot.sidebarPeeking) {
-      return <Sidebar snapshot={snapshot} mode="peek" peekShown={peekShown} />;
+    if (peekRendered || snapshot.sidebarPeeking || isDraggingPeekSidebar) {
+      return (
+        <div
+          className={`h-full w-full relative ${
+            isDraggingPeekSidebar ? 'cursor-col-resize' : 'pointer-events-none'
+          }`}
+          onMouseUp={
+            isDraggingPeekSidebar
+              ? () => {
+                  setLocalPeekDrag(false);
+                  sawPressedPeekMoveRef.current = false;
+                  void window.velvy.endResizeDrag();
+                }
+              : undefined
+          }
+        >
+          <Sidebar
+            snapshot={snapshot}
+            mode="peek"
+            peekShown={isDraggingPeekSidebar ? true : peekShown}
+            activeDragMode={isDraggingPeekSidebar ? 'sidebar' : null}
+            onStartResizeDrag={startPeekResizeDrag}
+          />
+        </div>
+      );
     }
     return null;
   }

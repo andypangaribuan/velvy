@@ -462,6 +462,30 @@ void SanitizeIconField(base::DictValue& dict,
   }
 }
 
+constexpr int kMaxBookmarkFolderDepth = 12;
+
+bool IsBookmarkFolderDict(const base::DictValue& d) {
+  const std::string* t = d.FindString("type");
+  return t && *t == "folder" && d.FindList("children") != nullptr;
+}
+
+bool IsBookmarkLeafDict(const base::DictValue& d) {
+  return !IsBookmarkFolderDict(d) && d.FindString("url") != nullptr;
+}
+
+void SanitizeBookmarkListIcons(base::ListValue* list, int depth = 0) {
+  if (!list || depth > kMaxBookmarkFolderDepth + 2) return;
+  for (auto& item : *list) {
+    if (!item.is_dict()) continue;
+    auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      SanitizeBookmarkListIcons(d.FindList("children"), depth + 1);
+    } else {
+      SanitizeIconField(d, "iconUrl", "url");
+    }
+  }
+}
+
 void SanitizeConfigIconsForWebUi(base::DictValue& cfg) {
   auto* spaces = cfg.FindList("spaces");
   if (!spaces) return;
@@ -487,9 +511,7 @@ void SanitizeConfigIconsForWebUi(base::DictValue& cfg) {
       }
     }
     if (auto* bms = sp.FindList("bookmarks")) {
-      for (auto& b : *bms) {
-        if (b.is_dict()) SanitizeIconField(b.GetDict(), "iconUrl", "url");
-      }
+      SanitizeBookmarkListIcons(bms);
     }
   }
   if (auto* session = cfg.FindDict("sessionRestore")) {
@@ -520,6 +542,558 @@ std::string JsonStringLiteral(const std::string& s) {
   std::string out;
   base::JSONWriter::Write(base::Value(s), &out);
   return out;
+}
+
+base::DictValue* FindBookmarkNodeById(base::ListValue* list,
+                                      const std::string& id,
+                                      std::string* parent_id_out = nullptr,
+                                      base::ListValue** owner_list_out = nullptr,
+                                      size_t* index_out = nullptr,
+                                      int* depth_out = nullptr,
+                                      const std::string& cur_parent = "",
+                                      int depth = 0) {
+  if (!list || id.empty() || depth > kMaxBookmarkFolderDepth + 2) return nullptr;
+  for (size_t i = 0; i < list->size(); ++i) {
+    auto& item = (*list)[i];
+    if (!item.is_dict()) continue;
+    auto& d = item.GetDict();
+    if (const std::string* nid = d.FindString("id"); nid && *nid == id) {
+      if (parent_id_out) *parent_id_out = cur_parent;
+      if (owner_list_out) *owner_list_out = list;
+      if (index_out) *index_out = i;
+      if (depth_out) *depth_out = depth;
+      return &d;
+    }
+    if (IsBookmarkFolderDict(d)) {
+      const std::string* fid = d.FindString("id");
+      if (auto* found = FindBookmarkNodeById(
+              d.FindList("children"), id, parent_id_out, owner_list_out,
+              index_out, depth_out, fid ? *fid : cur_parent, depth + 1)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+const base::DictValue* FindBookmarkNodeByIdConst(
+    const base::ListValue* list,
+    const std::string& id,
+    std::string* parent_id_out = nullptr,
+    int* depth_out = nullptr,
+    const std::string& cur_parent = "",
+    int depth = 0) {
+  if (!list || id.empty() || depth > kMaxBookmarkFolderDepth + 2) return nullptr;
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (const std::string* nid = d.FindString("id"); nid && *nid == id) {
+      if (parent_id_out) *parent_id_out = cur_parent;
+      if (depth_out) *depth_out = depth;
+      return &d;
+    }
+    if (IsBookmarkFolderDict(d)) {
+      const std::string* fid = d.FindString("id");
+      if (const auto* found = FindBookmarkNodeByIdConst(
+              d.FindList("children"), id, parent_id_out, depth_out,
+              fid ? *fid : cur_parent, depth + 1)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::string FindBookmarkIdByUrlRecursive(const base::ListValue* list,
+                                         const std::string& url,
+                                         int depth = 0) {
+  if (!list || url.empty() || depth > kMaxBookmarkFolderDepth + 2) return "";
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      std::string found =
+          FindBookmarkIdByUrlRecursive(d.FindList("children"), url, depth + 1);
+      if (!found.empty()) return found;
+    } else if (IsBookmarkLeafDict(d)) {
+      if (const std::string* u = d.FindString("url"); u && *u == url) {
+        if (const std::string* id = d.FindString("id")) return *id;
+      }
+    }
+  }
+  return "";
+}
+
+base::DictValue* FindBookmarkDictByUrlRecursive(base::ListValue* list,
+                                                const std::string& url,
+                                                int depth = 0) {
+  if (!list || url.empty() || depth > kMaxBookmarkFolderDepth + 2) return nullptr;
+  for (auto& item : *list) {
+    if (!item.is_dict()) continue;
+    auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      if (auto* found = FindBookmarkDictByUrlRecursive(d.FindList("children"),
+                                                       url, depth + 1)) {
+        return found;
+      }
+    } else if (IsBookmarkLeafDict(d)) {
+      if (const std::string* u = d.FindString("url"); u && *u == url) {
+        return &d;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool RemoveBookmarkNodeByIdRecursive(base::ListValue* list,
+                                     const std::string& id,
+                                     int depth = 0) {
+  if (!list || id.empty() || depth > kMaxBookmarkFolderDepth + 2) return false;
+  for (auto it = list->begin(); it != list->end(); ++it) {
+    if (!it->is_dict()) continue;
+    auto& d = it->GetDict();
+    if (const std::string* nid = d.FindString("id"); nid && *nid == id) {
+      list->erase(it);
+      return true;
+    }
+    if (IsBookmarkFolderDict(d)) {
+      if (RemoveBookmarkNodeByIdRecursive(d.FindList("children"), id,
+                                          depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+int CountBookmarkNodesRecursive(const base::ListValue* list, int depth = 0) {
+  if (!list || depth > kMaxBookmarkFolderDepth + 2) return 0;
+  int total = 0;
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    ++total;
+    if (IsBookmarkFolderDict(item.GetDict())) {
+      total += CountBookmarkNodesRecursive(item.GetDict().FindList("children"),
+                                           depth + 1);
+    }
+  }
+  return total;
+}
+
+void CollectBookmarkLeafUrlsRecursive(const base::ListValue* list,
+                                      std::vector<std::string>* out,
+                                      int depth = 0) {
+  if (!list || !out || depth > kMaxBookmarkFolderDepth + 2) return;
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      CollectBookmarkLeafUrlsRecursive(d.FindList("children"), out, depth + 1);
+    } else if (IsBookmarkLeafDict(d)) {
+      if (const std::string* u = d.FindString("url"); u && !u->empty()) {
+        out->push_back(*u);
+      }
+    }
+  }
+}
+
+void CollectBookmarkUrlsSetRecursive(const base::ListValue* list,
+                                     std::set<std::string>* out,
+                                     int depth = 0) {
+  if (!list || !out || depth > kMaxBookmarkFolderDepth + 2) return;
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      CollectBookmarkUrlsSetRecursive(d.FindList("children"), out, depth + 1);
+    } else if (IsBookmarkLeafDict(d)) {
+      if (const std::string* u = d.FindString("url"); u && !u->empty()) {
+        out->insert(base::ToLowerASCII(
+            base::TrimWhitespaceASCII(*u, base::TRIM_ALL)));
+      }
+    }
+  }
+}
+
+struct BookmarkFolderOption {
+  std::string id;
+  std::string title;
+  std::string path;
+  int depth = 0;
+};
+
+void CollectBookmarkFoldersRecursive(const base::ListValue* list,
+                                     const std::string& exclude_subtree_id,
+                                     const std::string& prefix,
+                                     int depth,
+                                     std::vector<BookmarkFolderOption>* out) {
+  if (!list || !out || depth >= kMaxBookmarkFolderDepth) return;
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (!IsBookmarkFolderDict(d)) continue;
+    const std::string* id = d.FindString("id");
+    if (!id || id->empty()) continue;
+    if (!exclude_subtree_id.empty() && *id == exclude_subtree_id) continue;
+    const std::string title =
+        d.FindString("title") ? *d.FindString("title") : "Folder";
+    const std::string path = prefix.empty() ? title : (prefix + " / " + title);
+    out->push_back(BookmarkFolderOption{*id, title, path, depth});
+    CollectBookmarkFoldersRecursive(d.FindList("children"), exclude_subtree_id,
+                                    path, depth + 1, out);
+  }
+}
+
+int GetBookmarkSubtreeMaxDepth(const base::DictValue& d, int depth = 0) {
+  if (!IsBookmarkFolderDict(d) || depth > kMaxBookmarkFolderDepth + 2) return 0;
+  int max_child = 0;
+  if (const auto* kids = d.FindList("children")) {
+    for (const auto& kid : *kids) {
+      if (kid.is_dict() && IsBookmarkFolderDict(kid.GetDict())) {
+        max_child = std::max(
+            max_child, 1 + GetBookmarkSubtreeMaxDepth(kid.GetDict(), depth + 1));
+      }
+    }
+  }
+  return max_child;
+}
+
+bool MoveBookmarkNodeRecursive(base::ListValue* root,
+                               const std::string& item_id,
+                               const std::string& target_parent_id,
+                               const std::string& before_id) {
+  if (!root || item_id.empty()) return false;
+  if (!before_id.empty() && before_id == item_id) return false;
+
+  std::string src_parent;
+  base::ListValue* src_list = nullptr;
+  size_t src_idx = 0;
+  base::DictValue* src_node = FindBookmarkNodeById(
+      root, item_id, &src_parent, &src_list, &src_idx, nullptr);
+  if (!src_node || !src_list) return false;
+
+  const bool src_is_folder = IsBookmarkFolderDict(*src_node);
+  const int src_subtree_height =
+      src_is_folder ? (1 + GetBookmarkSubtreeMaxDepth(*src_node)) : 0;
+
+  base::ListValue* target_list = root;
+  base::DictValue* target_folder = nullptr;
+  int target_depth = 0;
+
+  if (!target_parent_id.empty()) {
+    if (target_parent_id == item_id) return false;
+    if (src_is_folder &&
+        FindBookmarkNodeByIdConst(src_node->FindList("children"),
+                                  target_parent_id) != nullptr) {
+      return false;  // Cycle guard
+    }
+    int parent_depth = 0;
+    base::DictValue* parent_node = FindBookmarkNodeById(
+        root, target_parent_id, nullptr, nullptr, nullptr, &parent_depth);
+    if (!parent_node || !IsBookmarkFolderDict(*parent_node)) return false;
+    target_folder = parent_node;
+    target_list = parent_node->FindList("children");
+    target_depth = parent_depth + 1;
+  }
+
+  if (src_is_folder) {
+    if (target_depth + src_subtree_height > kMaxBookmarkFolderDepth) {
+      return false;
+    }
+  } else if (target_depth > kMaxBookmarkFolderDepth) {
+    return false;
+  }
+
+  if (!before_id.empty()) {
+    bool found_before = false;
+    for (const auto& item : *target_list) {
+      if (item.is_dict() && item.GetDict().FindString("id") &&
+          *item.GetDict().FindString("id") == before_id) {
+        found_before = true;
+        break;
+      }
+    }
+    if (!found_before) return false;
+  }
+
+  base::Value moved = std::move((*src_list)[src_idx]);
+  src_list->erase(src_list->begin() + static_cast<ptrdiff_t>(src_idx));
+
+  target_list = root;
+  target_folder = nullptr;
+  if (!target_parent_id.empty()) {
+    target_folder = FindBookmarkNodeById(root, target_parent_id);
+    if (!target_folder || !IsBookmarkFolderDict(*target_folder)) {
+      root->Append(std::move(moved));
+      return true;
+    }
+    target_list = target_folder->FindList("children");
+  }
+
+  if (!before_id.empty()) {
+    bool inserted = false;
+    for (auto it = target_list->begin(); it != target_list->end(); ++it) {
+      if (it->is_dict() && it->GetDict().FindString("id") &&
+          *it->GetDict().FindString("id") == before_id) {
+        target_list->Insert(it, std::move(moved));
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted) target_list->Append(std::move(moved));
+  } else {
+    target_list->Append(std::move(moved));
+  }
+
+  if (target_folder && src_parent != target_parent_id &&
+      target_folder->FindBool("collapsed").value_or(false)) {
+    target_folder->Set("collapsed", false);
+  }
+  return true;
+}
+
+bool ReorderBookmarkNodeBeforeRecursive(base::ListValue* root,
+                                        const std::string& from_id,
+                                        const std::string& to_id) {
+  if (!root || from_id.empty() || to_id.empty() || from_id == to_id) {
+    return false;
+  }
+  std::string target_parent;
+  if (!FindBookmarkNodeByIdConst(root, to_id, &target_parent)) return false;
+  return MoveBookmarkNodeRecursive(root, from_id, target_parent, to_id);
+}
+
+void EmitBookmarkHtmlRecursive(const base::ListValue* list,
+                               int indent_level,
+                               std::string* html_out,
+                               int* count_out,
+                               int depth = 0) {
+  if (!list || !html_out || !count_out || depth > kMaxBookmarkFolderDepth + 2) {
+    return;
+  }
+  const std::string pad(static_cast<size_t>(indent_level * 4), ' ');
+  for (const auto& item : *list) {
+    if (!item.is_dict()) continue;
+    const auto& d = item.GetDict();
+    if (IsBookmarkFolderDict(d)) {
+      const std::string title =
+          d.FindString("title") ? *d.FindString("title") : "Folder";
+      *html_out += pad + "<DT><H3>" + EscapeHtml(title) + "</H3>\n";
+      *html_out += pad + "<DL><p>\n";
+      EmitBookmarkHtmlRecursive(d.FindList("children"), indent_level + 1,
+                                html_out, count_out, depth + 1);
+      *html_out += pad + "</DL><p>\n";
+    } else if (IsBookmarkLeafDict(d)) {
+      const std::string* u = d.FindString("url");
+      const std::string* t = d.FindString("title");
+      if (!u || u->empty()) continue;
+      if (!base::StartsWith(*u, "http://", base::CompareCase::INSENSITIVE_ASCII) &&
+          !base::StartsWith(*u, "https://", base::CompareCase::INSENSITIVE_ASCII)) {
+        continue;
+      }
+      *html_out += pad + "<DT><A HREF=\"" + EscapeHtml(*u) + "\">" +
+                   EscapeHtml(t && !t->empty() ? *t : *u) + "</A>\n";
+      ++(*count_out);
+    }
+  }
+}
+
+void PruneEmptyImportedFolders(base::ListValue* list, int depth = 0) {
+  if (!list || depth > kMaxBookmarkFolderDepth + 2) return;
+  for (auto it = list->begin(); it != list->end();) {
+    if (it->is_dict() && IsBookmarkFolderDict(it->GetDict())) {
+      auto* kids = it->GetDict().FindList("children");
+      PruneEmptyImportedFolders(kids, depth + 1);
+      if (!kids || kids->empty()) {
+        it = list->erase(it);
+        continue;
+      }
+    }
+    ++it;
+  }
+}
+
+void ImportNetscapeBookmarksHtmlTree(const std::string& content,
+                                     base::ListValue* target_bms,
+                                     int* count_out,
+                                     int* skipped_out) {
+  if (!target_bms || !count_out || !skipped_out) return;
+  std::set<std::string> seen_urls;
+  CollectBookmarkUrlsSetRecursive(target_bms, &seen_urls);
+
+  const std::string lower = base::ToLowerASCII(content);
+  const size_t len = content.size();
+  const std::string now_iso = VelvyConfigStore::CurrentIsoTimestamp();
+
+  base::ListValue imported_root;
+  struct StackFrame {
+    raw_ptr<base::ListValue> list;
+    int folder_depth;
+  };
+  std::vector<StackFrame> stack;
+  stack.push_back({&imported_root, 0});
+  std::optional<std::string> pending_folder;
+
+  auto is_boundary = [&](size_t idx) {
+    if (idx >= len) return true;
+    char c = lower[idx];
+    return c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\f' || c == '/';
+  };
+  auto find_tag_end = [&](size_t from) -> size_t {
+    char quote = 0;
+    for (size_t i = from; i < len; ++i) {
+      char c = content[i];
+      if (quote) {
+        if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '>') {
+        return i;
+      }
+    }
+    return std::string::npos;
+  };
+
+  size_t pos = 0;
+  constexpr int kMaxImport = 10000;
+  while (pos < len) {
+    size_t lt = lower.find('<', pos);
+    if (lt == std::string::npos) break;
+
+    if (lt + 2 < len && lower[lt + 1] == 'd' && lower[lt + 2] == 'l' &&
+        is_boundary(lt + 3)) {
+      size_t tag_end = find_tag_end(lt + 3);
+      if (tag_end == std::string::npos) break;
+      pos = tag_end + 1;
+      StackFrame top = stack.back();
+      if (pending_folder.has_value()) {
+        if (top.folder_depth < kMaxBookmarkFolderDepth) {
+          base::DictValue fld;
+          fld.Set("id", VelvyConfigStore::GenerateId("bm-fld"));
+          fld.Set("type", "folder");
+          fld.Set("title", *pending_folder);
+          fld.Set("collapsed", false);
+          fld.Set("children", base::ListValue());
+          fld.Set("createdAt", now_iso);
+          top.list->Append(std::move(fld));
+          base::ListValue* child_list =
+              top.list->back().GetDict().FindList("children");
+          stack.push_back({child_list, top.folder_depth + 1});
+        } else {
+          stack.push_back({top.list, top.folder_depth});
+        }
+        pending_folder.reset();
+      } else {
+        stack.push_back({top.list, top.folder_depth});
+      }
+      continue;
+    }
+
+    if (lt + 3 < len && lower[lt + 1] == '/' && lower[lt + 2] == 'd' &&
+        lower[lt + 3] == 'l' && is_boundary(lt + 4)) {
+      size_t tag_end = find_tag_end(lt + 4);
+      pos = (tag_end != std::string::npos) ? (tag_end + 1) : (lt + 4);
+      pending_folder.reset();
+      if (stack.size() > 1) stack.pop_back();
+      continue;
+    }
+
+    if (lt + 2 < len && lower[lt + 1] == 'h' && lower[lt + 2] == '3' &&
+        is_boundary(lt + 3)) {
+      size_t tag_end = find_tag_end(lt + 3);
+      if (tag_end == std::string::npos) break;
+      size_t close_idx = lower.find("</h3", tag_end + 1);
+      if (close_idx == std::string::npos) {
+        pos = tag_end + 1;
+        continue;
+      }
+      size_t close_end = lower.find('>', close_idx + 4);
+      pos = (close_end != std::string::npos) ? (close_end + 1) : (close_idx + 4);
+      std::string title = std::string(base::TrimWhitespaceASCII(
+          content.substr(tag_end + 1, close_idx - (tag_end + 1)),
+          base::TRIM_ALL));
+      if (title.size() > 512) title.resize(512);
+      pending_folder = title.empty() ? "Folder" : title;
+      continue;
+    }
+
+    if (lt + 1 < len && lower[lt + 1] == 'a' && is_boundary(lt + 2)) {
+      size_t tag_end = find_tag_end(lt + 2);
+      if (tag_end == std::string::npos) break;
+      size_t close_idx = lower.find("</a", tag_end + 1);
+      if (close_idx == std::string::npos) break;
+      size_t close_end = lower.find('>', close_idx + 3);
+      pos = (close_end != std::string::npos) ? (close_end + 1) : (close_idx + 3);
+
+      std::string attrs_low = lower.substr(lt + 2, tag_end - (lt + 2));
+      std::string attrs_raw = content.substr(lt + 2, tag_end - (lt + 2));
+      size_t href_pos = attrs_low.find("href=");
+      if (href_pos == std::string::npos) {
+        ++(*skipped_out);
+        continue;
+      }
+      size_t val_start = href_pos + 5;
+      while (val_start < attrs_raw.size() && attrs_raw[val_start] == ' ') {
+        ++val_start;
+      }
+      std::string url;
+      if (val_start < attrs_raw.size() &&
+          (attrs_raw[val_start] == '"' || attrs_raw[val_start] == '\'')) {
+        char q = attrs_raw[val_start];
+        size_t val_end = attrs_raw.find(q, val_start + 1);
+        if (val_end != std::string::npos) {
+          url = attrs_raw.substr(val_start + 1, val_end - (val_start + 1));
+        }
+      }
+      url = std::string(base::TrimWhitespaceASCII(url, base::TRIM_ALL));
+      if ((!base::StartsWith(url, "http://", base::CompareCase::INSENSITIVE_ASCII) &&
+           !base::StartsWith(url, "https://", base::CompareCase::INSENSITIVE_ASCII)) ||
+          url.size() > 4096) {
+        ++(*skipped_out);
+        continue;
+      }
+      std::string dedupe = base::ToLowerASCII(url);
+      if (seen_urls.count(dedupe) || *count_out >= kMaxImport) {
+        ++(*skipped_out);
+        continue;
+      }
+      seen_urls.insert(dedupe);
+
+      std::string title = std::string(base::TrimWhitespaceASCII(
+          content.substr(tag_end + 1, close_idx - (tag_end + 1)),
+          base::TRIM_ALL));
+      if (title.size() > 512) title.resize(512);
+
+      base::DictValue b;
+      b.Set("id", VelvyConfigStore::GenerateId("bm"));
+      b.Set("title", title.empty() ? url : title);
+      b.Set("url", url);
+      b.Set("createdAt", now_iso);
+      stack.back().list->Append(std::move(b));
+      ++(*count_out);
+      continue;
+    }
+
+    pos = lt + 1;
+  }
+
+  PruneEmptyImportedFolders(&imported_root);
+  if (imported_root.size() == 1 && imported_root[0].is_dict() &&
+      IsBookmarkFolderDict(imported_root[0].GetDict())) {
+    if (const std::string* t = imported_root[0].GetDict().FindString("title");
+        t && base::StartsWith(*t, "Velvy \xE2\x80\x94 ")) {
+      if (auto* kids = imported_root[0].GetDict().FindList("children")) {
+        for (auto& kid : *kids) {
+          target_bms->Append(std::move(kid));
+        }
+        return;
+      }
+    }
+  }
+  for (auto& node : imported_root) {
+    target_bms->Append(std::move(node));
+  }
 }
 
 // Helper for declarative native macOS context menus with UAF-safe callbacks.
@@ -556,6 +1130,36 @@ class MenuBuilder {
       children.push_back(NativeMenuItem::Action(id, std::move(child_label)));
       if (cb) {
         callbacks_[id] = std::move(cb);
+      }
+    }
+    if (!children.empty()) {
+      items_.push_back(
+          NativeMenuItem::Submenu(std::move(label), std::move(children)));
+    }
+  }
+
+  struct SubmenuEntry {
+    std::string label;
+    base::OnceClosure cb;
+    bool enabled = true;
+    bool checked = false;
+    bool is_separator = false;
+  };
+
+  void AddRichSubmenu(std::string label, std::vector<SubmenuEntry> entries) {
+    std::vector<NativeMenuItem> children;
+    for (auto& entry : entries) {
+      if (entry.is_separator) {
+        if (!children.empty() && !children.back().is_separator) {
+          children.push_back(NativeMenuItem::Separator());
+        }
+        continue;
+      }
+      int id = next_id_++;
+      children.push_back(NativeMenuItem::Action(
+          id, std::move(entry.label), entry.enabled, entry.checked));
+      if (entry.cb) {
+        callbacks_[id] = std::move(entry.cb);
       }
     }
     if (!children.empty()) {
@@ -1862,11 +2466,8 @@ void VelvyBrowserHost::BookmarkFocusedPage() {
   if (!sp) return;
   auto* bms = sp->FindList("bookmarks");
   if (!bms) return;
-  for (const auto& item : *bms) {
-    if (item.is_dict() && item.GetDict().FindString("url") &&
-        *item.GetDict().FindString("url") == focused->url) {
-      return;
-    }
+  if (!FindBookmarkIdByUrlRecursive(bms, focused->url).empty()) {
+    return;
   }
   base::DictValue b;
   b.Set("id", VelvyConfigStore::GenerateId("bm"));
@@ -4082,16 +4683,7 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                                      const std::string& url) -> std::string {
     const auto* sp = FindSpaceDictConst(store->config(), sp_id);
     if (!sp) return "";
-    if (const auto* bms = sp->FindList("bookmarks")) {
-      for (const auto& b : *bms) {
-        if (b.is_dict() && b.GetDict().FindString("url") &&
-            *b.GetDict().FindString("url") == url &&
-            b.GetDict().FindString("id")) {
-          return *b.GetDict().FindString("id");
-        }
-      }
-    }
-    return "";
+    return FindBookmarkIdByUrlRecursive(sp->FindList("bookmarks"), url);
   };
 
   if (kind == "today") {
@@ -4181,10 +4773,8 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                              if (!self) return;
                              auto* st = VelvyConfigStore::GetInstance();
                              if (auto* sp = FindSpaceDict(st->mutable_config(), sp_id)) {
-                               sp->FindList("bookmarks")->EraseIf([&bid](const base::Value& v) {
-                                 return v.is_dict() && v.GetDict().FindString("id") &&
-                                        *v.GetDict().FindString("id") == bid;
-                               });
+                               RemoveBookmarkNodeByIdRecursive(
+                                   sp->FindList("bookmarks"), bid);
                                st->Save();
                                self->ScheduleSnapshotBroadcast();
                              }
@@ -4438,10 +5028,8 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                            if (!self) return;
                            auto* st = VelvyConfigStore::GetInstance();
                            if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
-                             s->FindList("bookmarks")->EraseIf([&bid](const base::Value& v) {
-                               return v.is_dict() && v.GetDict().FindString("id") &&
-                                      *v.GetDict().FindString("id") == bid;
-                             });
+                             RemoveBookmarkNodeByIdRecursive(
+                                 s->FindList("bookmarks"), bid);
                              st->Save();
                              self->ScheduleSnapshotBroadcast();
                            }
@@ -4733,22 +5321,213 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
   auto* store = VelvyConfigStore::GetInstance();
   const auto* sp = FindSpaceDictConst(store->config(), space_id);
   if (!sp) return;
-  const base::DictValue* bm = nullptr;
-  if (const auto* bms = sp->FindList("bookmarks")) {
-    for (const auto& b : *bms) {
-      if (b.is_dict() && b.GetDict().FindString("id") &&
-          *b.GetDict().FindString("id") == bookmark_id) {
-        bm = &b.GetDict();
-        break;
-      }
-    }
-  }
-  if (!bm) return;
+  const auto* bms = sp->FindList("bookmarks");
+  if (!bms) return;
 
-  const std::string url = bm->FindString("url") ? *bm->FindString("url") : "";
-  const std::string host = NormalizeHost(url);
+  std::string current_parent_id;
+  int node_depth = 0;
+  const base::DictValue* node = FindBookmarkNodeByIdConst(
+      bms, bookmark_id, &current_parent_id, &node_depth);
+  if (!node) return;
+
   auto weak = weak_factory_.GetWeakPtr();
   MenuBuilder menu;
+
+  auto build_move_entries = [&](const std::string& item_id,
+                                const std::string& cur_parent,
+                                const std::string& exclude_subtree) {
+    std::vector<MenuBuilder::SubmenuEntry> entries;
+    entries.push_back(MenuBuilder::SubmenuEntry{
+        "Top Level (No Folder)",
+        base::BindOnce(
+            [](base::WeakPtr<VelvyBrowserHost> self, std::string sp_id,
+               std::string iid) {
+              if (!self) return;
+              auto* st = VelvyConfigStore::GetInstance();
+              if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
+                if (MoveBookmarkNodeRecursive(s->FindList("bookmarks"), iid, "",
+                                              "")) {
+                  st->Save();
+                  self->BroadcastAllHosts();
+                }
+              }
+            },
+            weak, space_id, item_id),
+        !cur_parent.empty(), cur_parent.empty(), false});
+
+    std::vector<BookmarkFolderOption> folders;
+    CollectBookmarkFoldersRecursive(bms, exclude_subtree, "", 0, &folders);
+    if (!folders.empty()) {
+      entries.push_back(MenuBuilder::SubmenuEntry{"", {}, true, false, true});
+      for (const auto& f : folders) {
+        const bool is_cur = (cur_parent == f.id);
+        entries.push_back(MenuBuilder::SubmenuEntry{
+            f.path,
+            base::BindOnce(
+                [](base::WeakPtr<VelvyBrowserHost> self, std::string sp_id,
+                   std::string iid, std::string target_fid) {
+                  if (!self) return;
+                  auto* st = VelvyConfigStore::GetInstance();
+                  if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
+                    if (MoveBookmarkNodeRecursive(s->FindList("bookmarks"), iid,
+                                                  target_fid, "")) {
+                      st->Save();
+                      self->BroadcastAllHosts();
+                    }
+                  }
+                },
+                weak, space_id, item_id, f.id),
+            !is_cur, is_cur, false});
+      }
+    }
+    return entries;
+  };
+
+  if (IsBookmarkFolderDict(*node)) {
+    const auto* kids = node->FindList("children");
+    std::vector<std::string> leaf_urls;
+    CollectBookmarkLeafUrlsRecursive(kids, &leaf_urls);
+    const int child_node_count = CountBookmarkNodesRecursive(kids);
+    const TabRecord* focused = GetFocusedTab();
+    const bool has_focused_page =
+        focused && !focused->url.empty() && focused->url != "about:blank";
+
+    if (!leaf_urls.empty()) {
+      menu.AddAction(
+          "Open All in New Tabs (" + base::NumberToString(leaf_urls.size()) + ")",
+          base::BindOnce(
+              [](base::WeakPtr<VelvyBrowserHost> self,
+                 std::vector<std::string> urls) {
+                if (!self) return;
+                for (size_t i = 0; i < urls.size(); ++i) {
+                  self->CreateOrNavigateTab(urls[i], "today", "", "", "", false,
+                                            false, i + 1 == urls.size());
+                }
+              },
+              weak, std::move(leaf_urls)));
+    }
+    if (has_focused_page) {
+      std::string ft = !focused->custom_title.empty()
+                           ? focused->custom_title
+                           : (!focused->title.empty() ? focused->title
+                                                      : focused->url);
+      menu.AddAction(
+          "Bookmark Current Page Here",
+          base::BindOnce(
+              [](base::WeakPtr<VelvyBrowserHost> self, std::string sp_id,
+                 std::string fid, std::string title, std::string url,
+                 std::string fav) {
+                if (!self) return;
+                auto* st = VelvyConfigStore::GetInstance();
+                if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
+                  if (auto* fld =
+                          FindBookmarkNodeById(s->FindList("bookmarks"), fid);
+                      fld && IsBookmarkFolderDict(*fld)) {
+                    fld->Set("collapsed", false);
+                    auto* children = fld->FindList("children");
+                    base::DictValue* existing = nullptr;
+                    for (auto& c : *children) {
+                      if (c.is_dict() && IsBookmarkLeafDict(c.GetDict()) &&
+                          c.GetDict().FindString("url") &&
+                          *c.GetDict().FindString("url") == url) {
+                        existing = &c.GetDict();
+                        break;
+                      }
+                    }
+                    if (existing) {
+                      existing->Set("title", title);
+                      if (!fav.empty()) existing->Set("iconUrl", fav);
+                    } else {
+                      base::DictValue b;
+                      b.Set("id", VelvyConfigStore::GenerateId("bm"));
+                      b.Set("title", title);
+                      b.Set("url", url);
+                      if (!fav.empty()) b.Set("iconUrl", fav);
+                      b.Set("createdAt",
+                            VelvyConfigStore::CurrentIsoTimestamp());
+                      children->Insert(children->begin(),
+                                       base::Value(std::move(b)));
+                    }
+                    st->Save();
+                    self->BroadcastAllHosts();
+                  }
+                }
+              },
+              weak, space_id, bookmark_id, ft, focused->url, focused->favicon));
+    }
+    if (node_depth + 1 < kMaxBookmarkFolderDepth) {
+      menu.AddAction(
+          "New Sub-Folder",
+          base::BindOnce(
+              [](base::WeakPtr<VelvyBrowserHost> self, std::string sp_id,
+                 std::string parent_fid) {
+                if (!self) return;
+                auto* st = VelvyConfigStore::GetInstance();
+                if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
+                  int pdepth = 0;
+                  if (auto* parent = FindBookmarkNodeById(
+                          s->FindList("bookmarks"), parent_fid, nullptr,
+                          nullptr, nullptr, &pdepth);
+                      parent && IsBookmarkFolderDict(*parent) &&
+                      pdepth + 1 < kMaxBookmarkFolderDepth) {
+                    parent->Set("collapsed", false);
+                    std::string new_id = VelvyConfigStore::GenerateId("bm-fld");
+                    base::DictValue fld;
+                    fld.Set("id", new_id);
+                    fld.Set("type", "folder");
+                    fld.Set("title", "New Folder");
+                    fld.Set("collapsed", false);
+                    fld.Set("children", base::ListValue());
+                    fld.Set("createdAt",
+                            VelvyConfigStore::CurrentIsoTimestamp());
+                    auto* children = parent->FindList("children");
+                    children->Insert(children->begin(),
+                                     base::Value(std::move(fld)));
+                    st->Save();
+                    self->BroadcastAllHosts();
+                    self->EmitInlineRename("bookmark", new_id, sp_id);
+                  }
+                }
+              },
+              weak, space_id, bookmark_id));
+    }
+    menu.AddSeparator();
+    menu.AddAction("Rename Folder\xE2\x80\xA6",
+                   base::BindOnce(
+                       [](base::WeakPtr<VelvyBrowserHost> self,
+                          std::string sp_id, std::string bid) {
+                         if (self) self->EmitInlineRename("bookmark", bid, sp_id);
+                       },
+                       weak, space_id, bookmark_id));
+    menu.AddRichSubmenu(
+        "Move to Folder",
+        build_move_entries(bookmark_id, current_parent_id, bookmark_id));
+    menu.AddSeparator();
+    std::string del_label =
+        child_node_count > 0
+            ? ("Delete Folder (" + base::NumberToString(child_node_count) +
+               (child_node_count == 1 ? " item)" : " items)"))
+            : "Delete Folder";
+    menu.AddAction(del_label,
+                   base::BindOnce(
+                       [](base::WeakPtr<VelvyBrowserHost> self,
+                          std::string sp_id, std::string bid) {
+                         if (!self) return;
+                         auto* st = VelvyConfigStore::GetInstance();
+                         if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
+                           RemoveBookmarkNodeByIdRecursive(
+                               s->FindList("bookmarks"), bid);
+                           st->Save();
+                           self->BroadcastAllHosts();
+                         }
+                       },
+                       weak, space_id, bookmark_id));
+    menu.Show();
+    return;
+  }
+
+  const std::string url = node->FindString("url") ? *node->FindString("url") : "";
+  const std::string host = NormalizeHost(url);
 
   menu.AddAction("Open in New Tab",
                  base::BindOnce(
@@ -4791,6 +5570,8 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                        if (self) self->EmitInlineRename("bookmark", bid, sp_id);
                      },
                      weak, space_id, bookmark_id));
+  menu.AddRichSubmenu("Move to Folder",
+                      build_move_entries(bookmark_id, current_parent_id, ""));
   menu.AddAction("Copy URL",
                  base::BindOnce([](std::string u) { CopyTextToClipboard(u, false); },
                                 url));
@@ -4812,12 +5593,10 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                        if (!self) return;
                        auto* st = VelvyConfigStore::GetInstance();
                        if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
-                         s->FindList("bookmarks")->EraseIf([&bid](const base::Value& v) {
-                           return v.is_dict() && v.GetDict().FindString("id") &&
-                                  *v.GetDict().FindString("id") == bid;
-                         });
+                         RemoveBookmarkNodeByIdRecursive(
+                             s->FindList("bookmarks"), bid);
                          st->Save();
-                         self->ScheduleSnapshotBroadcast();
+                         self->BroadcastAllHosts();
                        }
                      },
                      weak, space_id, bookmark_id));
@@ -6266,16 +7045,67 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       args[0].is_string() && args[1].is_dict()) {
     if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
       const auto& in = args[1].GetDict();
-      base::DictValue b;
-      b.Set("id", VelvyConfigStore::GenerateId("bm"));
-      b.Set("title", in.FindString("title") ? *in.FindString("title") : "Bookmark");
-      b.Set("url", in.FindString("url") ? *in.FindString("url") : "");
-      if (const std::string* ic = in.FindString("iconUrl")) b.Set("iconUrl", *ic);
-      b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
-      sp->FindList("bookmarks")->Insert(sp->FindList("bookmarks")->begin(),
-                                        base::Value(std::move(b)));
-      store->Save();
-      BroadcastAllHosts();
+      const std::string raw_url = in.FindString("url") ? *in.FindString("url") : "";
+      const std::string url = ResolveUrlOrSearch(raw_url);
+      if (!url.empty() && url != "about:blank") {
+        const std::string title =
+            (in.FindString("title") && !in.FindString("title")->empty())
+                ? *in.FindString("title")
+                : url;
+        const std::string icon_url =
+            in.FindString("iconUrl") ? *in.FindString("iconUrl") : "";
+        const std::string parent_id =
+            in.FindString("parentId") ? *in.FindString("parentId") : "";
+        auto* bms = sp->FindList("bookmarks");
+        if (bms) {
+          bool handled = false;
+          if (!parent_id.empty()) {
+            if (auto* parent = FindBookmarkNodeById(bms, parent_id);
+                parent && IsBookmarkFolderDict(*parent)) {
+              parent->Set("collapsed", false);
+              auto* children = parent->FindList("children");
+              base::DictValue* existing = nullptr;
+              for (auto& c : *children) {
+                if (c.is_dict() && IsBookmarkLeafDict(c.GetDict()) &&
+                    c.GetDict().FindString("url") &&
+                    *c.GetDict().FindString("url") == url) {
+                  existing = &c.GetDict();
+                  break;
+                }
+              }
+              if (existing) {
+                existing->Set("title", title);
+                if (!icon_url.empty()) existing->Set("iconUrl", icon_url);
+              } else {
+                base::DictValue b;
+                b.Set("id", VelvyConfigStore::GenerateId("bm"));
+                b.Set("title", title);
+                b.Set("url", url);
+                if (!icon_url.empty()) b.Set("iconUrl", icon_url);
+                b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
+                children->Insert(children->begin(), base::Value(std::move(b)));
+              }
+              handled = true;
+            }
+          }
+          if (!handled) {
+            if (auto* existing = FindBookmarkDictByUrlRecursive(bms, url)) {
+              existing->Set("title", title);
+              if (!icon_url.empty()) existing->Set("iconUrl", icon_url);
+            } else {
+              base::DictValue b;
+              b.Set("id", VelvyConfigStore::GenerateId("bm"));
+              b.Set("title", title);
+              b.Set("url", url);
+              if (!icon_url.empty()) b.Set("iconUrl", icon_url);
+              b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
+              bms->Insert(bms->begin(), base::Value(std::move(b)));
+            }
+          }
+          store->Save();
+          BroadcastAllHosts();
+        }
+      }
     }
     reply_ok();
     return;
@@ -6287,18 +7117,23 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       const std::string bid = args[1].GetString();
       const auto& patch = args[2].GetDict();
       if (auto* bms = sp->FindList("bookmarks")) {
-        for (auto& item : *bms) {
-          if (item.is_dict() && item.GetDict().FindString("id") &&
-              *item.GetDict().FindString("id") == bid) {
-            if (const auto* t = patch.FindString("title")) {
-              item.GetDict().Set("title", *t);
-            }
-            if (const auto* u = patch.FindString("url")) {
-              item.GetDict().Set("url", ResolveUrlOrSearch(*u));
-            }
-            store->Save();
-            break;
+        std::string cur_parent;
+        if (auto* node = FindBookmarkNodeById(bms, bid, &cur_parent);
+            node && IsBookmarkLeafDict(*node)) {
+          if (const auto* t = patch.FindString("title")) {
+            node->Set("title", *t);
           }
+          if (const auto* u = patch.FindString("url")) {
+            node->Set("url", ResolveUrlOrSearch(*u));
+          }
+          if (const base::Value* pval = patch.Find("parentId")) {
+            std::string next_parent =
+                pval->is_string() ? pval->GetString() : "";
+            if (next_parent != cur_parent) {
+              MoveBookmarkNodeRecursive(bms, bid, next_parent, "");
+            }
+          }
+          store->Save();
         }
       }
     }
@@ -6314,17 +7149,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         std::string(base::TrimWhitespaceASCII(args[2].GetString(), base::TRIM_ALL));
     if (!cleaned.empty()) {
       if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
-        const std::string bid = args[1].GetString();
-        if (auto* bms = sp->FindList("bookmarks")) {
-          for (auto& item : *bms) {
-            if (item.is_dict() && item.GetDict().FindString("id") &&
-                *item.GetDict().FindString("id") == bid) {
-              item.GetDict().Set("title", cleaned);
-              store->Save();
-              BroadcastAllHosts();
-              break;
-            }
-          }
+        if (auto* node = FindBookmarkNodeById(sp->FindList("bookmarks"),
+                                              args[1].GetString())) {
+          node->Set("title", cleaned);
+          store->Save();
+          BroadcastAllHosts();
         }
       }
     }
@@ -6335,13 +7164,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   if (channel == "velvy:delete-bookmark" && args.size() >= 2 &&
       args[0].is_string() && args[1].is_string()) {
     if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
-      const std::string bid = args[1].GetString();
-      sp->FindList("bookmarks")->EraseIf([&bid](const base::Value& v) {
-        return v.is_dict() && v.GetDict().FindString("id") &&
-               *v.GetDict().FindString("id") == bid;
-      });
-      store->Save();
-      BroadcastAllHosts();
+      if (RemoveBookmarkNodeByIdRecursive(sp->FindList("bookmarks"),
+                                          args[1].GetString())) {
+        store->Save();
+        BroadcastAllHosts();
+      }
     }
     reply_ok();
     return;
@@ -6350,8 +7177,87 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   if (channel == "velvy:reorder-bookmarks" && args.size() >= 3 &&
       args[0].is_string() && args[1].is_string() && args[2].is_string()) {
     if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
-      if (ReorderDictListById(sp->FindList("bookmarks"), args[1].GetString(),
-                              args[2].GetString())) {
+      if (ReorderBookmarkNodeBeforeRecursive(sp->FindList("bookmarks"),
+                                             args[1].GetString(),
+                                             args[2].GetString())) {
+        store->Save();
+        BroadcastAllHosts();
+      }
+    }
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:create-bookmark-folder" && args.size() >= 2 &&
+      args[0].is_string() && args[1].is_string()) {
+    std::string created_id;
+    if (!is_private_window_) {
+      if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
+        auto* bms = sp->FindList("bookmarks");
+        const std::string parent_id =
+            (args.size() >= 3 && args[2].is_string()) ? args[2].GetString() : "";
+        std::string cleaned = std::string(
+            base::TrimWhitespaceASCII(args[1].GetString(), base::TRIM_ALL));
+        if (cleaned.empty()) cleaned = "New Folder";
+
+        base::ListValue* target_list = bms;
+        bool allowed = (bms != nullptr);
+        if (allowed && !parent_id.empty()) {
+          int pdepth = 0;
+          if (auto* parent = FindBookmarkNodeById(bms, parent_id, nullptr,
+                                                  nullptr, nullptr, &pdepth);
+              parent && IsBookmarkFolderDict(*parent) &&
+              pdepth + 1 < kMaxBookmarkFolderDepth) {
+            parent->Set("collapsed", false);
+            target_list = parent->FindList("children");
+          } else {
+            allowed = false;
+          }
+        }
+        if (allowed && target_list) {
+          created_id = VelvyConfigStore::GenerateId("bm-fld");
+          base::DictValue fld;
+          fld.Set("id", created_id);
+          fld.Set("type", "folder");
+          fld.Set("title", cleaned);
+          fld.Set("collapsed", false);
+          fld.Set("children", base::ListValue());
+          fld.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
+          target_list->Insert(target_list->begin(), base::Value(std::move(fld)));
+          store->Save();
+          BroadcastAllHosts();
+        }
+      }
+    }
+    reply_ok(created_id.empty() ? base::Value() : base::Value(created_id));
+    return;
+  }
+
+  if (channel == "velvy:toggle-bookmark-folder" && args.size() >= 2 &&
+      args[0].is_string() && args[1].is_string()) {
+    if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
+      if (auto* node = FindBookmarkNodeById(sp->FindList("bookmarks"),
+                                            args[1].GetString());
+          node && IsBookmarkFolderDict(*node)) {
+        node->Set("collapsed", !node->FindBool("collapsed").value_or(false));
+        store->Save();
+        BroadcastAllHosts();
+      }
+    }
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:move-bookmark-item" && args.size() >= 2 &&
+      args[0].is_string() && args[1].is_string()) {
+    const std::string target_parent =
+        (args.size() >= 3 && args[2].is_string()) ? args[2].GetString() : "";
+    const std::string before_id =
+        (args.size() >= 4 && args[3].is_string()) ? args[3].GetString() : "";
+    if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
+      if (MoveBookmarkNodeRecursive(sp->FindList("bookmarks"),
+                                    args[1].GetString(), target_parent,
+                                    before_id)) {
         store->Save();
         BroadcastAllHosts();
       }
@@ -6374,25 +7280,23 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       reply_ok(base::Value(std::move(res)));
       return;
     }
+    std::string space_name = "Space";
+    if (const auto* sp = FindSpaceDictConst(store->config(), sp_id)) {
+      if (const std::string* nm = sp->FindString("name"); nm && !nm->empty()) {
+        space_name = *nm;
+      }
+    }
     std::string html =
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n"
         "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n"
-        "<TITLE>Velvy Bookmarks</TITLE>\n<H1>Velvy Bookmarks</H1>\n<DL><p>\n";
+        "<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+        "    <DT><H3>Velvy \xE2\x80\x94 " +
+        EscapeHtml(space_name) + "</H3>\n    <DL><p>\n";
     int count = 0;
     if (const auto* sp = FindSpaceDictConst(store->config(), sp_id)) {
-      if (const auto* bms = sp->FindList("bookmarks")) {
-        for (const auto& b : *bms) {
-          if (!b.is_dict()) continue;
-          const auto* u = b.GetDict().FindString("url");
-          const auto* t = b.GetDict().FindString("title");
-          if (!u) continue;
-          html += "  <DT><A HREF=\"" + EscapeHtml(*u) + "\">" +
-                  EscapeHtml(t ? *t : *u) + "</A>\n";
-          ++count;
-        }
-      }
+      EmitBookmarkHtmlRecursive(sp->FindList("bookmarks"), 2, &html, &count);
     }
-    html += "</DL><p>\n";
+    html += "    </DL><p>\n</DL><p>\n";
     bool ok = base::WriteFile(base::FilePath(path_str), html);
     res.Set("ok", ok);
     res.Set("count", count);
@@ -6425,35 +7329,8 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     int count = 0;
     int skipped = 0;
     if (auto* sp = FindSpaceDict(store->mutable_config(), sp_id)) {
-      auto* bms = sp->FindList("bookmarks");
-      size_t pos = 0;
-      while ((pos = content.find("HREF=\"", pos)) != std::string::npos ||
-             (pos = content.find("href=\"", pos)) != std::string::npos) {
-        size_t url_start = pos + 6;
-        size_t url_end = content.find('"', url_start);
-        if (url_end == std::string::npos) break;
-        std::string url = content.substr(url_start, url_end - url_start);
-        size_t gt = content.find('>', url_end);
-        size_t close_a =
-            gt != std::string::npos ? content.find("</", gt + 1) : std::string::npos;
-        std::string title =
-            (gt != std::string::npos && close_a != std::string::npos)
-                ? content.substr(gt + 1, close_a - gt - 1)
-                : url;
-        pos = (close_a != std::string::npos) ? close_a : url_end + 1;
-        if (!base::StartsWith(url, "http://", base::CompareCase::INSENSITIVE_ASCII) &&
-            !base::StartsWith(url, "https://", base::CompareCase::INSENSITIVE_ASCII)) {
-          ++skipped;
-          continue;
-        }
-        base::DictValue b;
-        b.Set("id", VelvyConfigStore::GenerateId("bm"));
-        b.Set("title", title.empty() ? url : title);
-        b.Set("url", url);
-        b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
-        bms->Append(std::move(b));
-        ++count;
-      }
+      ImportNetscapeBookmarksHtmlTree(content, sp->FindList("bookmarks"),
+                                      &count, &skipped);
       if (count > 0) {
         store->Save();
         BroadcastAllHosts();

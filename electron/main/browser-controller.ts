@@ -28,6 +28,7 @@ import {
   type AdBlockerConfig,
   type AppIconId,
   type BookmarkEntry,
+  type BookmarkNode,
   type BookmarksTransferResult,
   type BrowserSnapshot,
   type CreateSpaceInput,
@@ -56,6 +57,20 @@ import {
   type ThemeMode,
   type UpdateSpaceInput
 } from '@shared/types';
+import {
+  collectAllBookmarkUrls,
+  collectBookmarkFolders,
+  collectLeafBookmarksWithPath,
+  countBookmarkNodes,
+  findBookmarkByUrl as findBookmarkLeafByUrl,
+  findBookmarkNodeById,
+  isBookmarkFolder,
+  isBookmarkLeaf,
+  MAX_BOOKMARK_FOLDER_DEPTH,
+  moveBookmarkNode,
+  removeBookmarkNodeById,
+  reorderBookmarkNodeBefore
+} from '@shared/bookmarks';
 import { IPC } from '@shared/ipc';
 import {
   clampWindowBezelWidth,
@@ -3101,12 +3116,77 @@ export class BrowserController {
     this.configStore.update((draft) => {
       const space = draft.spaces.find((s) => s.id === spaceId);
       if (!space) return;
-      const fromIdx = space.bookmarks.findIndex((b) => b.id === fromId);
-      const toIdx = space.bookmarks.findIndex((b) => b.id === toId);
-      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-      const [moved] = space.bookmarks.splice(fromIdx, 1);
-      space.bookmarks.splice(toIdx, 0, moved);
+      changed = reorderBookmarkNodeBefore(space.bookmarks, fromId, toId);
+    });
+    if (changed) this.scheduleBroadcast();
+  }
+
+  createBookmarkFolder(
+    spaceId: string,
+    title: string,
+    parentId: string | null = null
+  ): string | null {
+    if (this.isPrivateWindow) return null;
+    const cleaned = title.trim() || 'New Folder';
+    let createdId: string | null = null;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      if (!Array.isArray(space.bookmarks)) space.bookmarks = [];
+
+      let targetList: BookmarkNode[] = space.bookmarks;
+      if (parentId) {
+        const parentLoc = findBookmarkNodeById(space.bookmarks, parentId);
+        if (
+          !parentLoc ||
+          !isBookmarkFolder(parentLoc.node) ||
+          parentLoc.depth + 1 >= MAX_BOOKMARK_FOLDER_DEPTH
+        ) {
+          return;
+        }
+        parentLoc.node.collapsed = false;
+        targetList = parentLoc.node.children;
+      }
+
+      const id = `bm-fld-${crypto.randomUUID().slice(0, 8)}`;
+      targetList.unshift({
+        id,
+        type: 'folder',
+        title: cleaned,
+        collapsed: false,
+        children: [],
+        createdAt: new Date().toISOString()
+      });
+      createdId = id;
+    });
+    if (createdId) this.scheduleBroadcast();
+    return createdId;
+  }
+
+  toggleBookmarkFolder(spaceId: string, folderId: string): void {
+    let changed = false;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      const loc = findBookmarkNodeById(space.bookmarks, folderId);
+      if (!loc || !isBookmarkFolder(loc.node)) return;
+      loc.node.collapsed = !loc.node.collapsed;
       changed = true;
+    });
+    if (changed) this.scheduleBroadcast();
+  }
+
+  moveBookmarkItem(
+    spaceId: string,
+    itemId: string,
+    targetParentId: string | null,
+    beforeId?: string
+  ): void {
+    let changed = false;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      changed = moveBookmarkNode(space.bookmarks, itemId, targetParentId, beforeId);
     });
     if (changed) this.scheduleBroadcast();
   }
@@ -3492,12 +3572,13 @@ export class BrowserController {
 
   private findBookmarkByUrl(spaceId: string, url: string): BookmarkEntry | undefined {
     const space = this.findSpaceById(spaceId);
-    return space?.bookmarks.find((b) => b.url === url);
+    if (!space) return undefined;
+    return findBookmarkLeafByUrl(space.bookmarks, url);
   }
 
   addBookmark(
     spaceId: string,
-    input: { title: string; url: string; iconUrl?: string }
+    input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
   ): void {
     if (this.isPrivateWindow) return;
     const url = normalizeUrlInput(input.url);
@@ -3508,7 +3589,33 @@ export class BrowserController {
       if (!space) return;
       if (!Array.isArray(space.bookmarks)) space.bookmarks = [];
 
-      const existing = space.bookmarks.find((b) => b.url === url);
+      const parentId =
+        typeof input.parentId === 'string' && input.parentId.trim() ? input.parentId.trim() : null;
+
+      if (parentId) {
+        const parentLoc = findBookmarkNodeById(space.bookmarks, parentId);
+        if (parentLoc && isBookmarkFolder(parentLoc.node)) {
+          parentLoc.node.collapsed = false;
+          const existingInFolder = parentLoc.node.children.find(
+            (n) => isBookmarkLeaf(n) && n.url === url
+          ) as BookmarkEntry | undefined;
+          if (existingInFolder) {
+            existingInFolder.title = input.title.trim() || existingInFolder.title;
+            if (input.iconUrl) existingInFolder.iconUrl = input.iconUrl;
+          } else {
+            parentLoc.node.children.unshift({
+              id: `bm-${crypto.randomUUID().slice(0, 8)}`,
+              title: input.title.trim() || url,
+              url,
+              iconUrl: input.iconUrl,
+              createdAt: new Date().toISOString()
+            });
+          }
+          return;
+        }
+      }
+
+      const existing = findBookmarkLeafByUrl(space.bookmarks, url);
       if (existing) {
         existing.title = input.title.trim() || existing.title;
         if (input.iconUrl) existing.iconUrl = input.iconUrl;
@@ -3528,17 +3635,25 @@ export class BrowserController {
   updateBookmark(
     spaceId: string,
     bookmarkId: string,
-    patch: { title: string; url: string }
+    patch: { title: string; url: string; parentId?: string | null }
   ): void {
     const normalizedUrl = normalizeUrlInput(patch.url);
     if (!normalizedUrl || normalizedUrl === 'about:blank') return;
 
     this.configStore.update((draft) => {
       const space = draft.spaces.find((s) => s.id === spaceId);
-      const bm = space?.bookmarks.find((b) => b.id === bookmarkId);
-      if (!bm) return;
-      bm.title = patch.title.trim() || normalizedUrl;
-      bm.url = normalizedUrl;
+      if (!space) return;
+      const loc = findBookmarkNodeById(space.bookmarks, bookmarkId);
+      if (!loc || !isBookmarkLeaf(loc.node)) return;
+      loc.node.title = patch.title.trim() || normalizedUrl;
+      loc.node.url = normalizedUrl;
+      if (patch.parentId !== undefined) {
+        const nextParent =
+          typeof patch.parentId === 'string' && patch.parentId.trim() ? patch.parentId.trim() : null;
+        if (nextParent !== loc.parentId) {
+          moveBookmarkNode(space.bookmarks, bookmarkId, nextParent);
+        }
+      }
     });
     this.setOverlay(null);
     this.scheduleBroadcast();
@@ -3549,8 +3664,9 @@ export class BrowserController {
     if (!cleaned) return;
     this.configStore.update((draft) => {
       const space = draft.spaces.find((s) => s.id === spaceId);
-      const bm = space?.bookmarks.find((b) => b.id === bookmarkId);
-      if (bm) bm.title = cleaned;
+      if (!space) return;
+      const loc = findBookmarkNodeById(space.bookmarks, bookmarkId);
+      if (loc) loc.node.title = cleaned;
     });
     this.scheduleBroadcast();
   }
@@ -3559,15 +3675,116 @@ export class BrowserController {
     this.configStore.update((draft) => {
       const space = draft.spaces.find((s) => s.id === spaceId);
       if (!space) return;
-      space.bookmarks = space.bookmarks.filter((b) => b.id !== bookmarkId);
+      removeBookmarkNodeById(space.bookmarks, bookmarkId);
     });
     this.scheduleBroadcast();
   }
 
   showBookmarkContextMenu(spaceId: string, bookmarkId: string): void {
     const space = this.findSpaceById(spaceId);
-    const bm = space?.bookmarks.find((b) => b.id === bookmarkId);
-    if (!space || !bm) return;
+    if (!space) return;
+    const loc = findBookmarkNodeById(space.bookmarks, bookmarkId);
+    if (!loc) return;
+
+    const buildMoveSubmenu = (
+      itemId: string,
+      currentParentId: string | null,
+      excludeSubtreeId?: string
+    ): Electron.MenuItemConstructorOptions[] => {
+      const folders = collectBookmarkFolders(space.bookmarks, excludeSubtreeId);
+      const items: Electron.MenuItemConstructorOptions[] = [
+        {
+          label: 'Top Level (No Folder)',
+          type: 'checkbox',
+          checked: currentParentId === null,
+          enabled: currentParentId !== null,
+          click: () => this.moveBookmarkItem(space.id, itemId, null)
+        }
+      ];
+      if (folders.length > 0) {
+        items.push({ type: 'separator' });
+        for (const f of folders) {
+          items.push({
+            label: f.path,
+            type: 'checkbox',
+            checked: currentParentId === f.id,
+            enabled: currentParentId !== f.id,
+            click: () => this.moveBookmarkItem(space.id, itemId, f.id)
+          });
+        }
+      }
+      return items;
+    };
+
+    if (isBookmarkFolder(loc.node)) {
+      const folder = loc.node;
+      const leaves = collectLeafBookmarksWithPath(folder.children);
+      const childNodeCount = countBookmarkNodes(folder.children);
+      const focusedTab = this.getFocusedTab();
+      const canAddSubFolder = loc.depth + 1 < MAX_BOOKMARK_FOLDER_DEPTH;
+      const moveItems = buildMoveSubmenu(folder.id, loc.parentId, folder.id);
+
+      const template: Electron.MenuItemConstructorOptions[] = [];
+      if (leaves.length > 0) {
+        template.push({
+          label: `Open All in New Tabs (${leaves.length})`,
+          click: () => {
+            for (let i = 0; i < leaves.length; i += 1) {
+              void this.createTab(space.id, leaves[i].bookmark.url, 'today', {
+                activate: i === leaves.length - 1
+              });
+            }
+          }
+        });
+      }
+      if (focusedTab && focusedTab.info.url && focusedTab.info.url !== 'about:blank') {
+        template.push({
+          label: 'Bookmark Current Page Here',
+          click: () =>
+            this.addBookmark(space.id, {
+              title: focusedTab.info.customTitle || focusedTab.info.title || focusedTab.info.url,
+              url: focusedTab.info.url,
+              iconUrl: focusedTab.info.favicon,
+              parentId: folder.id
+            })
+        });
+      }
+      if (canAddSubFolder) {
+        template.push({
+          label: 'New Sub-Folder',
+          click: () => {
+            const newId = this.createBookmarkFolder(space.id, 'New Folder', folder.id);
+            if (newId) {
+              this.triggerInlineRename('bookmark', newId, space.id);
+            }
+          }
+        });
+      }
+      if (template.length > 0) template.push({ type: 'separator' });
+      template.push(
+        {
+          label: 'Rename Folder…',
+          click: () => this.triggerInlineRename('bookmark', folder.id, space.id)
+        },
+        {
+          label: 'Move to Folder',
+          submenu: moveItems
+        },
+        { type: 'separator' },
+        {
+          label:
+            childNodeCount > 0
+              ? `Delete Folder (${childNodeCount} ${childNodeCount === 1 ? 'item' : 'items'})`
+              : 'Delete Folder',
+          click: () => this.deleteBookmark(space.id, folder.id)
+        }
+      );
+      this.popupMenu(Menu.buildFromTemplate(template));
+      return;
+    }
+
+    const bm = loc.node;
+    const moveItems = buildMoveSubmenu(bm.id, loc.parentId);
 
     const menu = Menu.buildFromTemplate([
       {
@@ -3595,6 +3812,10 @@ export class BrowserController {
       {
         label: 'Rename…',
         click: () => this.triggerInlineRename('bookmark', bm.id, space.id)
+      },
+      {
+        label: 'Move to Folder',
+        submenu: moveItems
       },
       {
         label: 'Copy URL',
@@ -6149,7 +6370,7 @@ export class BrowserController {
         return { ok: false, error: 'Bookmark file exceeds 20 MB limit.' };
       }
       const html = fs.readFileSync(filePath, 'utf8');
-      const { items, skipped: parseSkipped } = parseNetscapeBookmarksHtml(html);
+      const { nodes: parsedNodes, skipped: parseSkipped } = parseNetscapeBookmarksHtml(html);
 
       let imported = 0;
       let dupSkipped = 0;
@@ -6158,22 +6379,48 @@ export class BrowserController {
       this.configStore.update((draft) => {
         const space = draft.spaces.find((s) => s.id === targetSpaceId);
         if (!space) return;
-        const existingUrls = new Set(space.bookmarks.map((b) => b.url.trim().toLowerCase()));
-        for (const item of items) {
-          const key = item.url.trim().toLowerCase();
-          if (existingUrls.has(key)) {
-            dupSkipped += 1;
-            continue;
+        const existingUrls = collectAllBookmarkUrls(space.bookmarks);
+
+        const convertNodes = (
+          srcNodes: typeof parsedNodes,
+          depth: number
+        ): BookmarkNode[] => {
+          const out: BookmarkNode[] = [];
+          for (const node of srcNodes) {
+            if (node.type === 'folder') {
+              if (depth >= MAX_BOOKMARK_FOLDER_DEPTH) continue;
+              const children = convertNodes(node.children, depth + 1);
+              if (children.length > 0) {
+                out.push({
+                  id: `bm-fld-${crypto.randomUUID().slice(0, 8)}`,
+                  type: 'folder',
+                  title: node.title,
+                  collapsed: false,
+                  children,
+                  createdAt: node.createdAt || nowIso
+                });
+              }
+            } else {
+              const key = node.url.trim().toLowerCase();
+              if (existingUrls.has(key)) {
+                dupSkipped += 1;
+                continue;
+              }
+              existingUrls.add(key);
+              out.push({
+                id: `bm-${crypto.randomUUID().slice(0, 8)}`,
+                title: node.title,
+                url: node.url,
+                createdAt: node.createdAt || nowIso
+              });
+              imported += 1;
+            }
           }
-          existingUrls.add(key);
-          space.bookmarks.push({
-            id: `bm-${crypto.randomUUID().slice(0, 8)}`,
-            title: item.title,
-            url: item.url,
-            createdAt: item.createdAt || nowIso
-          });
-          imported += 1;
-        }
+          return out;
+        };
+
+        const importedTree = convertNodes(parsedNodes, 0);
+        space.bookmarks.push(...importedTree);
       });
 
       return {

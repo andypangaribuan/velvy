@@ -88,6 +88,9 @@ export const IPC = {
   RENAME_BOOKMARK: 'velvy:rename-bookmark',
   DELETE_BOOKMARK: 'velvy:delete-bookmark',
   REORDER_BOOKMARKS: 'velvy:reorder-bookmarks',
+  CREATE_BOOKMARK_FOLDER: 'velvy:create-bookmark-folder',
+  TOGGLE_BOOKMARK_FOLDER: 'velvy:toggle-bookmark-folder',
+  MOVE_BOOKMARK_ITEM: 'velvy:move-bookmark-item',
   SHOW_BOOKMARK_CONTEXT_MENU: 'velvy:show-bookmark-context-menu',
 
   // Overlay & Glance

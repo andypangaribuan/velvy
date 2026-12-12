@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Bookmark, Keyboard, Layers, Star, Trash2, X } from 'lucide-react';
+import {
+  collectBookmarkFolders,
+  findBookmarkNodeById,
+  isBookmarkLeaf
+} from '@shared/bookmarks';
 import type { BrowserSnapshot, OverlayState } from '@shared/types';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
 
@@ -327,10 +332,13 @@ export const BookmarkEditorModal: React.FC<{
   state: BookmarkEditorState;
 }> = ({ snapshot, state }) => {
   const space = snapshot.config.spaces.find((s) => s.id === state.spaceId);
-  const existing = space?.bookmarks.find((b) => b.id === state.bookmarkId);
+  const located = space ? findBookmarkNodeById(space.bookmarks, state.bookmarkId) : null;
+  const existing = located && isBookmarkLeaf(located.node) ? located.node : undefined;
+  const folderOptions = space ? collectBookmarkFolders(space.bookmarks) : [];
 
   const [title, setTitle] = useState(existing?.title || '');
   const [url, setUrl] = useState(existing?.url || '');
+  const [folderId, setFolderId] = useState<string>(located?.parentId ?? '');
 
   useEffect(() => {
     if (!existing) {
@@ -345,7 +353,8 @@ export const BookmarkEditorModal: React.FC<{
     if (!url.trim()) return;
     void window.velvy.updateBookmark(state.spaceId, existing.id, {
       title: title.trim() || url.trim(),
-      url: url.trim()
+      url: url.trim(),
+      parentId: folderId || null
     });
   };
 
@@ -394,6 +403,22 @@ export const BookmarkEditorModal: React.FC<{
               placeholder="https://… or http://localhost:8080"
               className="w-full px-3 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.09] text-white font-mono text-[11px] outline-none focus:border-indigo-400 select-text"
             />
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-white/60 mb-1">Folder</label>
+            <select
+              value={folderId}
+              onChange={(e) => setFolderId(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-[var(--velvy-input)] border border-white/[0.09] text-white text-xs outline-none focus:border-indigo-400"
+            >
+              <option value="">Top Level (No Folder)</option>
+              {folderOptions.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.path}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="flex items-center justify-between pt-3">

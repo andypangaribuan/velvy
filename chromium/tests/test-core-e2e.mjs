@@ -452,7 +452,7 @@ try {
     `vis=${bothVisBefore}/${bothVisSwap1}/${bothVisSwap2}, park=${thirdTabSoloOk}, restore=${restoredPairOk}, repL=${replaceLeftOk}, repR=${replaceRightOk}`
   );
 
-  // 9. Sidebar mutations
+  // 9. Sidebar mutations & nested Bookmark Folders (create, sub-folder, rename, collapse, move, cycle guard, delete)
   await shell.eval(`window.velvy.renameTab(${JSON.stringify(loginTabId)}, 'Custom Login Name')`);
   await shell.eval(
     `window.velvy.addBookmark(${JSON.stringify(spaceId)}, { title: 'Test BM', url: ${JSON.stringify(baseUrl + '/page-a')} })`
@@ -462,12 +462,68 @@ try {
   const renamedTab = snap.tabs.find((t) => t.id === loginTabId);
   const bm = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((b) => b.title === 'Test BM');
   await shell.eval(`window.velvy.renameBookmark(${JSON.stringify(spaceId)}, ${JSON.stringify(bm.id)}, 'Renamed BM')`);
+  // Create top-level folder + nested sub-folder + add bookmark inside sub-folder
+  const rootFolderId = await shell.eval(
+    `window.velvy.createBookmarkFolder(${JSON.stringify(spaceId)}, 'Infra', null)`
+  );
+  const subFolderId = await shell.eval(
+    `window.velvy.createBookmarkFolder(${JSON.stringify(spaceId)}, 'Monitoring', ${JSON.stringify(rootFolderId)})`
+  );
+  await shell.eval(
+    `window.velvy.addBookmark(${JSON.stringify(spaceId)}, { title: 'Grafana', url: ${JSON.stringify(baseUrl + '/page-b')}, parentId: ${JSON.stringify(subFolderId)} })`
+  );
+  await shell.eval(
+    `window.velvy.renameBookmark(${JSON.stringify(spaceId)}, ${JSON.stringify(subFolderId)}, 'Observability')`
+  );
+  await shell.eval(
+    `window.velvy.toggleBookmarkFolder(${JSON.stringify(spaceId)}, ${JSON.stringify(rootFolderId)})`
+  );
   await sleep(150);
   snap = await shell.eval('window.velvy.getSnapshot()');
-  const bmAfter = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((b) => b.id === bm.id);
+  const bmsMid = snap.config.spaces.find((s) => s.id === spaceId).bookmarks;
+  const infraFld = bmsMid.find((n) => n.id === rootFolderId);
+  const obsFld = infraFld?.children?.find((n) => n.id === subFolderId);
+  const grafanaInSub = obsFld?.children?.some((n) => n.title === 'Grafana');
+  const folderCollapsedOk = infraFld?.collapsed === true;
+  // Move top-level bookmark into nested sub-folder (should auto-expand) + test cycle guard + move back to root
+  await shell.eval(
+    `window.velvy.moveBookmarkItem(${JSON.stringify(spaceId)}, ${JSON.stringify(bm.id)}, ${JSON.stringify(subFolderId)})`
+  );
+  // Cycle attempt: moving parent folder into its own child sub-folder MUST be rejected
+  await shell.eval(
+    `window.velvy.moveBookmarkItem(${JSON.stringify(spaceId)}, ${JSON.stringify(rootFolderId)}, ${JSON.stringify(subFolderId)})`
+  );
+  await sleep(150);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const bmsAfterMove = snap.config.spaces.find((s) => s.id === spaceId).bookmarks;
+  const infraAfterMove = bmsAfterMove.find((n) => n.id === rootFolderId);
+  const obsAfterMove = infraAfterMove?.children?.find((n) => n.id === subFolderId);
+  const movedIntoSubOk =
+    Boolean(infraAfterMove) &&
+    obsAfterMove?.children?.some((n) => n.id === bm.id && n.title === 'Renamed BM') &&
+    !bmsAfterMove.some((n) => n.id === bm.id);
+  // Move bookmark back to root via updateBookmark({ parentId: null }), then delete folder subtree
+  await shell.eval(
+    `window.velvy.updateBookmark(${JSON.stringify(spaceId)}, ${JSON.stringify(bm.id)}, { title: 'Renamed BM', url: ${JSON.stringify(baseUrl + '/page-a')}, parentId: null })`
+  );
+  await shell.eval(`window.velvy.deleteBookmark(${JSON.stringify(spaceId)}, ${JSON.stringify(rootFolderId)})`);
+  await sleep(150);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const bmsFinal = snap.config.spaces.find((s) => s.id === spaceId).bookmarks;
+  const bmBackAtRoot = bmsFinal.find((b) => b.id === bm.id)?.title === 'Renamed BM';
+  const folderDeletedClean = !bmsFinal.some((n) => n.id === rootFolderId);
   record(
-    '9. Sidebar mutations (renameTab, addBookmark, renameBookmark)',
-    renamedTab?.customTitle === 'Custom Login Name' && bmAfter?.title === 'Renamed BM'
+    '9. Sidebar mutations & nested Bookmark Folders (create/sub-folder/rename/collapse/move/cycle-guard/delete)',
+    renamedTab?.customTitle === 'Custom Login Name' &&
+      Boolean(rootFolderId) &&
+      Boolean(subFolderId) &&
+      obsFld?.title === 'Observability' &&
+      grafanaInSub &&
+      folderCollapsedOk &&
+      movedIntoSubOk &&
+      bmBackAtRoot &&
+      folderDeletedClean,
+    `sub=${Boolean(obsFld)}, grafana=${grafanaInSub}, move=${movedIntoSubOk}, backRoot=${bmBackAtRoot}`
   );
 
   // 10. Per-site Prevent Automatic New Tabs

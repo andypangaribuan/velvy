@@ -15,6 +15,8 @@ import {
   Download,
   Edit3,
   EyeOff,
+  Folder,
+  FolderOpen,
   FolderPlus,
   Globe,
   HelpCircle,
@@ -41,7 +43,7 @@ import {
   X
 } from 'lucide-react';
 import type {
-  BookmarkEntry,
+  BookmarkNode,
   BrowserSnapshot,
   FavoriteApp,
   PinnedItem,
@@ -49,6 +51,15 @@ import type {
   SpaceConfig,
   TabInfo
 } from '@shared/types';
+import {
+  countBookmarks,
+  countBookmarkNodes,
+  filterBookmarkTree,
+  findBookmarkNodeById,
+  isBookmarkFolder,
+  isDescendantOfFolder,
+  MAX_BOOKMARK_FOLDER_DEPTH
+} from '@shared/bookmarks';
 import { computePeekSidebarBounds, getWindowFrameInsets } from '@shared/layout';
 import { getEffectiveSitePermissions, getPermissionsForHost } from '@shared/permissions';
 import { formatShortcutDisplay, resolveShortcuts } from '@shared/shortcuts';
@@ -106,8 +117,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [dragItem, setDragItem] = useState<{
     kind: 'favorite' | 'pinned' | 'today' | 'bookmark';
     id: string;
+    parentId?: string | null;
+    isFolder?: boolean;
   } | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dragDropMode, setDragDropMode] = useState<'before' | 'into' | null>(null);
+  const [confirmDeleteFolderId, setConfirmDeleteFolderId] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{
     targetType: 'tab' | 'pinned' | 'bookmark';
     id: string;
@@ -165,8 +180,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         currentTitle = t?.customTitle || t?.title || '';
       } else if (payload.targetType === 'bookmark') {
         const sp = snap.config.spaces.find((s) => s.id === payload.spaceId);
-        const bm = sp?.bookmarks.find((b) => b.id === payload.id);
-        currentTitle = bm?.title || '';
+        const found = sp ? findBookmarkNodeById(sp.bookmarks, payload.id) : null;
+        currentTitle = found?.node.title || '';
       } else {
         const sp = snap.config.spaces.find((s) => s.id === payload.spaceId);
         const rt = snap.tabs.find(
@@ -197,6 +212,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return unsub;
   }, []);
 
+  const startInlineRename = (
+    targetType: 'tab' | 'pinned' | 'bookmark',
+    id: string,
+    spaceId: string,
+    initialTitle: string
+  ): void => {
+    renameDoneRef.current = false;
+    setRenaming({ targetType, id, spaceId });
+    setRenameDraft(initialTitle);
+    if (renameTimerRef.current) clearTimeout(renameTimerRef.current);
+    renameTimerRef.current = setTimeout(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }, 30);
+  };
+
   const commitRename = (): void => {
     if (!renaming || renameDoneRef.current) return;
     renameDoneRef.current = true;
@@ -219,6 +250,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   useEffect(() => {
     setBookmarkTransferMsg(null);
+    setConfirmDeleteFolderId(null);
     if (renaming) {
       renameDoneRef.current = true;
       setRenaming(null);
@@ -1444,11 +1476,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-white/90 min-w-0">
                         <Bookmark className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
                         <span className="truncate">Bookmarks</span>
-                        <span className="text-[10px] font-normal text-white/40 shrink-0">
-                          ({activeSpace.bookmarks.length})
+                        <span className="text-[10px] font-normal text-white/40 shrink-0 tabular-nums">
+                          ({countBookmarks(activeSpace.bookmarks)})
                         </span>
                       </div>
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          onClick={async () => {
+                            const newId = await window.velvy.createBookmarkFolder(
+                              activeSpace.id,
+                              'New Folder',
+                              null
+                            );
+                            if (newId && mountedRef.current) {
+                              startInlineRename('bookmark', newId, activeSpace.id, 'New Folder');
+                            }
+                          }}
+                          title="New Bookmark Folder"
+                          className="p-1 rounded-md hover:bg-white/10 text-white/55 hover:text-white transition-colors"
+                        >
+                          <FolderPlus className="w-3 h-3" />
+                        </button>
                         <button
                           onClick={async () => {
                             try {
@@ -1555,60 +1603,382 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       </button>
                     )}
 
-                    {/* Bookmark Items */}
+                    {/* Top-Level Drop Strip (shown only while dragging a nested bookmark/folder) */}
+                    {dragItem?.kind === 'bookmark' && dragItem.parentId !== null && (
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          setDragOverId('__bookmark_root__');
+                          setDragDropMode('into');
+                        }}
+                        onDragLeave={(e) => {
+                          if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                          if (dragOverId === '__bookmark_root__') {
+                            setDragOverId(null);
+                            setDragDropMode(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragItem?.kind === 'bookmark') {
+                            void window.velvy.moveBookmarkItem(activeSpace.id, dragItem.id, null);
+                          }
+                          setDragItem(null);
+                          setDragOverId(null);
+                          setDragDropMode(null);
+                        }}
+                        className={`px-2 py-1.5 rounded-lg border border-dashed text-center text-[10px] transition-colors ${
+                          dragOverId === '__bookmark_root__'
+                            ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200'
+                            : 'border-white/15 bg-white/[0.02] text-white/45'
+                        }`}
+                      >
+                        Drop here to move to Top Level
+                      </div>
+                    )}
+
+                    {/* Bookmark Tree (Folders, Sub-Folders & Bookmarks) */}
                     <div className="space-y-0.5">
                       {(() => {
-                        const q = bookmarkFilter.trim().toLowerCase();
-                        const filtered = activeSpace.bookmarks.filter(
-                          (b: BookmarkEntry) =>
-                            !q ||
-                            b.title.toLowerCase().includes(q) ||
-                            b.url.toLowerCase().includes(q)
-                        );
-                        if (filtered.length === 0) {
+                        const q = bookmarkFilter.trim();
+                        const filteredTree = q
+                          ? filterBookmarkTree(activeSpace.bookmarks, q)
+                          : activeSpace.bookmarks;
+                        if (filteredTree.length === 0) {
                           return (
                             <div className="px-2 py-6 text-center text-[11px] text-white/40">
                               {activeSpace.bookmarks.length === 0
-                                ? 'No bookmarks in this Space yet. Right-click any tab and click "Save to Bookmarks".'
-                                : 'No bookmarks match your filter.'}
+                                ? 'No bookmarks in this Space yet. Right-click any tab and click "Save to Bookmarks", or create a folder above.'
+                                : 'No bookmarks or folders match your filter.'}
                             </div>
                           );
                         }
-                        return filtered.map((bm: BookmarkEntry) => {
-                          const isRenamingBm =
-                            renaming?.targetType === 'bookmark' && renaming.id === bm.id;
-                          const canDragBm = !q && !isRenamingBm;
-                          const isDragOverBm =
-                            canDragBm &&
+
+                        const renderBookmarkNode = (
+                          node: BookmarkNode,
+                          depth: number,
+                          parentId: string | null
+                        ): React.ReactNode => {
+                          const isRenamingNode =
+                            renaming?.targetType === 'bookmark' && renaming.id === node.id;
+                          const canDragNode = !q && !isRenamingNode;
+
+                          if (isBookmarkFolder(node)) {
+                            const leafCount = countBookmarks(node.children);
+                            const childNodeCount = countBookmarkNodes(node.children);
+                            const isConfirmingDelete = confirmDeleteFolderId === node.id;
+                            const isValidDropTarget =
+                              canDragNode &&
+                              dragItem?.kind === 'bookmark' &&
+                              dragItem.id !== node.id &&
+                              !(
+                                dragItem.isFolder &&
+                                isDescendantOfFolder(activeSpace.bookmarks, dragItem.id, node.id)
+                              );
+                            const isDropBefore =
+                              isValidDropTarget &&
+                              dragOverId === node.id &&
+                              dragDropMode === 'before';
+                            const isDropInto =
+                              isValidDropTarget &&
+                              dragOverId === node.id &&
+                              dragDropMode === 'into';
+
+                            return (
+                              <div key={node.id} className="space-y-0.5">
+                                <div
+                                  draggable={canDragNode}
+                                  onDragStart={(e) => {
+                                    if (!canDragNode) return;
+                                    e.stopPropagation();
+                                    e.dataTransfer.effectAllowed = 'move';
+                                    e.dataTransfer.setData('text/plain', node.id);
+                                    setDragItem({
+                                      kind: 'bookmark',
+                                      id: node.id,
+                                      parentId,
+                                      isFolder: true
+                                    });
+                                  }}
+                                  onDragOver={(e) => {
+                                    if (!isValidDropTarget) return;
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    e.dataTransfer.dropEffect = 'move';
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    const ratio =
+                                      (e.clientY - rect.top) / Math.max(1, rect.height);
+                                    const mode = ratio < 0.25 ? 'before' : 'into';
+                                    setDragOverId(node.id);
+                                    setDragDropMode(mode);
+                                  }}
+                                  onDragLeave={(e) => {
+                                    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+                                    if (dragOverId === node.id) {
+                                      setDragOverId(null);
+                                      setDragDropMode(null);
+                                    }
+                                  }}
+                                  onDrop={(e) => {
+                                    if (!isValidDropTarget || !dragItem) return;
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    if (dragDropMode === 'before') {
+                                      void window.velvy.moveBookmarkItem(
+                                        activeSpace.id,
+                                        dragItem.id,
+                                        parentId,
+                                        node.id
+                                      );
+                                    } else {
+                                      void window.velvy.moveBookmarkItem(
+                                        activeSpace.id,
+                                        dragItem.id,
+                                        node.id
+                                      );
+                                    }
+                                    setDragItem(null);
+                                    setDragOverId(null);
+                                    setDragDropMode(null);
+                                  }}
+                                  onDragEnd={() => {
+                                    setDragItem(null);
+                                    setDragOverId(null);
+                                    setDragDropMode(null);
+                                  }}
+                                  onClick={() => {
+                                    if (isRenamingNode || isConfirmingDelete) return;
+                                    void window.velvy.toggleBookmarkFolder(activeSpace.id, node.id);
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setConfirmDeleteFolderId(null);
+                                    void window.velvy.showBookmarkContextMenu(
+                                      activeSpace.id,
+                                      node.id
+                                    );
+                                  }}
+                                  title={`${node.title} (${leafCount} ${leafCount === 1 ? 'bookmark' : 'bookmarks'})\nClick to expand/collapse • Drop items onto folder to move inside • Right-click for options`}
+                                  className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs text-white/85 hover:bg-white/[0.06] cursor-pointer transition-colors ${
+                                    isDropBefore ? 'border-t-2 border-indigo-400' : ''
+                                  } ${isDropInto ? 'bg-indigo-500/20 ring-1 ring-indigo-400/70' : ''}`}
+                                >
+                                  {node.collapsed ? (
+                                    <ChevronRight className="w-3 h-3 text-white/45 shrink-0" />
+                                  ) : (
+                                    <ChevronDown className="w-3 h-3 text-white/45 shrink-0" />
+                                  )}
+                                  {node.collapsed ? (
+                                    <Folder className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                                  ) : (
+                                    <FolderOpen className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                                  )}
+                                  {isRenamingNode ? (
+                                    <input
+                                      ref={renameInputRef}
+                                      value={renameDraft}
+                                      onChange={(e) => setRenameDraft(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onMouseDown={(e) => e.stopPropagation()}
+                                      onBlur={commitRename}
+                                      onKeyDown={(e) => {
+                                        e.stopPropagation();
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          commitRename();
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          cancelRename();
+                                        }
+                                      }}
+                                      className="flex-1 min-w-0 bg-[var(--velvy-input)] text-white text-xs px-1.5 py-0.5 rounded border border-indigo-400/70 outline-none select-text"
+                                    />
+                                  ) : (
+                                    <span className="flex-1 min-w-0 truncate font-medium leading-tight">
+                                      {node.title}
+                                    </span>
+                                  )}
+                                  {!isRenamingNode &&
+                                    (isConfirmingDelete ? (
+                                      <div
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="flex items-center gap-1 shrink-0"
+                                      >
+                                        <button
+                                          onClick={() => {
+                                            setConfirmDeleteFolderId(null);
+                                            void window.velvy.deleteBookmark(
+                                              activeSpace.id,
+                                              node.id
+                                            );
+                                          }}
+                                          className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 font-medium"
+                                        >
+                                          Delete?
+                                        </button>
+                                        <button
+                                          onClick={() => setConfirmDeleteFolderId(null)}
+                                          title="Cancel"
+                                          className="p-0.5 rounded hover:bg-white/10 text-white/50 hover:text-white"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <>
+                                        {leafCount > 0 && (
+                                          <span className="group-hover:hidden text-[10px] text-white/35 tabular-nums shrink-0">
+                                            {leafCount}
+                                          </span>
+                                        )}
+                                        <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                                          {depth + 1 < MAX_BOOKMARK_FOLDER_DEPTH && (
+                                            <button
+                                              onClick={async (e) => {
+                                                e.stopPropagation();
+                                                const newId =
+                                                  await window.velvy.createBookmarkFolder(
+                                                    activeSpace.id,
+                                                    'New Folder',
+                                                    node.id
+                                                  );
+                                                if (newId && mountedRef.current) {
+                                                  startInlineRename(
+                                                    'bookmark',
+                                                    newId,
+                                                    activeSpace.id,
+                                                    'New Folder'
+                                                  );
+                                                }
+                                              }}
+                                              title="New Sub-Folder"
+                                              className="p-0.5 rounded hover:bg-white/15 text-white/50 hover:text-white"
+                                            >
+                                              <FolderPlus className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                          <button
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              if (childNodeCount === 0) {
+                                                void window.velvy.deleteBookmark(
+                                                  activeSpace.id,
+                                                  node.id
+                                                );
+                                              } else {
+                                                setConfirmDeleteFolderId(node.id);
+                                              }
+                                            }}
+                                            title="Delete Folder"
+                                            className="p-0.5 rounded hover:bg-white/15 text-white/50 hover:text-rose-400"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </>
+                                    ))}
+                                </div>
+
+                                {!node.collapsed && (
+                                  <div
+                                    className={`${
+                                      depth < 5 ? 'pl-2.5 ml-2.5' : 'pl-1.5 ml-1.5'
+                                    } border-l border-white/[0.09] space-y-0.5`}
+                                  >
+                                    {node.children.length === 0 ? (
+                                      <div
+                                        onDragOver={(e) => {
+                                          if (!isValidDropTarget) return;
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          e.dataTransfer.dropEffect = 'move';
+                                          setDragOverId(node.id);
+                                          setDragDropMode('into');
+                                        }}
+                                        onDrop={(e) => {
+                                          if (!isValidDropTarget || !dragItem) return;
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          void window.velvy.moveBookmarkItem(
+                                            activeSpace.id,
+                                            dragItem.id,
+                                            node.id
+                                          );
+                                          setDragItem(null);
+                                          setDragOverId(null);
+                                          setDragDropMode(null);
+                                        }}
+                                        className={`px-2 py-1 rounded text-[10px] italic transition-colors ${
+                                          isDropInto
+                                            ? 'text-indigo-200 bg-indigo-500/15'
+                                            : 'text-white/30'
+                                        }`}
+                                      >
+                                        Empty folder — drag here or right-click
+                                      </div>
+                                    ) : (
+                                      node.children.map((child) =>
+                                        renderBookmarkNode(child, depth + 1, node.id)
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          const bm = node;
+                          const canDropBeforeLeaf =
+                            canDragNode &&
                             dragItem?.kind === 'bookmark' &&
+                            dragItem.id !== bm.id &&
+                            !(
+                              dragItem.isFolder &&
+                              parentId !== null &&
+                              isDescendantOfFolder(activeSpace.bookmarks, dragItem.id, parentId)
+                            );
+                          const isDragOverBm =
+                            canDropBeforeLeaf &&
                             dragOverId === bm.id &&
-                            dragItem.id !== bm.id;
+                            dragDropMode === 'before';
                           return (
                             <div
                               key={bm.id}
                               style={{ contentVisibility: 'auto', containIntrinsicSize: '0 44px' }}
-                              draggable={canDragBm}
+                              draggable={canDragNode}
                               onDragStart={(e) => {
-                                if (!canDragBm) return;
+                                if (!canDragNode) return;
+                                e.stopPropagation();
                                 e.dataTransfer.effectAllowed = 'move';
                                 e.dataTransfer.setData('text/plain', bm.id);
-                                setDragItem({ kind: 'bookmark', id: bm.id });
+                                setDragItem({
+                                  kind: 'bookmark',
+                                  id: bm.id,
+                                  parentId,
+                                  isFolder: false
+                                });
                               }}
                               onDragOver={(e) => {
-                                if (!canDragBm || dragItem?.kind !== 'bookmark' || dragItem.id === bm.id)
-                                  return;
+                                if (!canDropBeforeLeaf) return;
                                 e.preventDefault();
+                                e.stopPropagation();
                                 e.dataTransfer.dropEffect = 'move';
                                 setDragOverId(bm.id);
+                                setDragDropMode('before');
                               }}
                               onDragLeave={(e) => {
                                 if (e.currentTarget.contains(e.relatedTarget as Node)) return;
-                                if (dragOverId === bm.id) setDragOverId(null);
+                                if (dragOverId === bm.id) {
+                                  setDragOverId(null);
+                                  setDragDropMode(null);
+                                }
                               }}
                               onDrop={(e) => {
-                                if (!canDragBm || dragItem?.kind !== 'bookmark' || dragItem.id === bm.id)
-                                  return;
+                                if (!canDropBeforeLeaf || !dragItem) return;
                                 e.preventDefault();
+                                e.stopPropagation();
                                 void window.velvy.reorderBookmarks(
                                   activeSpace.id,
                                   dragItem.id,
@@ -1616,13 +1986,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 );
                                 setDragItem(null);
                                 setDragOverId(null);
+                                setDragDropMode(null);
                               }}
                               onDragEnd={() => {
                                 setDragItem(null);
                                 setDragOverId(null);
+                                setDragDropMode(null);
                               }}
                               onClick={(e) => {
-                                if (isRenamingBm) return;
+                                if (isRenamingNode) return;
                                 const target = e.altKey
                                   ? 'split-right'
                                   : e.metaKey && !e.shiftKey
@@ -1632,9 +2004,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               }}
                               onContextMenu={(e) => {
                                 e.preventDefault();
+                                e.stopPropagation();
                                 void window.velvy.showBookmarkContextMenu(activeSpace.id, bm.id);
                               }}
-                              title={`${bm.title}\n${bm.url}\nClick to open • Option+Click for Split View • Drag to reorder • Right-click for options`}
+                              title={`${bm.title}\n${bm.url}\nClick to open • Option+Click for Split View • Drag to reorder or drop onto a folder • Right-click for options`}
                               className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs text-white/75 hover:bg-white/[0.06] hover:text-white cursor-pointer transition-colors ${
                                 isDragOverBm ? 'border-t-2 border-indigo-400' : ''
                               }`}
@@ -1643,7 +2016,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 src={bm.iconUrl}
                                 fallback={<Bookmark className="w-3.5 h-3.5 text-white/40 shrink-0" />}
                               />
-                              {isRenamingBm ? (
+                              {isRenamingNode ? (
                                 <input
                                   ref={renameInputRef}
                                   value={renameDraft}
@@ -1671,7 +2044,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   </div>
                                 </div>
                               )}
-                              {!isRenamingBm && (
+                              {!isRenamingNode && (
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1685,7 +2058,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               )}
                             </div>
                           );
-                        });
+                        };
+
+                        return filteredTree.map((node) => renderBookmarkNode(node, 0, null));
                       })()}
                     </div>
                   </div>

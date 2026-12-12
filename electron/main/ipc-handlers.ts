@@ -310,7 +310,12 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   // Bookmarks
   handleUi(
     IPC.ADD_BOOKMARK,
-    (controller, _e, spaceId: string, input: { title: string; url: string; iconUrl?: string }) => {
+    (
+      controller,
+      _e,
+      spaceId: string,
+      input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
+    ) => {
       if (isNonEmptyString(spaceId) && input && typeof input === 'object' && typeof input.url === 'string') {
         controller.addBookmark(spaceId, input);
       }
@@ -318,7 +323,13 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   );
   handleUi(
     IPC.UPDATE_BOOKMARK,
-    (controller, _e, spaceId: string, bookmarkId: string, patch: { title: string; url: string }) => {
+    (
+      controller,
+      _e,
+      spaceId: string,
+      bookmarkId: string,
+      patch: { title: string; url: string; parentId?: string | null }
+    ) => {
       if (isNonEmptyString(spaceId) && isNonEmptyString(bookmarkId) && patch && typeof patch === 'object') {
         controller.updateBookmark(spaceId, bookmarkId, patch);
       }
@@ -342,6 +353,45 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     (controller, _e, spaceId: string, fromId: string, toId: string) => {
       if (isNonEmptyString(spaceId) && isNonEmptyString(fromId) && isNonEmptyString(toId)) {
         controller.reorderBookmarks(spaceId, fromId, toId);
+      }
+    }
+  );
+  handleUi(
+    IPC.CREATE_BOOKMARK_FOLDER,
+    (controller, _e, spaceId: string, title: string, parentId?: string | null) => {
+      if (isNonEmptyString(spaceId) && typeof title === 'string') {
+        return controller.createBookmarkFolder(
+          spaceId,
+          title,
+          typeof parentId === 'string' && parentId.trim() ? parentId.trim() : null
+        );
+      }
+      return null;
+    }
+  );
+  handleUi(IPC.TOGGLE_BOOKMARK_FOLDER, (controller, _e, spaceId: string, folderId: string) => {
+    if (isNonEmptyString(spaceId) && isNonEmptyString(folderId)) {
+      controller.toggleBookmarkFolder(spaceId, folderId);
+    }
+  });
+  handleUi(
+    IPC.MOVE_BOOKMARK_ITEM,
+    (
+      controller,
+      _e,
+      spaceId: string,
+      itemId: string,
+      targetParentId: string | null,
+      beforeId?: string
+    ) => {
+      if (isNonEmptyString(spaceId) && isNonEmptyString(itemId)) {
+        const parent =
+          typeof targetParentId === 'string' && targetParentId.trim()
+            ? targetParentId.trim()
+            : null;
+        const before =
+          typeof beforeId === 'string' && beforeId.trim() ? beforeId.trim() : undefined;
+        controller.moveBookmarkItem(spaceId, itemId, parent, before);
       }
     }
   );

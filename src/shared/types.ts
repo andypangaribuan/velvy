@@ -34,11 +34,23 @@ export type PinnedItem = PinnedTabEntry | PinnedFolderEntry;
 
 export interface BookmarkEntry {
   id: string;
+  type?: 'bookmark';
   title: string;
   url: string;
   iconUrl?: string;
   createdAt: string;
 }
+
+export interface BookmarkFolderEntry {
+  id: string;
+  type: 'folder';
+  title: string;
+  collapsed: boolean;
+  children: BookmarkNode[];
+  createdAt: string;
+}
+
+export type BookmarkNode = BookmarkEntry | BookmarkFolderEntry;
 
 export interface SpaceConfig {
   id: string;
@@ -51,7 +63,7 @@ export interface SpaceConfig {
   favoritesCollapsed?: boolean;
   pinned: PinnedItem[];
   pinnedCollapsed?: boolean;
-  bookmarks: BookmarkEntry[];
+  bookmarks: BookmarkNode[];
 }
 
 export interface TrustedCertRule {

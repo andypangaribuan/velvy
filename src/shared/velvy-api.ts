@@ -158,16 +158,28 @@ export interface VelvyApi {
   // Bookmarks
   addBookmark: (
     spaceId: string,
-    input: { title: string; url: string; iconUrl?: string }
+    input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
   ) => Promise<void>;
   updateBookmark: (
     spaceId: string,
     bookmarkId: string,
-    patch: { title: string; url: string }
+    patch: { title: string; url: string; parentId?: string | null }
   ) => Promise<void>;
   renameBookmark: (spaceId: string, bookmarkId: string, title: string) => Promise<void>;
   deleteBookmark: (spaceId: string, bookmarkId: string) => Promise<void>;
   reorderBookmarks: (spaceId: string, fromId: string, toId: string) => Promise<void>;
+  createBookmarkFolder: (
+    spaceId: string,
+    title: string,
+    parentId?: string | null
+  ) => Promise<string | null>;
+  toggleBookmarkFolder: (spaceId: string, folderId: string) => Promise<void>;
+  moveBookmarkItem: (
+    spaceId: string,
+    itemId: string,
+    targetParentId: string | null,
+    beforeId?: string
+  ) => Promise<void>;
   showBookmarkContextMenu: (spaceId: string, bookmarkId: string) => Promise<void>;
 
   // Overlay & Glance

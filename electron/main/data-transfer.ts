@@ -1,11 +1,22 @@
-import type { BookmarkEntry, SavePasswordInput } from '@shared/types';
+import { isBookmarkFolder, isBookmarkLeaf, MAX_BOOKMARK_FOLDER_DEPTH } from '@shared/bookmarks';
+import type { BookmarkNode, SavePasswordInput } from '@shared/types';
 import type { StoredPasswordEntry } from './password-store';
 
-export interface ParsedBookmarkItem {
+export interface ParsedBookmarkLeaf {
+  type: 'bookmark';
   title: string;
   url: string;
   createdAt?: string;
 }
+
+export interface ParsedBookmarkFolder {
+  type: 'folder';
+  title: string;
+  createdAt?: string;
+  children: ParsedBookmarkNode[];
+}
+
+export type ParsedBookmarkNode = ParsedBookmarkLeaf | ParsedBookmarkFolder;
 
 export const MAX_IMPORT_BOOKMARKS = 10_000;
 export const MAX_IMPORT_PASSWORDS = 5_000;
@@ -72,146 +83,217 @@ function sanitizeHttpUrl(raw: string): string | null {
   }
 }
 
-function findNextAnchorOpen(lower: string, from: number): number {
-  const len = lower.length;
-  let idx = from;
-  while (idx < len) {
-    const found = lower.indexOf('<a', idx);
-    if (found < 0) return -1;
-    const ch = lower[found + 2];
-    if (ch === '>' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
-      return found;
+function findNextTagEnd(html: string, from: number): number {
+  const len = html.length;
+  let quote: string | null = null;
+  for (let i = from; i < len; i += 1) {
+    const c = html[i];
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '>') {
+      return i;
     }
-    idx = found + 2;
   }
   return -1;
 }
 
+function parseAddDateAttr(attrs: string): string | undefined {
+  const addDateMatch = attrs.match(/(?:^|\s)add_date\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i);
+  const addDateRaw = addDateMatch?.[1] ?? addDateMatch?.[2] ?? addDateMatch?.[3];
+  if (!addDateRaw) return undefined;
+  const num = Number.parseInt(addDateRaw, 10);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  // Support Unix seconds (10 digits), milliseconds (13 digits), and Chromium microseconds (16+ digits)
+  const ms = num >= 1e15 ? Math.floor(num / 1000) : num >= 1e12 ? num : num * 1000;
+  if (ms >= MIN_VALID_TIMESTAMP_MS && ms <= MAX_VALID_TIMESTAMP_MS) {
+    return new Date(ms).toISOString();
+  }
+  return undefined;
+}
+
+function pruneEmptyParsedFolders(nodes: ParsedBookmarkNode[]): ParsedBookmarkNode[] {
+  const out: ParsedBookmarkNode[] = [];
+  for (const node of nodes) {
+    if (node.type === 'folder') {
+      const cleaned = pruneEmptyParsedFolders(node.children);
+      if (cleaned.length > 0) {
+        out.push({ ...node, children: cleaned });
+      }
+    } else {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
 /**
- * Strictly linear O(N) Netscape HTML Bookmark parser (immune to polynomial ReDoS on malformed HTML).
- * Uses monotonic cursors for `<a` and `</a` so every character in the input is scanned at most a
- * constant number of times even on adversarial inputs with tens of thousands of unclosed tags.
+ * Strictly linear O(N) Netscape HTML Bookmark parser preserving nested `<H3>` + `<DL>` folders
+ * (immune to polynomial ReDoS on malformed HTML).
  * Allows ONLY `http:` and `https:` URLs to prevent `javascript:` / `file:` / `data:` injection.
  */
 export function parseNetscapeBookmarksHtml(html: string): {
-  items: ParsedBookmarkItem[];
+  nodes: ParsedBookmarkNode[];
   skipped: number;
 } {
-  const items: ParsedBookmarkItem[] = [];
+  const root: ParsedBookmarkNode[] = [];
+  const stack: Array<{ list: ParsedBookmarkNode[]; folderDepth: number }> = [
+    { list: root, folderDepth: 0 }
+  ];
+  let pendingFolder: { title: string; createdAt?: string } | null = null;
   const seenUrls = new Set<string>();
+  let totalBookmarks = 0;
   let skipped = 0;
 
   const lower = html.toLowerCase();
   const len = html.length;
   let pos = 0;
-  let cachedNextOpen = findNextAnchorOpen(lower, 0);
-  let cachedNextClose = lower.indexOf('</a', 0);
 
   while (pos < len) {
-    if (cachedNextOpen < pos) {
-      cachedNextOpen = findNextAnchorOpen(lower, pos);
-    }
-    const openIdx = cachedNextOpen;
-    if (openIdx < 0) break;
+    const lt = lower.indexOf('<', pos);
+    if (lt < 0) break;
 
-    const afterA = openIdx + 2;
+    const c1 = lower[lt + 1];
+    const c2 = lower[lt + 2];
+    const c3 = lower[lt + 3];
 
-    // Scan forward to closing `>` of opening tag while respecting single/double quoted attribute values
-    let tagEnd = -1;
-    let quote: string | null = null;
-    for (let i = afterA; i < len; i += 1) {
-      const c = html[i];
-      if (quote) {
-        if (c === quote) quote = null;
-      } else if (c === '"' || c === "'") {
-        quote = c;
-      } else if (c === '>') {
-        tagEnd = i;
-        break;
-      }
-    }
-    if (tagEnd < 0) break;
+    const isTagBoundary = (ch: string | undefined): boolean =>
+      ch === '>' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '/';
 
-    // Advance monotonic `</a` and next `<a` cursors past `tagEnd`
-    if (cachedNextClose !== -1 && cachedNextClose <= tagEnd) {
-      cachedNextClose = lower.indexOf('</a', tagEnd + 1);
-    }
-    // No closing `</a>` remains anywhere in the document -> stop immediately in O(1)
-    if (cachedNextClose < 0) break;
-
-    if (cachedNextOpen <= tagEnd) {
-      cachedNextOpen = findNextAnchorOpen(lower, tagEnd + 1);
-    }
-
-    // If another `<a` opens before the next `</a>`, this anchor is unclosed -> skip in O(1)
-    if (cachedNextOpen >= 0 && cachedNextOpen < cachedNextClose) {
-      pos = cachedNextOpen;
-      continue;
-    }
-
-    const closeIdx = cachedNextClose;
-    const closeTagEnd = lower.indexOf('>', closeIdx + 3);
-    pos = closeTagEnd >= 0 ? closeTagEnd + 1 : closeIdx + 3;
-
-    const attrs = html.slice(afterA, tagEnd);
-    const innerRaw = html.slice(tagEnd + 1, closeIdx);
-
-    // Match standalone `href` attribute only (never `data-href` or `xlink:href`)
-    const hrefMatch = attrs.match(/(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-    const rawHref = decodeHtmlEntities(
-      (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim()
-    );
-    const safeUrl = sanitizeHttpUrl(rawHref);
-    if (!safeUrl) {
-      skipped += 1;
-      continue;
-    }
-
-    const dedupeKey = safeUrl.toLowerCase();
-    if (seenUrls.has(dedupeKey)) {
-      skipped += 1;
-      continue;
-    }
-
-    if (items.length >= MAX_IMPORT_BOOKMARKS) {
-      skipped += 1;
-      continue;
-    }
-    seenUrls.add(dedupeKey);
-
-    const strippedTitle = decodeHtmlEntities(innerRaw.replace(/<[^>]+>/g, ''))
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, MAX_BOOKMARK_TITLE_LEN);
-    const title = strippedTitle || safeUrl.slice(0, MAX_BOOKMARK_TITLE_LEN);
-
-    let createdAt: string | undefined;
-    const addDateMatch = attrs.match(/(?:^|\s)add_date\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i);
-    const addDateRaw = addDateMatch?.[1] ?? addDateMatch?.[2] ?? addDateMatch?.[3];
-    if (addDateRaw) {
-      const num = Number.parseInt(addDateRaw, 10);
-      if (Number.isFinite(num) && num > 0) {
-        // Support Unix seconds (10 digits), milliseconds (13 digits), and Chromium microseconds (16+ digits)
-        const ms = num >= 1e15 ? Math.floor(num / 1000) : num >= 1e12 ? num : num * 1000;
-        if (ms >= MIN_VALID_TIMESTAMP_MS && ms <= MAX_VALID_TIMESTAMP_MS) {
-          createdAt = new Date(ms).toISOString();
+    // <DL ...>
+    if (c1 === 'd' && c2 === 'l' && isTagBoundary(c3)) {
+      const tagEnd = findNextTagEnd(html, lt + 3);
+      if (tagEnd < 0) break;
+      pos = tagEnd + 1;
+      const top = stack[stack.length - 1];
+      if (pendingFolder) {
+        if (top.folderDepth < MAX_BOOKMARK_FOLDER_DEPTH) {
+          const folder: ParsedBookmarkFolder = {
+            type: 'folder',
+            title: pendingFolder.title,
+            createdAt: pendingFolder.createdAt,
+            children: []
+          };
+          top.list.push(folder);
+          stack.push({ list: folder.children, folderDepth: top.folderDepth + 1 });
+        } else {
+          // Depth limit reached: flatten deeper folders into current container
+          stack.push({ list: top.list, folderDepth: top.folderDepth });
         }
+        pendingFolder = null;
+      } else {
+        stack.push({ list: top.list, folderDepth: top.folderDepth });
       }
+      continue;
     }
 
-    items.push({ title, url: safeUrl, createdAt });
+    // </DL>
+    if (c1 === '/' && c2 === 'd' && c3 === 'l' && isTagBoundary(lower[lt + 4])) {
+      const tagEnd = findNextTagEnd(html, lt + 4);
+      pos = tagEnd >= 0 ? tagEnd + 1 : lt + 4;
+      pendingFolder = null;
+      if (stack.length > 1) {
+        stack.pop();
+      }
+      continue;
+    }
+
+    // <H3 ...>Folder Title</H3>
+    if (c1 === 'h' && c2 === '3' && isTagBoundary(c3)) {
+      const tagEnd = findNextTagEnd(html, lt + 3);
+      if (tagEnd < 0) break;
+      const closeIdx = lower.indexOf('</h3', tagEnd + 1);
+      if (closeIdx < 0) {
+        pos = tagEnd + 1;
+        continue;
+      }
+      const closeEnd = lower.indexOf('>', closeIdx + 4);
+      pos = closeEnd >= 0 ? closeEnd + 1 : closeIdx + 4;
+
+      const attrs = html.slice(lt + 3, tagEnd);
+      const innerRaw = html.slice(tagEnd + 1, closeIdx);
+      const title = decodeHtmlEntities(innerRaw.replace(/<[^>]+>/g, ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, MAX_BOOKMARK_TITLE_LEN);
+      pendingFolder = {
+        title: title || 'Folder',
+        createdAt: parseAddDateAttr(attrs)
+      };
+      continue;
+    }
+
+    // <A ...>Bookmark Title</A>
+    if (c1 === 'a' && isTagBoundary(c2)) {
+      const tagEnd = findNextTagEnd(html, lt + 2);
+      if (tagEnd < 0) break;
+      const closeIdx = lower.indexOf('</a', tagEnd + 1);
+      if (closeIdx < 0) break;
+      const nextA = lower.indexOf('<a', tagEnd + 1);
+      if (nextA >= 0 && nextA < closeIdx && isTagBoundary(lower[nextA + 2])) {
+        pos = nextA;
+        continue;
+      }
+      const closeEnd = lower.indexOf('>', closeIdx + 3);
+      pos = closeEnd >= 0 ? closeEnd + 1 : closeIdx + 3;
+
+      const attrs = html.slice(lt + 2, tagEnd);
+      const innerRaw = html.slice(tagEnd + 1, closeIdx);
+
+      // Match standalone `href` attribute only (never `data-href` or `xlink:href`)
+      const hrefMatch = attrs.match(/(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+      const rawHref = decodeHtmlEntities(
+        (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim()
+      );
+      const safeUrl = sanitizeHttpUrl(rawHref);
+      if (!safeUrl) {
+        skipped += 1;
+        continue;
+      }
+
+      const dedupeKey = safeUrl.toLowerCase();
+      if (seenUrls.has(dedupeKey) || totalBookmarks >= MAX_IMPORT_BOOKMARKS) {
+        skipped += 1;
+        continue;
+      }
+      seenUrls.add(dedupeKey);
+      totalBookmarks += 1;
+
+      const strippedTitle = decodeHtmlEntities(innerRaw.replace(/<[^>]+>/g, ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, MAX_BOOKMARK_TITLE_LEN);
+      const title = strippedTitle || safeUrl.slice(0, MAX_BOOKMARK_TITLE_LEN);
+
+      stack[stack.length - 1].list.push({
+        type: 'bookmark',
+        title,
+        url: safeUrl,
+        createdAt: parseAddDateAttr(attrs)
+      });
+      continue;
+    }
+
+    pos = lt + 1;
   }
 
-  return { items, skipped };
+  let nodes = pruneEmptyParsedFolders(root);
+  // Unwrap Velvy's own top-level export container so round-trip imports don't double-nest
+  if (nodes.length === 1 && nodes[0].type === 'folder' && nodes[0].title.startsWith('Velvy — ')) {
+    nodes = nodes[0].children;
+  }
+
+  return { nodes, skipped };
 }
 
 /**
- * Serializes Space bookmarks into standard Netscape Bookmark HTML format
+ * Serializes Space bookmarks (including nested folders) into standard Netscape Bookmark HTML
  * compatible with Chrome, Safari, Firefox, Edge, and Arc.
  */
 export function serializeNetscapeBookmarksHtml(
   spaceName: string,
-  bookmarks: BookmarkEntry[]
+  bookmarks: BookmarkNode[]
 ): { html: string; count: number } {
   const nowSec = Math.floor(Date.now() / 1000);
   const lines: string[] = [
@@ -226,16 +308,31 @@ export function serializeNetscapeBookmarksHtml(
   ];
 
   let count = 0;
-  for (const bm of bookmarks) {
-    const safeUrl = sanitizeHttpUrl(bm.url);
-    if (!safeUrl) continue;
-    const parsedMs = Date.parse(bm.createdAt);
-    const addDate = Number.isNaN(parsedMs) ? nowSec : Math.floor(parsedMs / 1000);
-    lines.push(
-      `        <DT><A HREF="${escapeHtml(safeUrl)}" ADD_DATE="${addDate}">${escapeHtml(bm.title || safeUrl)}</A>`
-    );
-    count += 1;
-  }
+
+  const emitNodes = (nodes: BookmarkNode[], indentLevel: number): void => {
+    const pad = '    '.repeat(indentLevel);
+    for (const node of nodes) {
+      const parsedMs = Date.parse(node.createdAt);
+      const addDate = Number.isNaN(parsedMs) ? nowSec : Math.floor(parsedMs / 1000);
+      if (isBookmarkFolder(node)) {
+        lines.push(
+          `${pad}<DT><H3 ADD_DATE="${addDate}" LAST_MODIFIED="${addDate}">${escapeHtml(node.title || 'Folder')}</H3>`
+        );
+        lines.push(`${pad}<DL><p>`);
+        emitNodes(node.children, indentLevel + 1);
+        lines.push(`${pad}</DL><p>`);
+      } else if (isBookmarkLeaf(node)) {
+        const safeUrl = sanitizeHttpUrl(node.url);
+        if (!safeUrl) continue;
+        lines.push(
+          `${pad}<DT><A HREF="${escapeHtml(safeUrl)}" ADD_DATE="${addDate}">${escapeHtml(node.title || safeUrl)}</A>`
+        );
+        count += 1;
+      }
+    }
+  };
+
+  emitNodes(bookmarks, 2);
 
   lines.push('    </DL><p>', '</DL><p>', '');
   return { html: lines.join('\n'), count };

@@ -184,12 +184,12 @@ const api: VelvyApi = {
   // Bookmarks
   addBookmark: (
     spaceId: string,
-    input: { title: string; url: string; iconUrl?: string }
+    input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
   ): Promise<void> => ipcRenderer.invoke(IPC.ADD_BOOKMARK, spaceId, input),
   updateBookmark: (
     spaceId: string,
     bookmarkId: string,
-    patch: { title: string; url: string }
+    patch: { title: string; url: string; parentId?: string | null }
   ): Promise<void> => ipcRenderer.invoke(IPC.UPDATE_BOOKMARK, spaceId, bookmarkId, patch),
   renameBookmark: (spaceId: string, bookmarkId: string, title: string): Promise<void> =>
     ipcRenderer.invoke(IPC.RENAME_BOOKMARK, spaceId, bookmarkId, title),
@@ -197,6 +197,21 @@ const api: VelvyApi = {
     ipcRenderer.invoke(IPC.DELETE_BOOKMARK, spaceId, bookmarkId),
   reorderBookmarks: (spaceId: string, fromId: string, toId: string): Promise<void> =>
     ipcRenderer.invoke(IPC.REORDER_BOOKMARKS, spaceId, fromId, toId),
+  createBookmarkFolder: (
+    spaceId: string,
+    title: string,
+    parentId?: string | null
+  ): Promise<string | null> =>
+    ipcRenderer.invoke(IPC.CREATE_BOOKMARK_FOLDER, spaceId, title, parentId ?? null),
+  toggleBookmarkFolder: (spaceId: string, folderId: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.TOGGLE_BOOKMARK_FOLDER, spaceId, folderId),
+  moveBookmarkItem: (
+    spaceId: string,
+    itemId: string,
+    targetParentId: string | null,
+    beforeId?: string
+  ): Promise<void> =>
+    ipcRenderer.invoke(IPC.MOVE_BOOKMARK_ITEM, spaceId, itemId, targetParentId, beforeId),
   showBookmarkContextMenu: (spaceId: string, bookmarkId: string): Promise<void> =>
     ipcRenderer.invoke(IPC.SHOW_BOOKMARK_CONTEXT_MENU, spaceId, bookmarkId),
 

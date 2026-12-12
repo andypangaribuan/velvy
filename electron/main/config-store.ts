@@ -30,6 +30,7 @@ import {
   type SpaceRoutingRule,
   type TrustedCertRule
 } from '@shared/types';
+import { sanitizeBookmarkNodes } from '@shared/bookmarks';
 import { clampWindowBezelWidth } from '@shared/layout';
 import { normalizeSecureDnsConfig } from '@shared/dns';
 import { CANONICAL_SITE_PERMISSION_SET, normalizePermissionHost } from '@shared/permissions';
@@ -204,7 +205,7 @@ export class ConfigStore {
             favoritesCollapsed: Boolean(s.favoritesCollapsed),
             pinned: Array.isArray(s.pinned) ? s.pinned : [],
             pinnedCollapsed: Boolean(s.pinnedCollapsed),
-            bookmarks: Array.isArray(s.bookmarks) ? s.bookmarks : []
+            bookmarks: sanitizeBookmarkNodes(s.bookmarks)
           };
         });
       const spaces = normalizedSpaces.length > 0 ? normalizedSpaces : defaults.spaces;

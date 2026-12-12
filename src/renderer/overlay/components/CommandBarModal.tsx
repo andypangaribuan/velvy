@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ArrowUpCircle,
+  Bookmark,
   Clock,
   Columns2,
   CornerDownLeft,
@@ -20,6 +21,7 @@ import {
   Terminal,
   Wrench
 } from 'lucide-react';
+import { collectLeafBookmarksWithPath } from '@shared/bookmarks';
 import type { BrowserSnapshot, SpaceConfig } from '@shared/types';
 import {
   buildSearchUrl,
@@ -290,6 +292,27 @@ export const CommandBarModal: React.FC<Props> = ({
             void window.velvy.openFavorite(activeSpace.id, fav.id, inSplit);
           }
         });
+      }
+    }
+
+    // 3. Space Bookmarks (recursive across folders & sub-folders when searching)
+    if (q && !snapshot.isPrivateWindow) {
+      let bmMatches = 0;
+      for (const { bookmark, folderPath } of collectLeafBookmarksWithPath(activeSpace.bookmarks)) {
+        const hay = `${bookmark.title} ${bookmark.url} ${folderPath}`.toLowerCase();
+        if (hay.includes(q)) {
+          list.push({
+            id: `bm-${activeSpace.id}-${bookmark.id}`,
+            label: bookmark.title,
+            subtitle: folderPath ? `${folderPath} • ${bookmark.url}` : bookmark.url,
+            badge: folderPath ? `Bookmark • ${folderPath}` : 'Bookmark',
+            icon: <Bookmark className="w-4 h-4 text-indigo-300" />,
+            run: (inSplit) =>
+              void window.velvy.openUrl(bookmark.url, inSplit ? 'split-right' : target)
+          });
+          bmMatches += 1;
+          if (bmMatches >= 5) break;
+        }
       }
     }
 

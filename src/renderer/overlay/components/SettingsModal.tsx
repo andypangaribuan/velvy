@@ -45,6 +45,7 @@ import {
   Upload,
   X
 } from 'lucide-react';
+import { countBookmarks } from '@shared/bookmarks';
 import {
   DEFAULT_SECURE_DNS_CONFIG,
   DEFAULT_WINDOW_BEZEL_WIDTH,
@@ -2896,7 +2897,7 @@ export const SettingsModal: React.FC<{
                     >
                       {snapshot.config.spaces.map((sp) => (
                         <option key={sp.id} value={sp.id}>
-                          {sp.icon} {sp.name} ({sp.bookmarks.length})
+                          {sp.icon} {sp.name} ({countBookmarks(sp.bookmarks)})
                         </option>
                       ))}
                     </select>

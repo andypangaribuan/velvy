@@ -13,9 +13,11 @@
 
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/extensions/extension_action_dispatcher.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/find_in_page/find_result_observer.h"
 #include "components/permissions/permission_prompt.h"
@@ -25,11 +27,14 @@
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "extensions/browser/extension_registry.h"
+#include "extensions/browser/extension_registry_observer.h"
 #include "net/base/auth.h"
 #include "net/ssl/ssl_info.h"
 #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/views/widget/widget_observer.h"
 #include "url/gurl.h"
 #include "velvy/host/velvy_hooks.h"
 
@@ -37,6 +42,12 @@ class BrowserView;
 
 namespace content {
 class WebContents;
+}
+
+namespace extensions {
+class Extension;
+class ExtensionAction;
+class ExtensionHost;
 }
 
 namespace find_in_page {
@@ -52,6 +63,7 @@ class SimpleURLLoader;
 }
 
 namespace views {
+class View;
 class WebView;
 class Widget;
 class WidgetDelegate;
@@ -67,8 +79,12 @@ class VelvyWebUIHandler;
 // `multi_contents_view_` + optional `split_right_web_view_`, transparent
 // `overlay_web_view_`, floating `glance_web_view_`) attached to a Chromium
 // `BrowserView`.
-class VelvyBrowserHost : public TabStripModelObserver,
-                         public find_in_page::FindResultObserver {
+class VelvyBrowserHost
+    : public TabStripModelObserver,
+      public find_in_page::FindResultObserver,
+      public extensions::ExtensionRegistryObserver,
+      public extensions::ExtensionActionDispatcher::Observer,
+      public views::WidgetObserver {
  public:
   static bool IsVelvyModeEnabled();
   static VelvyBrowserHost* FromUIWebContents(content::WebContents* contents);
@@ -323,6 +339,44 @@ class VelvyBrowserHost : public TabStripModelObserver,
   void ShowBlockNewTabsMenu();
   void ShowAdBlockerMenu();
   void ShowPasswordMenu();
+  void ShowExtensionContextMenu(const std::string& ext_id);
+
+  // Chrome Extension Toolbar Actions, Icons & Native Popups
+  void OnExtensionLoaded(content::BrowserContext* browser_context,
+                         const extensions::Extension* extension) override;
+  void OnExtensionReady(content::BrowserContext* browser_context,
+                        const extensions::Extension* extension) override;
+  void OnExtensionUnloaded(content::BrowserContext* browser_context,
+                           const extensions::Extension* extension,
+                           extensions::UnloadedExtensionReason reason) override;
+  void OnExtensionInstalled(content::BrowserContext* browser_context,
+                            const extensions::Extension* extension,
+                            bool is_update) override;
+  void OnExtensionUninstalled(content::BrowserContext* browser_context,
+                              const extensions::Extension* extension,
+                              extensions::UninstallReason reason) override;
+  void OnShutdown(extensions::ExtensionRegistry* registry) override;
+  void OnExtensionActionUpdated(
+      extensions::ExtensionAction* extension_action,
+      content::WebContents* web_contents,
+      content::BrowserContext* browser_context) override;
+  void OnShuttingDown() override;
+  void OnWidgetClosing(views::Widget* widget) override;
+  void OnWidgetDestroying(views::Widget* widget) override;
+
+  std::string ResolveExtensionIconDataUrl(
+      const extensions::Extension* ext,
+      const extensions::ExtensionAction* action,
+      int tab_id) const;
+  bool IsExtensionPinned(const std::string& ext_id) const;
+  void ToggleExtensionPin(const std::string& ext_id);
+  base::DictValue TriggerExtensionAction(
+      const std::string& ext_id,
+      std::optional<gfx::Rect> anchor_rect,
+      bool inspect);
+  void OnExtensionPopupShown(const std::string& ext_id,
+                             extensions::ExtensionHost* popup_host);
+  void CloseActiveExtensionPopup();
 
   // Password Vault helpers
   void StartTouchIdUnlock(VelvyWebUIHandler* handler, int call_id);
@@ -452,6 +506,23 @@ class VelvyBrowserHost : public TabStripModelObserver,
   raw_ptr<views::WebView> api_inspector_web_view_ = nullptr;
   raw_ptr<views::WebView> overlay_web_view_ = nullptr;
   raw_ptr<views::WebView> glance_web_view_ = nullptr;
+  raw_ptr<views::View> extension_popup_anchor_view_ = nullptr;
+
+  // Native Chrome Extension Popup & Live Action State
+  base::WeakPtr<views::Widget> active_extension_popup_widget_;
+  base::WeakPtr<content::WebContents> active_extension_popup_contents_;
+  std::string active_extension_popup_id_;
+  std::string last_extension_popup_closed_id_;
+  base::TimeTicks last_extension_popup_closed_at_;
+  mutable std::map<std::string, std::string> extension_icon_cache_;
+  base::ScopedObservation<extensions::ExtensionRegistry,
+                          extensions::ExtensionRegistryObserver>
+      extension_registry_observation_{this};
+  base::ScopedObservation<extensions::ExtensionActionDispatcher,
+                          extensions::ExtensionActionDispatcher::Observer>
+      extension_action_observation_{this};
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      extension_popup_widget_observation_{this};
 
   std::unique_ptr<UiWebContentsDelegate> shell_delegate_;
   std::unique_ptr<UiWebContentsDelegate> overlay_delegate_;

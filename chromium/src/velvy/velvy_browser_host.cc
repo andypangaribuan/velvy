@@ -28,15 +28,20 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/devtools/devtools_window.h"
+#include "chrome/browser/extensions/extension_action_runner.h"
+#include "chrome/browser/extensions/extension_view_host.h"
+#include "chrome/browser/extensions/extension_view_host_factory.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/extensions/extension_popup_types.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
+#include "chrome/browser/ui/views/extensions/extension_popup.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/views/frame/multi_contents_view.h"
@@ -58,6 +63,7 @@
 #include "components/permissions/permission_request.h"
 #include "components/permissions/request_type.h"
 #include "components/prefs/pref_service.h"
+#include "components/sessions/content/session_tab_helper.h"
 #include "components/version_info/version_info.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -74,10 +80,16 @@
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/disable_reason.h"
+#include "extensions/browser/extension_action.h"
+#include "extensions/browser/extension_action_manager.h"
+#include "extensions/browser/extension_host.h"
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/uninstall_reason.h"
+#include "extensions/browser/unpacked_installer.h"
 #include "extensions/common/extension.h"
+#include "extensions/common/icons/extension_icon_set.h"
+#include "extensions/common/manifest_handlers/icons_handler.h"
 #include "extensions/common/manifest_handlers/options_page_info.h"
 #include "net/base/net_errors.h"
 #include "net/cert/x509_certificate.h"
@@ -98,6 +110,8 @@
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/image/image.h"
 #include "ui/native_theme/native_theme.h"
+#include "ui/views/bubble/bubble_anchor.h"
+#include "ui/views/bubble/bubble_border.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/widget/widget.h"
@@ -1846,6 +1860,26 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
   glance_view->SetVisible(false);
   glance_web_view_ = browser_view_->AddChildView(std::move(glance_view));
 
+  // Invisible non-interactive anchor view used to position native Chromium
+  // ExtensionPopup bubbles directly beside clicked sidebar extension icons.
+  auto ext_anchor = std::make_unique<views::View>();
+  ext_anchor->SetCanProcessEventsWithinSubtree(false);
+  ext_anchor->SetVisible(true);
+  ext_anchor->SetBounds(160, 120, 24, 24);
+  extension_popup_anchor_view_ =
+      browser_view_->AddChildView(std::move(ext_anchor));
+
+  // Observe live Chrome Extension installs/toggles and action badge/icon changes
+  if (profile && !is_private_window_) {
+    if (auto* registry = extensions::ExtensionRegistry::Get(profile)) {
+      extension_registry_observation_.Observe(registry);
+    }
+    if (auto* dispatcher =
+            extensions::ExtensionActionDispatcher::Get(profile)) {
+      extension_action_observation_.Observe(dispatcher);
+    }
+  }
+
   api_inspector_ = std::make_unique<VelvyApiInspector>(base::BindRepeating(
       &VelvyBrowserHost::BroadcastApiInspectorState, base::Unretained(this)));
 
@@ -1971,6 +2005,11 @@ VelvyBrowserHost::~VelvyBrowserHost() {
     browser_view_->browser()->GetTabStripModel()->RemoveObserver(this);
   }
   placeholder_tabs_.clear();
+  extension_popup_widget_observation_.Reset();
+  extension_action_observation_.Reset();
+  extension_registry_observation_.Reset();
+  CloseActiveExtensionPopup();
+  extension_popup_anchor_view_ = nullptr;
   CloseApiInspector();
   api_inspector_.reset();
   CloseGlance();
@@ -2033,7 +2072,7 @@ void VelvyBrowserHost::LayoutBrowserView() {
   for (views::View* child : browser_view_->children()) {
     if (child == shell_web_view_ || child == split_right_web_view_ ||
         child == api_inspector_web_view_ || child == overlay_web_view_ ||
-        child == glance_web_view_ ||
+        child == glance_web_view_ || child == extension_popup_anchor_view_ ||
         child == browser_view_->multi_contents_view()) {
       continue;
     }
@@ -3705,6 +3744,10 @@ content::KeyboardEventProcessingResult VelvyBrowserHost::PreHandleKeyboardEvent(
     const input::NativeWebKeyboardEvent& event,
     bool from_shell_or_overlay) {
   if (shortcut_recording_) {
+    return content::KeyboardEventProcessingResult::NOT_HANDLED;
+  }
+  if (active_extension_popup_widget_ &&
+      active_extension_popup_widget_->IsActive()) {
     return content::KeyboardEventProcessingResult::NOT_HANDLED;
   }
 
@@ -6665,12 +6708,565 @@ void VelvyBrowserHost::RestoreSessionFromConfig() {
 // Extensions, Downloads, Versions, Tech Stack & Snapshot
 // ---------------------------------------------------------------------------
 
+namespace {
+
+std::string SkColorToCss(SkColor c) {
+  const unsigned int a = SkColorGetA(c);
+  if (a == 0) return "";
+  const unsigned int r = SkColorGetR(c);
+  const unsigned int g = SkColorGetG(c);
+  const unsigned int b = SkColorGetB(c);
+  if (a == 255) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", r, g, b);
+    return std::string(buf);
+  }
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "rgba(%u,%u,%u,%.2f)", r, g, b,
+                static_cast<double>(a) / 255.0);
+  return std::string(buf);
+}
+
+std::string ExtractWebStoreExtensionId(const std::string& raw) {
+  std::string s = base::ToLowerASCII(
+      std::string(base::TrimWhitespaceASCII(raw, base::TRIM_ALL)));
+  auto is_ext_id = [](const std::string& cand) {
+    if (cand.size() != 32) return false;
+    for (char ch : cand) {
+      if (ch < 'a' || ch > 'p') return false;
+    }
+    return true;
+  };
+  if (is_ext_id(s)) return s;
+  // Scan path/query segments of Chrome Web Store URLs for a 32-char [a-p] ID.
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && (s[i] < 'a' || s[i] > 'p')) ++i;
+    size_t start = i;
+    while (i < s.size() && s[i] >= 'a' && s[i] <= 'p') ++i;
+    if (i - start == 32) {
+      bool left_ok = (start == 0 || s[start - 1] == '/' || s[start - 1] == '=' ||
+                      s[start - 1] == '?');
+      bool right_ok = (i == s.size() || s[i] == '/' || s[i] == '?' ||
+                       s[i] == '#' || s[i] == '&');
+      if (left_ok && right_ok) {
+        return s.substr(start, 32);
+      }
+    }
+  }
+  return "";
+}
+
+}  // namespace
+
+void VelvyBrowserHost::OnExtensionLoaded(
+    content::BrowserContext* browser_context,
+    const extensions::Extension* extension) {
+  if (is_destroying_) return;
+  if (extension) {
+    extension_icon_cache_.erase(extension->id());
+  }
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnExtensionReady(
+    content::BrowserContext* browser_context,
+    const extensions::Extension* extension) {
+  if (is_destroying_) return;
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnExtensionUnloaded(
+    content::BrowserContext* browser_context,
+    const extensions::Extension* extension,
+    extensions::UnloadedExtensionReason reason) {
+  if (is_destroying_) return;
+  if (extension) {
+    extension_icon_cache_.erase(extension->id());
+    if (active_extension_popup_id_ == extension->id()) {
+      CloseActiveExtensionPopup();
+    }
+  }
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnExtensionInstalled(
+    content::BrowserContext* browser_context,
+    const extensions::Extension* extension,
+    bool is_update) {
+  if (is_destroying_) return;
+  if (extension) {
+    extension_icon_cache_.erase(extension->id());
+  }
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnExtensionUninstalled(
+    content::BrowserContext* browser_context,
+    const extensions::Extension* extension,
+    extensions::UninstallReason reason) {
+  if (is_destroying_) return;
+  if (extension) {
+    extension_icon_cache_.erase(extension->id());
+    if (active_extension_popup_id_ == extension->id()) {
+      CloseActiveExtensionPopup();
+    }
+  }
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnShutdown(extensions::ExtensionRegistry* registry) {
+  extension_registry_observation_.Reset();
+}
+
+void VelvyBrowserHost::OnExtensionActionUpdated(
+    extensions::ExtensionAction* extension_action,
+    content::WebContents* web_contents,
+    content::BrowserContext* browser_context) {
+  if (is_destroying_) return;
+  ScheduleSnapshotBroadcast();
+}
+
+void VelvyBrowserHost::OnShuttingDown() {
+  extension_action_observation_.Reset();
+}
+
+void VelvyBrowserHost::OnWidgetClosing(views::Widget* widget) {
+  if (active_extension_popup_widget_.get() == widget) {
+    last_extension_popup_closed_id_ = active_extension_popup_id_;
+    last_extension_popup_closed_at_ = base::TimeTicks::Now();
+    active_extension_popup_id_.clear();
+    active_extension_popup_widget_.reset();
+    active_extension_popup_contents_.reset();
+    extension_popup_widget_observation_.Reset();
+  }
+}
+
+void VelvyBrowserHost::OnWidgetDestroying(views::Widget* widget) {
+  OnWidgetClosing(widget);
+}
+
+std::string VelvyBrowserHost::ResolveExtensionIconDataUrl(
+    const extensions::Extension* ext,
+    const extensions::ExtensionAction* action,
+    int tab_id) const {
+  if (!ext) return "";
+
+  // 1. Prefer dynamic icon set via chrome.action.setIcon({ imageData })
+  //    (e.g. Bitwarden locked vs unlocked shield icon).
+  if (action) {
+    gfx::Image dyn = action->GetExplicitlySetIcon(tab_id);
+    if (dyn.IsEmpty() && tab_id != extensions::ExtensionAction::kDefaultTabId) {
+      dyn = action->GetExplicitlySetIcon(
+          extensions::ExtensionAction::kDefaultTabId);
+    }
+    if (!dyn.IsEmpty()) {
+      SkBitmap bmp = dyn.AsBitmap();
+      if (!bmp.empty()) {
+        if (auto png = gfx::PNGCodec::FastEncodeBGRASkBitmap(
+                bmp, /*discard_transparency=*/false);
+            png.has_value() && !png->empty()) {
+          return "data:image/png;base64," + base::Base64Encode(*png);
+        }
+      }
+    }
+  }
+
+  // 2. Otherwise read static icon asset from the extension bundle once & cache.
+  const std::string cache_key = ext->id();
+  if (auto it = extension_icon_cache_.find(cache_key);
+      it != extension_icon_cache_.end()) {
+    return it->second;
+  }
+
+  auto pick_rel_path = [](const ExtensionIconSet& set) -> std::string {
+    if (set.empty()) return "";
+    std::string p = set.Get(48, ExtensionIconSet::Match::kBigger);
+    if (p.empty()) p = set.Get(48, ExtensionIconSet::Match::kSmaller);
+    if (p.empty()) p = set.Get(32, ExtensionIconSet::Match::kBigger);
+    if (p.empty()) p = set.Get(32, ExtensionIconSet::Match::kSmaller);
+    return p;
+  };
+
+  std::string rel_path;
+  if (action && action->default_icon()) {
+    rel_path = pick_rel_path(*action->default_icon());
+  }
+  if (rel_path.empty()) {
+    rel_path = pick_rel_path(extensions::IconsInfo::GetIcons(ext));
+  }
+
+  std::string result;
+  if (!rel_path.empty()) {
+    while (!rel_path.empty() && rel_path.front() == '/') {
+      rel_path.erase(rel_path.begin());
+    }
+    base::FilePath rel_fp = base::FilePath::FromUTF8Unsafe(rel_path);
+    if (!rel_fp.IsAbsolute() && !rel_fp.ReferencesParent()) {
+      base::FilePath full_path = ext->path().Append(rel_fp);
+      std::string raw;
+      if (base::ReadFileToStringWithMaxSize(full_path, &raw, 512 * 1024) &&
+          !raw.empty()) {
+        std::string lower = base::ToLowerASCII(rel_path);
+        std::string mime = "image/png";
+        if (base::EndsWith(lower, ".svg")) mime = "image/svg+xml";
+        else if (base::EndsWith(lower, ".webp")) mime = "image/webp";
+        else if (base::EndsWith(lower, ".jpg") || base::EndsWith(lower, ".jpeg"))
+          mime = "image/jpeg";
+        result = "data:" + mime + ";base64," + base::Base64Encode(raw);
+      }
+    }
+  }
+
+  extension_icon_cache_[cache_key] = result;
+  return result;
+}
+
+bool VelvyBrowserHost::IsExtensionPinned(const std::string& ext_id) const {
+  const auto* unpinned =
+      VelvyConfigStore::GetInstance()->config().FindList("unpinnedExtensionIds");
+  if (!unpinned) return true;
+  for (const auto& v : *unpinned) {
+    if (v.is_string() && v.GetString() == ext_id) return false;
+  }
+  return true;
+}
+
+void VelvyBrowserHost::ToggleExtensionPin(const std::string& ext_id) {
+  auto* store = VelvyConfigStore::GetInstance();
+  auto* unpinned = store->mutable_config().FindList("unpinnedExtensionIds");
+  if (!unpinned) {
+    store->mutable_config().Set("unpinnedExtensionIds", base::ListValue());
+    unpinned = store->mutable_config().FindList("unpinnedExtensionIds");
+  }
+  bool removed = false;
+  for (auto it = unpinned->begin(); it != unpinned->end(); ++it) {
+    if (it->is_string() && it->GetString() == ext_id) {
+      unpinned->erase(it);
+      removed = true;
+      break;
+    }
+  }
+  if (!removed) {
+    unpinned->Append(ext_id);
+  }
+  store->Save();
+  BroadcastAllHosts();
+}
+
+void VelvyBrowserHost::CloseActiveExtensionPopup() {
+  extension_popup_widget_observation_.Reset();
+  if (active_extension_popup_widget_) {
+    views::Widget* w = active_extension_popup_widget_.get();
+    active_extension_popup_widget_.reset();
+    if (!w->IsClosed()) {
+      if (is_destroying_) {
+        w->CloseNow();
+      } else {
+        w->Close();
+      }
+    }
+  } else if (active_extension_popup_contents_) {
+    if (auto* w = views::Widget::GetTopLevelWidgetForNativeView(
+            active_extension_popup_contents_->GetNativeView());
+        w && !w->IsClosed()) {
+      if (is_destroying_) {
+        w->CloseNow();
+      } else {
+        w->Close();
+      }
+    }
+  }
+  active_extension_popup_contents_.reset();
+  active_extension_popup_id_.clear();
+}
+
+void VelvyBrowserHost::OnExtensionPopupShown(
+    const std::string& ext_id,
+    extensions::ExtensionHost* popup_host) {
+  if (is_destroying_) return;
+  if (!popup_host || !popup_host->host_contents()) {
+    if (active_extension_popup_id_ == ext_id) {
+      active_extension_popup_id_.clear();
+      active_extension_popup_widget_.reset();
+      active_extension_popup_contents_.reset();
+      extension_popup_widget_observation_.Reset();
+    }
+    return;
+  }
+  if (auto* w = views::Widget::GetTopLevelWidgetForNativeView(
+          popup_host->host_contents()->GetNativeView())) {
+    active_extension_popup_id_ = ext_id;
+    active_extension_popup_widget_ = w->GetWeakPtr();
+    active_extension_popup_contents_ = popup_host->host_contents()->GetWeakPtr();
+    extension_popup_widget_observation_.Reset();
+    extension_popup_widget_observation_.Observe(w);
+  }
+}
+
+base::DictValue VelvyBrowserHost::TriggerExtensionAction(
+    const std::string& ext_id,
+    std::optional<gfx::Rect> anchor_rect,
+    bool inspect) {
+  base::DictValue res;
+  if (is_destroying_ || !browser_view_ || !browser_view_->GetWidget() ||
+      !extension_popup_anchor_view_) {
+    res.Set("ok", false);
+    res.Set("error", "Browser window is unavailable.");
+    return res;
+  }
+  Profile* profile = browser_view_->GetProfile();
+  if (!profile || is_private_window_) {
+    res.Set("ok", false);
+    res.Set("error", "Extensions are unavailable in Private windows.");
+    return res;
+  }
+
+  // Toggle closed if the user clicked the same extension icon whose popup is
+  // currently open (or was just dismissed on mousedown of this exact click).
+  if (!inspect) {
+    if (active_extension_popup_id_ == ext_id &&
+        (active_extension_popup_widget_ || active_extension_popup_contents_)) {
+      CloseActiveExtensionPopup();
+      res.Set("ok", true);
+      res.Set("action", "closed");
+      return res;
+    }
+    if (last_extension_popup_closed_id_ == ext_id &&
+        (base::TimeTicks::Now() - last_extension_popup_closed_at_) <
+            base::Milliseconds(350)) {
+      last_extension_popup_closed_id_.clear();
+      res.Set("ok", true);
+      res.Set("action", "closed");
+      return res;
+    }
+  }
+
+  CloseActiveExtensionPopup();
+
+  auto* registry = extensions::ExtensionRegistry::Get(profile);
+  auto* action_mgr = extensions::ExtensionActionManager::Get(profile);
+  const extensions::Extension* ext =
+      registry ? registry->enabled_extensions().GetByID(ext_id) : nullptr;
+  if (!ext || !action_mgr) {
+    res.Set("ok", false);
+    res.Set("error", "Extension is not installed or enabled.");
+    return res;
+  }
+
+  extensions::ExtensionAction* ext_action =
+      action_mgr->GetExtensionAction(*ext);
+  if (!ext_action) {
+    // No browser/page action; open options page if present.
+    GURL opt = extensions::OptionsPageInfo::GetOptionsPage(ext);
+    if (opt.is_valid()) {
+      CreateOrNavigateTab(opt.spec(), "today", "", "", ext->name(), false,
+                          false, true);
+      DismissOverlay();
+      res.Set("ok", true);
+      res.Set("action", "options");
+      return res;
+    }
+    res.Set("ok", false);
+    res.Set("error", "This extension has no toolbar popup or options page.");
+    return res;
+  }
+
+  // Dismiss any open Velvy modal (e.g., ExtensionsModal) or peeking sidebar
+  // before popping up the native extension bubble so nothing overlaps it.
+  if (overlay_state_.has_value()) {
+    DismissOverlay();
+  }
+  if (sidebar_peeking_ || sidebar_peek_closing_) {
+    sidebar_peeking_ = false;
+    sidebar_peek_closing_ = false;
+    LayoutBrowserView();
+    ScheduleSnapshotBroadcast();
+  }
+
+  content::WebContents* wc = GetFocusedTabWebContents();
+  if (!wc) wc = GetActiveTabWebContents();
+  const int tab_id =
+      wc ? sessions::SessionTabHelper::IdForTab(wc).id()
+         : extensions::ExtensionAction::kDefaultTabId;
+
+  extensions::ExtensionAction::ShowAction show_action =
+      extensions::ExtensionAction::ShowAction::kShowPopup;
+  if (wc) {
+    if (auto* runner =
+            extensions::ExtensionActionRunner::GetForWebContents(wc)) {
+      show_action = runner->RunAction(ext, /*grant_tab_permissions=*/true);
+    }
+  } else if (!ext_action->HasPopup(tab_id) &&
+             !ext_action->HasPopup(extensions::ExtensionAction::kDefaultTabId)) {
+    // No active web tab and no popup — fire onClicked if possible.
+    if (auto* dispatcher =
+            extensions::ExtensionActionDispatcher::Get(profile)) {
+      dispatcher->DispatchExtensionActionClicked(*ext_action, nullptr, ext);
+    }
+    show_action = extensions::ExtensionAction::ShowAction::kNone;
+  }
+
+  if (show_action != extensions::ExtensionAction::ShowAction::kShowPopup) {
+    res.Set("ok", true);
+    res.Set("action", "clicked");
+    return res;
+  }
+
+  GURL popup_url = ext_action->GetPopupUrl(tab_id);
+  if (!popup_url.is_valid()) {
+    popup_url =
+        ext_action->GetPopupUrl(extensions::ExtensionAction::kDefaultTabId);
+  }
+  if (!popup_url.is_valid()) {
+    res.Set("ok", true);
+    res.Set("action", "clicked");
+    return res;
+  }
+
+  std::unique_ptr<extensions::ExtensionViewHost> host =
+      extensions::ExtensionViewHostFactory::CreatePopupHost(
+          *ext, popup_url, browser_view_->browser());
+  if (!host) {
+    res.Set("ok", false);
+    res.Set("error", "Failed to create extension popup host.");
+    return res;
+  }
+
+  // Anchor the native Chromium bubble cleanly at the clicked sidebar icon.
+  const gfx::Rect win_bounds = browser_view_->GetLocalBounds();
+  gfx::Rect target_anchor(168, 128, 24, 24);
+  if (anchor_rect.has_value() && anchor_rect->width() > 0 &&
+      anchor_rect->height() > 0) {
+    int ax = std::clamp(anchor_rect->x(), 8, std::max(8, win_bounds.width() - 32));
+    int ay = std::clamp(anchor_rect->y(), 8, std::max(8, win_bounds.height() - 32));
+    int aw = std::clamp(anchor_rect->width(), 16, 120);
+    int ah = std::clamp(anchor_rect->height(), 16, 64);
+    target_anchor = gfx::Rect(ax, ay, aw, ah);
+  }
+  extension_popup_anchor_view_->SetBoundsRect(target_anchor);
+
+  active_extension_popup_id_ = ext_id;
+  if (host->host_contents()) {
+    active_extension_popup_contents_ = host->host_contents()->GetWeakPtr();
+  }
+
+  ExtensionPopup::ShowPopup(
+      browser_view_->browser(), std::move(host),
+      views::BubbleAnchor(extension_popup_anchor_view_.get()),
+      views::BubbleBorder::TOP_LEFT,
+      inspect ? PopupShowAction::kShowAndInspect : PopupShowAction::kShow,
+      base::BindOnce(&VelvyBrowserHost::OnExtensionPopupShown,
+                     weak_factory_.GetWeakPtr(), ext_id));
+
+  res.Set("ok", true);
+  res.Set("action", "popup");
+  return res;
+}
+
+void VelvyBrowserHost::ShowExtensionContextMenu(const std::string& ext_id) {
+  Profile* profile = browser_view_->GetProfile();
+  if (!profile || is_private_window_) return;
+  auto* registry = extensions::ExtensionRegistry::Get(profile);
+  const extensions::Extension* ext =
+      registry ? registry->enabled_extensions().GetByID(ext_id) : nullptr;
+  if (!ext) return;
+
+  auto* action_mgr = extensions::ExtensionActionManager::Get(profile);
+  extensions::ExtensionAction* ext_action =
+      action_mgr ? action_mgr->GetExtensionAction(*ext) : nullptr;
+  content::WebContents* wc = GetFocusedTabWebContents();
+  if (!wc) wc = GetActiveTabWebContents();
+  const int tab_id =
+      wc ? sessions::SessionTabHelper::IdForTab(wc).id()
+         : extensions::ExtensionAction::kDefaultTabId;
+  const bool has_popup =
+      ext_action &&
+      (ext_action->HasPopup(tab_id) ||
+       ext_action->HasPopup(extensions::ExtensionAction::kDefaultTabId));
+  const bool pinned = IsExtensionPinned(ext_id);
+  const GURL opt = extensions::OptionsPageInfo::GetOptionsPage(ext);
+  const std::string ext_name = ext->name();
+
+  MenuBuilder menu;
+  menu.AddHeader(ext_name);
+  menu.AddAction("Open " + ext_name,
+                 base::BindOnce(
+                     [](base::WeakPtr<VelvyBrowserHost> self, std::string id) {
+                       if (self) {
+                         self->TriggerExtensionAction(id, std::nullopt, false);
+                       }
+                     },
+                     weak_factory_.GetWeakPtr(), ext_id));
+  if (has_popup) {
+    menu.AddAction("Inspect Popup",
+                   base::BindOnce(
+                       [](base::WeakPtr<VelvyBrowserHost> self, std::string id) {
+                         if (self) {
+                           self->TriggerExtensionAction(id, std::nullopt, true);
+                         }
+                       },
+                       weak_factory_.GetWeakPtr(), ext_id));
+  }
+  menu.AddSeparator();
+  menu.AddAction(pinned ? "Unpin from Sidebar" : "Pin to Sidebar",
+                 base::BindOnce(
+                     [](base::WeakPtr<VelvyBrowserHost> self, std::string id) {
+                       if (self) self->ToggleExtensionPin(id);
+                     },
+                     weak_factory_.GetWeakPtr(), ext_id));
+  if (opt.is_valid()) {
+    menu.AddAction("Extension Options",
+                   base::BindOnce(
+                       [](base::WeakPtr<VelvyBrowserHost> self, std::string url,
+                          std::string title) {
+                         if (self) {
+                           self->CreateOrNavigateTab(url, "today", "", "", title,
+                                                     false, false, true);
+                         }
+                       },
+                       weak_factory_.GetWeakPtr(), opt.spec(), ext_name));
+  }
+  menu.AddAction("Manage Extensions…",
+                 base::BindOnce(
+                     [](base::WeakPtr<VelvyBrowserHost> self) {
+                       if (self) {
+                         base::DictValue ov;
+                         ov.Set("type", "extensions");
+                         self->ShowOverlayState(std::move(ov));
+                       }
+                     },
+                     weak_factory_.GetWeakPtr()));
+  menu.AddSeparator();
+  menu.AddAction("Uninstall " + ext_name,
+                 base::BindOnce(
+                     [](base::WeakPtr<VelvyBrowserHost> self, std::string id) {
+                       if (!self || !self->browser_view_) return;
+                       if (auto* registrar = extensions::ExtensionRegistrar::Get(
+                               self->browser_view_->GetProfile())) {
+                         registrar->UninstallExtension(
+                             id, extensions::UNINSTALL_REASON_USER_INITIATED,
+                             nullptr);
+                         BroadcastAllHosts();
+                       }
+                     },
+                     weak_factory_.GetWeakPtr(), ext_id));
+  menu.Show();
+}
+
 base::ListValue VelvyBrowserHost::BuildExtensionsList() const {
   base::ListValue list;
   Profile* profile = browser_view_->GetProfile();
   if (!profile || is_private_window_) return list;
   auto* registry = extensions::ExtensionRegistry::Get(profile);
   if (!registry) return list;
+  auto* action_mgr = extensions::ExtensionActionManager::Get(profile);
+
+  content::WebContents* wc = GetFocusedTabWebContents();
+  if (!wc) wc = GetActiveTabWebContents();
+  const int tab_id =
+      wc ? sessions::SessionTabHelper::IdForTab(wc).id()
+         : extensions::ExtensionAction::kDefaultTabId;
 
   auto append_set = [&](const extensions::ExtensionSet& set, bool enabled) {
     for (const auto& ext : set) {
@@ -6679,6 +7275,10 @@ base::ListValue VelvyBrowserHost::BuildExtensionsList() const {
               extensions::mojom::ManifestLocation::kExternalComponent) {
         continue;
       }
+      extensions::ExtensionAction* ext_action =
+          (enabled && action_mgr) ? action_mgr->GetExtensionAction(*ext)
+                                  : nullptr;
+
       base::DictValue d;
       d.Set("id", ext->id());
       d.Set("name", ext->name());
@@ -6693,6 +7293,37 @@ base::ListValue VelvyBrowserHost::BuildExtensionsList() const {
       d.Set("enabled", enabled);
       GURL opt = extensions::OptionsPageInfo::GetOptionsPage(ext.get());
       if (opt.is_valid()) d.Set("optionsUrl", opt.spec());
+
+      const std::string icon_url =
+          ResolveExtensionIconDataUrl(ext.get(), ext_action, tab_id);
+      if (!icon_url.empty()) d.Set("iconDataUrl", icon_url);
+
+      const bool has_action = ext_action != nullptr;
+      const bool has_popup =
+          ext_action &&
+          (ext_action->HasPopup(tab_id) ||
+           ext_action->HasPopup(extensions::ExtensionAction::kDefaultTabId));
+      d.Set("hasAction", has_action);
+      d.Set("hasPopup", has_popup);
+      d.Set("pinned", IsExtensionPinned(ext->id()));
+
+      if (ext_action) {
+        std::string title = ext_action->GetTitle(tab_id);
+        if (title.empty()) title = ext->name();
+        d.Set("actionTitle", title);
+
+        std::string badge = ext_action->GetDisplayBadgeText(tab_id);
+        if (!badge.empty()) {
+          d.Set("badgeText", badge);
+        }
+        std::string bg_css =
+            SkColorToCss(ext_action->GetBadgeBackgroundColor(tab_id));
+        if (!bg_css.empty()) d.Set("badgeBackgroundColor", bg_css);
+        std::string fg_css =
+            SkColorToCss(ext_action->GetBadgeTextColor(tab_id));
+        if (!fg_css.empty()) d.Set("badgeTextColor", fg_css);
+      }
+
       list.Append(std::move(d));
     }
   };
@@ -8491,6 +9122,16 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         registrar->DisableExtension(
             ext_id, {extensions::disable_reason::DISABLE_USER_ACTION});
       } else {
+        if (const auto* disabled_ext =
+                registry->disabled_extensions().GetByID(ext_id);
+            disabled_ext &&
+            disabled_ext->location() ==
+                extensions::mojom::ManifestLocation::kUnpacked) {
+          if (PrefService* prefs = profile->GetPrefs();
+              prefs && prefs->FindPreference("extensions.ui.developer_mode")) {
+            prefs->SetBoolean("extensions.ui.developer_mode", true);
+          }
+        }
         registrar->EnableExtension(ext_id);
       }
       BroadcastAllHosts();
@@ -8527,14 +9168,126 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     reply_ok();
     return;
   }
-  if (channel == "velvy:install-extension-id" ||
-      channel == "velvy:install-unpacked-extension") {
+  if (channel == "velvy:toggle-extension-pin" && !args.empty() &&
+      args[0].is_string()) {
+    ToggleExtensionPin(args[0].GetString());
+    reply_ok();
+    return;
+  }
+  if (channel == "velvy:trigger-extension-action" && !args.empty() &&
+      args[0].is_string()) {
+    std::optional<gfx::Rect> anchor;
+    if (args.size() >= 2 && args[1].is_dict()) {
+      const auto& ad = args[1].GetDict();
+      int ax = static_cast<int>(std::round(ad.FindDouble("x").value_or(0)));
+      int ay = static_cast<int>(std::round(ad.FindDouble("y").value_or(0)));
+      int aw = static_cast<int>(std::round(ad.FindDouble("width").value_or(24)));
+      int ah = static_cast<int>(std::round(ad.FindDouble("height").value_or(24)));
+      if (aw > 0 && ah > 0) {
+        anchor = gfx::Rect(ax, ay, aw, ah);
+      }
+    }
+    const bool inspect =
+        args.size() >= 3 && args[2].is_bool() && args[2].GetBool();
+    reply_ok(base::Value(
+        TriggerExtensionAction(args[0].GetString(), anchor, inspect)));
+    return;
+  }
+  if (channel == "velvy:show-extension-menu" && !args.empty() &&
+      args[0].is_string()) {
+    ShowExtensionContextMenu(args[0].GetString());
+    reply_ok();
+    return;
+  }
+  if (channel == "velvy:install-extension-id") {
     base::DictValue res;
-    res.Set("ok", false);
-    res.Set("error",
-            "In native Chromium Velvy, click Open Chrome Web Store to install "
-            "extensions natively with one click.");
+    std::string raw =
+        (!args.empty() && args[0].is_string()) ? args[0].GetString() : "";
+    std::string ext_id = ExtractWebStoreExtensionId(raw);
+    if (ext_id.empty()) {
+      res.Set("ok", false);
+      res.Set("error",
+              "Enter a valid 32-character Chrome Web Store Extension ID or URL.");
+      reply_ok(base::Value(std::move(res)));
+      return;
+    }
+    CreateOrNavigateTab("https://chromewebstore.google.com/detail/" + ext_id,
+                        "today", "", "", "Chrome Web Store", false, false,
+                        true);
+    DismissOverlay();
+    res.Set("ok", true);
+    res.Set("id", ext_id);
+    res.Set("name", ext_id);
     reply_ok(base::Value(std::move(res)));
+    return;
+  }
+  if (channel == "velvy:install-unpacked-extension") {
+    std::string dir_str;
+    if (!args.empty() && args[0].is_string()) {
+      dir_str = args[0].GetString();
+    }
+    if (dir_str.empty()) {
+      dir_str =
+          PickDirectoryDialog("Select Unpacked Chrome Extension Folder", "");
+    }
+    if (dir_str.empty()) {
+      base::DictValue res;
+      res.Set("ok", false);
+      res.Set("error", "Cancelled.");
+      reply_ok(base::Value(std::move(res)));
+      return;
+    }
+    base::FilePath ext_dir(dir_str);
+    if (!base::PathExists(ext_dir.Append("manifest.json"))) {
+      base::DictValue res;
+      res.Set("ok", false);
+      res.Set("error",
+              "Selected folder does not contain a manifest.json file.");
+      reply_ok(base::Value(std::move(res)));
+      return;
+    }
+    Profile* profile = browser_view_->GetProfile();
+    if (!profile || is_private_window_) {
+      base::DictValue res;
+      res.Set("ok", false);
+      res.Set("error", "Extensions cannot be loaded in a Private window.");
+      reply_ok(base::Value(std::move(res)));
+      return;
+    }
+    // Enable Chromium Extensions Developer Mode so unpacked local extensions
+    // activate immediately instead of being disabled with
+    // DISABLE_UNSUPPORTED_DEVELOPER_EXTENSION.
+    if (PrefService* prefs = profile->GetPrefs();
+        prefs && prefs->FindPreference("extensions.ui.developer_mode")) {
+      prefs->SetBoolean("extensions.ui.developer_mode", true);
+    }
+    auto installer = extensions::UnpackedInstaller::Create(profile);
+    installer->set_be_noisy_on_failure(false);
+    installer->set_completion_callback(base::BindOnce(
+        [](base::WeakPtr<VelvyBrowserHost> weak_self,
+           VelvyWebUIHandler* ui_handler, int cid,
+           const extensions::Extension* ext, const base::FilePath&,
+           const std::u16string& err_u16) {
+          if (!weak_self) return;
+          base::DictValue res;
+          if (ext) {
+            res.Set("ok", true);
+            res.Set("id", ext->id());
+            res.Set("name", ext->name());
+            weak_self->extension_icon_cache_.erase(ext->id());
+            BroadcastAllHosts();
+          } else {
+            res.Set("ok", false);
+            std::string err = base::UTF16ToUTF8(err_u16);
+            res.Set("error",
+                    err.empty() ? "Failed to load unpacked extension." : err);
+          }
+          if (weak_self->ui_handlers_.count(ui_handler)) {
+            ui_handler->ResolveCall(cid, true, base::Value(std::move(res)));
+          }
+        },
+        weak_factory_.GetWeakPtr(), handler, call_id));
+    installer->Load(ext_dir);
     return;
   }
 

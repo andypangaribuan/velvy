@@ -176,29 +176,12 @@ html[data-theme="light"] [class*="shadow-[0_16px_48px"] {
   background: var(--velvy-scroll-thumb-hover);
 }
 
-/* Chrome Extension <browser-action-list> styling */
-browser-action-list {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  min-height: 22px;
+/* Hidden scrollbar for horizontal sidebar extension action strip */
+.velvy-no-scrollbar {
+  scrollbar-width: none;
 }
-
-browser-action-list::part(action) {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  background-color: transparent;
-  transition: background-color 120ms ease;
-}
-
-browser-action-list::part(action):hover {
-  background-color: var(--velvy-action-hover);
-}
-
-browser-action-list::part(badge) {
-  font-size: 9px;
-  border-radius: 4px;
+.velvy-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* macOS-inspired horizontal range slider */

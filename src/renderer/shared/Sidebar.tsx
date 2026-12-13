@@ -1060,7 +1060,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
   // Docked sidebar stays collapsed during floating Hover-to-Peek so the webpage never resizes
   const dockedCollapsed = snapshot.config.sidebarCollapsed;
-  const isSidebarVisible = isPeek ? true : !dockedCollapsed;
   const peekBounds = isPeek
     ? computePeekSidebarBounds(
         window.innerWidth,
@@ -1422,7 +1421,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </button>
                   </div>
 
-                  {/* Chrome Extensions <browser-action-list> + Bookmarks + Extensions (Normal windows) */}
+                  {/* Chrome Extension Actions + Bookmarks + Extensions (Normal windows) */}
                   {isPrivateWindow ? (
                     <span
                       title="Private Window — cookies, cache & history are cleared when closed"
@@ -1433,18 +1432,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </span>
                   ) : (
                     <div className="flex items-center gap-1 min-w-0">
-                      {isSidebarVisible && (
-                        <browser-action-list
-                          key={snapshot.activePartition}
-                          partition={snapshot.activePartition}
-                          tab={
-                            snapshot.activeWebContentsId
-                              ? String(snapshot.activeWebContentsId)
-                              : undefined
-                          }
-                          alignment="bottom left"
-                        />
-                      )}
+                      {(() => {
+                        const pinnedActions = snapshot.extensions.filter(
+                          (ext) => ext.enabled && ext.hasAction && ext.pinned !== false
+                        );
+                        if (pinnedActions.length === 0) return null;
+                        return (
+                          <div className="flex items-center gap-0.5 overflow-x-auto velvy-no-scrollbar min-w-0 pr-0.5">
+                            {pinnedActions.map((ext) => (
+                              <button
+                                key={ext.id}
+                                type="button"
+                                data-velvy-ext-action={ext.id}
+                                onClick={(e) => {
+                                  const r = e.currentTarget.getBoundingClientRect();
+                                  void window.velvy.triggerExtensionAction(ext.id, {
+                                    x: Math.round(r.left),
+                                    y: Math.round(r.top),
+                                    width: Math.round(r.width),
+                                    height: Math.round(r.height)
+                                  });
+                                }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void window.velvy.showExtensionMenu(ext.id);
+                                }}
+                                title={`${ext.actionTitle || ext.name} (Right-click for options)`}
+                                className="relative w-6 h-6 rounded-md flex items-center justify-center hover:bg-white/10 text-white/75 hover:text-white transition-colors shrink-0"
+                              >
+                                {ext.iconDataUrl ? (
+                                  <img
+                                    src={ext.iconDataUrl}
+                                    alt={ext.name}
+                                    className="w-4 h-4 object-contain rounded-[3px]"
+                                  />
+                                ) : (
+                                  <Puzzle className="w-3.5 h-3.5" />
+                                )}
+                                {ext.badgeText && (
+                                  <span
+                                    style={{
+                                      backgroundColor: ext.badgeBackgroundColor || '#4f46e5',
+                                      color: ext.badgeTextColor || '#ffffff'
+                                    }}
+                                    className="pointer-events-none absolute -bottom-0.5 -right-0.5 min-w-[13px] max-w-[22px] px-[3px] py-[0.5px] rounded-[4px] text-[8px] font-bold leading-tight text-center truncate shadow-sm"
+                                  >
+                                    {ext.badgeText}
+                                  </span>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
                       <button
                         onClick={() => {
                           setBookmarkTransferMsg(null);

@@ -161,8 +161,11 @@ export const IPC = {
   INSTALL_EXTENSION_ID: 'velvy:install-extension-id',
   INSTALL_UNPACKED_EXTENSION: 'velvy:install-unpacked-extension',
   TOGGLE_EXTENSION: 'velvy:toggle-extension',
+  TOGGLE_EXTENSION_PIN: 'velvy:toggle-extension-pin',
   UNINSTALL_EXTENSION: 'velvy:uninstall-extension',
   OPEN_EXTENSION_OPTIONS: 'velvy:open-extension-options',
+  TRIGGER_EXTENSION_ACTION: 'velvy:trigger-extension-action',
+  SHOW_EXTENSION_MENU: 'velvy:show-extension-menu',
   UPDATE_EXTENSIONS: 'velvy:update-extensions',
   OPEN_WEB_STORE: 'velvy:open-web-store',
 

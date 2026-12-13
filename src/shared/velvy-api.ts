@@ -8,6 +8,7 @@ import type {
   BookmarksTransferResult,
   BrowserSnapshot,
   CreateSpaceInput,
+  ExtensionActionAnchor,
   HistoryClearRange,
   HistoryQueryResult,
   OverlayState,
@@ -273,15 +274,22 @@ export interface VelvyApi {
   installExtensionId: (
     input: string
   ) => Promise<{ ok: boolean; name?: string; id?: string; error?: string }>;
-  installUnpackedExtension: () => Promise<{
+  installUnpackedExtension: (dirPath?: string) => Promise<{
     ok: boolean;
     name?: string;
     id?: string;
     error?: string;
   }>;
   toggleExtension: (id: string) => Promise<void>;
+  toggleExtensionPin: (id: string) => Promise<void>;
   uninstallExtension: (id: string) => Promise<void>;
   openExtensionOptions: (id: string) => Promise<void>;
+  triggerExtensionAction: (
+    id: string,
+    anchor?: ExtensionActionAnchor,
+    inspect?: boolean
+  ) => Promise<{ ok: boolean; action?: string; error?: string }>;
+  showExtensionMenu: (id: string) => Promise<void>;
   updateExtensions: () => Promise<void>;
   openWebStore: () => Promise<void>;
 

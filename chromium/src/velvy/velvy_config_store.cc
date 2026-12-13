@@ -182,6 +182,7 @@ base::DictValue VelvyConfigStore::BuildDefaultConfig() {
   cfg.Set("pageModifications", base::ListValue());
   cfg.Set("unpackedExtensions", base::ListValue());
   cfg.Set("disabledExtensionIds", base::ListValue());
+  cfg.Set("unpinnedExtensionIds", base::ListValue());
   cfg.Set("recentUrls", base::ListValue());
   return cfg;
 }

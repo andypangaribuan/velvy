@@ -7,19 +7,4 @@ declare global {
   }
 }
 
-declare module 'react' {
-  namespace JSX {
-    interface IntrinsicElements {
-      'browser-action-list': React.DetailedHTMLProps<
-        React.HTMLAttributes<HTMLElement> & {
-          partition?: string;
-          tab?: string;
-          alignment?: string;
-        },
-        HTMLElement
-      >;
-    }
-  }
-}
-
 export {};

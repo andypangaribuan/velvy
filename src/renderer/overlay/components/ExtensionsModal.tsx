@@ -3,6 +3,8 @@ import {
   ExternalLink,
   FolderOpen,
   Loader2,
+  Pin,
+  PinOff,
   Plus,
   Puzzle,
   RefreshCw,
@@ -36,7 +38,7 @@ export const ExtensionsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snaps
       if (!mountedRef.current) return;
       if (res.ok) {
         setInput('');
-        setStatus({ kind: 'ok', text: `Installed "${res.name || res.id}" across your Spaces.` });
+        setStatus({ kind: 'ok', text: `Opened Chrome Web Store page for "${res.id}".` });
       } else {
         setStatus({ kind: 'err', text: res.error || 'Failed to install extension.' });
       }
@@ -60,7 +62,7 @@ export const ExtensionsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snaps
       if (!mountedRef.current) return;
       if (res.ok) {
         setStatus({ kind: 'ok', text: `Loaded unpacked extension "${res.name || res.id}".` });
-      } else if (res.error && res.error !== 'Cancelled') {
+      } else if (res.error && res.error !== 'Cancelled' && res.error !== 'Cancelled.') {
         setStatus({ kind: 'err', text: res.error });
       }
     } catch (err) {
@@ -110,7 +112,7 @@ export const ExtensionsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snaps
             <div>
               <h2 className="text-sm font-semibold text-white">Chrome Extensions</h2>
               <p className="text-[11px] text-white/45">
-                Stored in <code className="text-white/65">{snapshot.extensionsDir}</code>
+                Pinned icons appear in your sidebar toolbar · click any icon or Open below
               </p>
             </div>
           </div>
@@ -228,6 +230,34 @@ export const ExtensionsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snaps
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {ext.enabled && ext.hasAction && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void window.velvy.triggerExtensionAction(ext.id)}
+                        title={`Open ${ext.actionTitle || ext.name}`}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-medium border bg-indigo-500/20 border-indigo-400/35 text-indigo-200 hover:bg-indigo-500/30 transition-colors"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void window.velvy.toggleExtensionPin(ext.id)}
+                        title={ext.pinned === false ? 'Pin to Sidebar' : 'Unpin from Sidebar'}
+                        className={`p-1.5 rounded-lg transition-colors ${
+                          ext.pinned === false
+                            ? 'hover:bg-white/10 text-white/40 hover:text-white'
+                            : 'bg-white/8 hover:bg-white/14 text-indigo-300'
+                        }`}
+                      >
+                        {ext.pinned === false ? (
+                          <PinOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Pin className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </>
+                  )}
                   {ext.optionsUrl && ext.enabled && (
                     <button
                       onClick={() => void window.velvy.openExtensionOptions(ext.id)}

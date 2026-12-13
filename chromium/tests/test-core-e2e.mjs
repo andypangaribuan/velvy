@@ -840,6 +840,180 @@ try {
     `ver=${localReady?.available?.version}, status=${localReady?.status}->${afterCancel?.status}`
   );
 
+  // 18c. Native Chrome Extension Toolbar Icon, Live Badge, Pin/Unpin & ExtensionPopup
+  const extDir = path.join(env.tmpRoot, 'velvy-test-ext');
+  fs.mkdirSync(extDir, { recursive: true });
+  // Minimal valid 1x1 PNG icon
+  fs.writeFileSync(
+    path.join(extDir, 'icon.png'),
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64'
+    )
+  );
+  fs.writeFileSync(
+    path.join(extDir, 'manifest.json'),
+    JSON.stringify(
+      {
+        manifest_version: 3,
+        name: 'Velvy Ext Test',
+        version: '1.2.3',
+        description: 'Automated test extension for Velvy sidebar toolbar & native popup',
+        permissions: ['activeTab', 'tabs'],
+        background: { service_worker: 'bg.js' },
+        icons: { '48': 'icon.png' },
+        action: {
+          default_title: 'Velvy Ext Action',
+          default_icon: { '48': 'icon.png' },
+          default_popup: 'popup.html'
+        }
+      },
+      null,
+      2
+    )
+  );
+  fs.writeFileSync(
+    path.join(extDir, 'bg.js'),
+    `
+      const applyBadge = () => {
+        chrome.action.setBadgeText({ text: '2' });
+        chrome.action.setBadgeBackgroundColor({ color: '#175ddc' });
+      };
+      chrome.runtime.onInstalled.addListener(applyBadge);
+      chrome.runtime.onStartup.addListener(applyBadge);
+      applyBadge();
+    `
+  );
+  fs.writeFileSync(
+    path.join(extDir, 'popup.html'),
+    `<!doctype html><html><body style="width:260px;height:140px;margin:0;padding:12px;font-family:sans-serif">
+      <div id="ext-heading">Velvy Ext Popup Ready</div>
+      <div id="ext-tab-url">loading</div>
+      <script src="popup.js"></script>
+    </body></html>`
+  );
+  fs.writeFileSync(
+    path.join(extDir, 'popup.js'),
+    `
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const el = document.getElementById('ext-tab-url');
+        if (el) el.textContent = (tabs && tabs[0] && tabs[0].url) ? tabs[0].url : 'none';
+      });
+    `
+  );
+
+  const extInstall = await shell.eval(
+    `window.velvy.installUnpackedExtension(${JSON.stringify(extDir)})`,
+    false,
+    10000
+  );
+  const extId = extInstall?.id || '';
+  let extInfo = null;
+  for (let i = 0; i < 40; i++) {
+    await sleep(150);
+    const s = await shell.eval('window.velvy.getSnapshot()');
+    const found = (s.extensions || []).find((x) => x.id === extId);
+    if (found && found.badgeText === '2' && found.iconDataUrl) {
+      extInfo = found;
+      break;
+    }
+    extInfo = found || extInfo;
+  }
+
+  const sidebarBtnState = await shell.eval(`(() => {
+    const btn = document.querySelector('[data-velvy-ext-action="${extId}"]');
+    if (!btn) return null;
+    const img = btn.querySelector('img');
+    return {
+      hasImg: Boolean(img && img.getAttribute('src')?.startsWith('data:image/png;base64,')),
+      badge: btn.innerText.trim(),
+      title: btn.getAttribute('title') || ''
+    };
+  })()`);
+
+  // Click sidebar extension icon to launch native Chromium ExtensionPopup
+  await shell.eval(`(() => {
+    const btn = document.querySelector('[data-velvy-ext-action="${extId}"]');
+    if (btn) btn.click();
+  })()`);
+
+  let popupTarget = null;
+  for (let i = 0; i < 40; i++) {
+    await sleep(150);
+    const list = await fetchTargets(CDP_PORT);
+    popupTarget = list.find((t) => t.url === `chrome-extension://${extId}/popup.html`);
+    if (popupTarget) break;
+  }
+
+  let popupState = null;
+  if (popupTarget) {
+    const popupCdp = new CdpClient(popupTarget.webSocketDebuggerUrl);
+    try {
+      await popupCdp.connect();
+      for (let i = 0; i < 25; i++) {
+        popupState = await popupCdp.eval(`({
+          heading: document.getElementById('ext-heading')?.textContent || '',
+          tabUrl: document.getElementById('ext-tab-url')?.textContent || ''
+        })`);
+        if (popupState?.tabUrl && popupState.tabUrl !== 'loading') break;
+        await sleep(100);
+      }
+    } finally {
+      popupCdp.close();
+    }
+  }
+
+  // Toggle popup closed via second action trigger
+  const closeRes = await shell.eval(`window.velvy.triggerExtensionAction(${JSON.stringify(extId)})`);
+  let popupClosed = false;
+  for (let i = 0; i < 20; i++) {
+    await sleep(100);
+    const list = await fetchTargets(CDP_PORT);
+    if (!list.some((t) => t.url === `chrome-extension://${extId}/popup.html`)) {
+      popupClosed = true;
+      break;
+    }
+  }
+
+  // Test Pin / Unpin sidebar toggle + Uninstall cleanup
+  await shell.eval(`window.velvy.toggleExtensionPin(${JSON.stringify(extId)})`);
+  await sleep(250);
+  const hiddenAfterUnpin = await shell.eval(
+    `!document.querySelector('[data-velvy-ext-action="${extId}"]')`
+  );
+  await shell.eval(`window.velvy.toggleExtensionPin(${JSON.stringify(extId)})`);
+  await sleep(250);
+  const shownAfterRepin = await shell.eval(
+    `Boolean(document.querySelector('[data-velvy-ext-action="${extId}"]'))`
+  );
+  await shell.eval(`window.velvy.uninstallExtension(${JSON.stringify(extId)})`);
+  await sleep(250);
+  const removedAfterUninstall = await shell.eval(
+    `window.velvy.getSnapshot().then((s) => !(s.extensions || []).some((x) => x.id === ${JSON.stringify(extId)}))`
+  );
+
+  record(
+    '18c. Native Chrome Extension sidebar icon, live badge, Pin/Unpin & ExtensionPopup',
+    Boolean(
+      extInstall?.ok &&
+        extInfo?.hasAction &&
+        extInfo?.hasPopup &&
+        extInfo?.badgeText === '2' &&
+        extInfo?.badgeBackgroundColor === '#175ddc' &&
+        sidebarBtnState?.hasImg &&
+        sidebarBtnState?.badge === '2' &&
+        popupState?.heading === 'Velvy Ext Popup Ready' &&
+        popupState?.tabUrl?.startsWith('http') &&
+        closeRes?.ok &&
+        closeRes?.action === 'closed' &&
+        popupClosed &&
+        hiddenAfterUnpin &&
+        shownAfterRepin &&
+        removedAfterUninstall
+    ),
+    `ext=${extId.slice(0, 8)}, badge=${extInfo?.badgeText}, popupTab=${popupState?.tabUrl || 'none'}, closed=${popupClosed}, pin=${hiddenAfterUnpin}/${shownAfterRepin}`
+  );
+
   // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
   loginCdp.close();
   shell.close();

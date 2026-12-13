@@ -386,6 +386,7 @@ export interface VelvyConfig {
   pageModifications: PageModificationRule[];
   unpackedExtensions: UnpackedExtensionEntry[];
   disabledExtensionIds: string[];
+  unpinnedExtensionIds?: string[];
   recentUrls: RecentUrlEntry[];
   sessionRestore?: PersistedSessionState;
   windowBounds?: {
@@ -454,6 +455,13 @@ export interface DownloadItemInfo {
   startedAt: number;
 }
 
+export interface ExtensionActionAnchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface InstalledExtensionInfo {
   id: string;
   name: string;
@@ -464,6 +472,13 @@ export interface InstalledExtensionInfo {
   enabled: boolean;
   optionsUrl?: string;
   iconDataUrl?: string;
+  hasAction?: boolean;
+  hasPopup?: boolean;
+  actionTitle?: string;
+  badgeText?: string;
+  badgeBackgroundColor?: string;
+  badgeTextColor?: string;
+  pinned?: boolean;
 }
 
 export interface TabSwitcherEntry {

@@ -14,6 +14,7 @@ import type {
   BookmarksTransferResult,
   BrowserSnapshot,
   CreateSpaceInput,
+  ExtensionActionAnchor,
   HistoryClearRange,
   HistoryQueryResult,
   OverlayState,
@@ -387,18 +388,34 @@ export const chromiumVelvyApi: VelvyApi = {
       IPC.INSTALL_EXTENSION_ID,
       input
     ),
-  installUnpackedExtension: (): Promise<{
+  installUnpackedExtension: (
+    dirPath?: string
+  ): Promise<{
     ok: boolean;
     name?: string;
     id?: string;
     error?: string;
   }> =>
     invokeNative<{ ok: boolean; name?: string; id?: string; error?: string }>(
-      IPC.INSTALL_UNPACKED_EXTENSION
+      IPC.INSTALL_UNPACKED_EXTENSION,
+      dirPath
     ),
   toggleExtension: (id: string): Promise<void> => invokeNative(IPC.TOGGLE_EXTENSION, id),
+  toggleExtensionPin: (id: string): Promise<void> => invokeNative(IPC.TOGGLE_EXTENSION_PIN, id),
   uninstallExtension: (id: string): Promise<void> => invokeNative(IPC.UNINSTALL_EXTENSION, id),
   openExtensionOptions: (id: string): Promise<void> => invokeNative(IPC.OPEN_EXTENSION_OPTIONS, id),
+  triggerExtensionAction: (
+    id: string,
+    anchor?: ExtensionActionAnchor,
+    inspect?: boolean
+  ): Promise<{ ok: boolean; action?: string; error?: string }> =>
+    invokeNative<{ ok: boolean; action?: string; error?: string }>(
+      IPC.TRIGGER_EXTENSION_ACTION,
+      id,
+      anchor,
+      inspect
+    ),
+  showExtensionMenu: (id: string): Promise<void> => invokeNative(IPC.SHOW_EXTENSION_MENU, id),
   updateExtensions: (): Promise<void> => invokeNative(IPC.UPDATE_EXTENSIONS),
   openWebStore: (): Promise<void> => invokeNative(IPC.OPEN_WEB_STORE),
 

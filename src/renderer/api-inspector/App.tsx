@@ -28,7 +28,7 @@ import type {
 import { useSnapshot } from '../shared/useSnapshot';
 
 type KindFilter = 'all' | ApiEntryKind;
-type DetailTab = 'response' | 'messages' | 'payload' | 'headers';
+type DetailTab = 'request' | 'response' | 'data';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -195,7 +195,7 @@ export const ApiInspectorApp: React.FC = () => {
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<DetailTab>('response');
+  const [detailTab, setDetailTab] = useState<DetailTab>('data');
   const [prettyPrint, setPrettyPrint] = useState(true);
   const [msgQuery, setMsgQuery] = useState('');
   const [expandedMsgId, setExpandedMsgId] = useState<string | null>(null);
@@ -204,8 +204,28 @@ export const ApiInspectorApp: React.FC = () => {
 
   const [bodyResult, setBodyResult] = useState<ApiInspectorResponseBody | null>(null);
   const [bodyLoading, setBodyLoading] = useState(false);
+  const [listSplitRatioV, setListSplitRatioV] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('velvy.apiInspector.splitV'));
+      if (Number.isFinite(v) && v >= 0.14 && v <= 0.82) return v;
+    } catch {
+      // ignore storage errors
+    }
+    return 0.38;
+  });
+  const [listSplitRatioH, setListSplitRatioH] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('velvy.apiInspector.splitH'));
+      if (Number.isFinite(v) && v >= 0.18 && v <= 0.78) return v;
+    } catch {
+      // ignore storage errors
+    }
+    return 0.42;
+  });
+  const [draggingListSplit, setDraggingListSplit] = useState(false);
   const bodyCacheRef = useRef<Map<string, ApiInspectorResponseBody>>(new Map());
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
   const resizeRafRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -276,20 +296,15 @@ export const ApiInspectorApp: React.FC = () => {
     setSelectedId(entry.id);
     setExpandedMsgId(null);
     setMsgQuery('');
-    if (entry.kind === 'websocket' || entry.kind === 'sse') {
-      setDetailTab('messages');
-    } else {
-      setDetailTab('response');
-    }
+    // Preserve active detailTab ('request' | 'response' | 'data') across API item switches.
   }, []);
 
   // Lazy-load response body for HTTP entries (and fetch-based SSE streams without EventSource events)
   const needsBodyFetch =
     selectedEntry !== null &&
-    ((selectedEntry.kind === 'http' && detailTab === 'response') ||
-      (selectedEntry.kind === 'sse' &&
-        selectedEntry.messages.length === 0 &&
-        (detailTab === 'messages' || detailTab === 'response')));
+    detailTab === 'data' &&
+    (selectedEntry.kind === 'http' ||
+      (selectedEntry.kind === 'sse' && selectedEntry.messages.length === 0));
 
   useEffect(() => {
     if (!needsBodyFetch || !selectedEntry) return;
@@ -306,6 +321,7 @@ export const ApiInspectorApp: React.FC = () => {
       return;
     }
     let active = true;
+    setBodyResult(null);
     setBodyLoading(true);
     void window.velvy.getApiInspectorResponseBody(selectedEntry.id).then((res) => {
       if (!active) return;
@@ -355,7 +371,11 @@ export const ApiInspectorApp: React.FC = () => {
       if (!state || state.dockSide === 'detached') return;
       e.preventDefault();
       const target = e.currentTarget;
-      target.setPointerCapture(e.pointerId);
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture is unavailable
+      }
       const dockSide = state.dockSide;
       const startRatio = state.sizeRatio;
       const startX = e.screenX;
@@ -379,14 +399,14 @@ export const ApiInspectorApp: React.FC = () => {
       };
 
       const onUp = () => {
-        target.removeEventListener('pointermove', onMove);
-        target.removeEventListener('pointerup', onUp);
-        target.removeEventListener('pointercancel', onUp);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
       };
 
-      target.addEventListener('pointermove', onMove);
-      target.addEventListener('pointerup', onUp);
-      target.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
     },
     [state]
   );
@@ -395,6 +415,89 @@ export const ApiInspectorApp: React.FC = () => {
   const lastDockedSide = state?.lastDockedSide ?? 'right';
   const isDetached = dockSide === 'detached';
   const isWideLayout = isDetached || dockSide === 'bottom' || containerWidth >= 760;
+
+  // Smooth internal split-pane drag between API Request List and Detail Inspector
+  const startListSplitResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const ws = workspaceRef.current;
+      if (!ws) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = e.currentTarget;
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture is unavailable
+      }
+      setDraggingListSplit(true);
+      const horizontal = isWideLayout;
+
+      const applyFromEvent = (ev: PointerEvent) => {
+        const rect = ws.getBoundingClientRect();
+        if (horizontal) {
+          if (rect.width <= 0) return;
+          const minListPx = Math.min(180, rect.width * 0.25);
+          const minDetailPx = Math.min(240, rect.width * 0.3);
+          const clampedPx = Math.max(
+            minListPx,
+            Math.min(rect.width - minDetailPx, ev.clientX - rect.left)
+          );
+          const ratio = Math.max(0.18, Math.min(0.78, clampedPx / rect.width));
+          setListSplitRatioH(ratio);
+          try {
+            localStorage.setItem('velvy.apiInspector.splitH', ratio.toFixed(4));
+          } catch {
+            // ignore
+          }
+        } else {
+          if (rect.height <= 0) return;
+          const minListPx = Math.min(92, rect.height * 0.2);
+          const minDetailPx = Math.min(140, rect.height * 0.25);
+          const clampedPx = Math.max(
+            minListPx,
+            Math.min(rect.height - minDetailPx, ev.clientY - rect.top)
+          );
+          const ratio = Math.max(0.14, Math.min(0.82, clampedPx / rect.height));
+          setListSplitRatioV(ratio);
+          try {
+            localStorage.setItem('velvy.apiInspector.splitV', ratio.toFixed(4));
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const onUp = () => {
+        setDraggingListSplit(false);
+        window.removeEventListener('pointermove', applyFromEvent);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+
+      window.addEventListener('pointermove', applyFromEvent);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [isWideLayout]
+  );
+
+  const resetListSplitRatio = useCallback(() => {
+    if (isWideLayout) {
+      setListSplitRatioH(0.42);
+      try {
+        localStorage.setItem('velvy.apiInspector.splitH', '0.42');
+      } catch {
+        // ignore
+      }
+    } else {
+      setListSplitRatioV(0.38);
+      try {
+        localStorage.setItem('velvy.apiInspector.splitV', '0.38');
+      } catch {
+        // ignore
+      }
+    }
+  }, [isWideLayout]);
 
   const inspectedHost = useMemo(() => {
     if (!state?.tabUrl) return state?.tabTitle || 'Active Page';
@@ -688,19 +791,28 @@ export const ApiInspectorApp: React.FC = () => {
         </div>
       </div>
 
-      {/* Main Split Workspace (Request List + Detail Inspector) */}
+      {/* Main Split Workspace (Request List + Draggable Splitter + Detail Inspector) */}
       <div
+        ref={workspaceRef}
         className={`flex min-h-0 flex-1 overflow-hidden ${
           isWideLayout ? 'flex-row' : 'flex-col'
         }`}
       >
         {/* Request / Stream List */}
         <div
+          data-api-list-pane="true"
+          style={
+            selectedEntry
+              ? isWideLayout
+                ? { width: `${(listSplitRatioH * 100).toFixed(2)}%` }
+                : { height: `${(listSplitRatioV * 100).toFixed(2)}%` }
+              : undefined
+          }
           className={`velvy-scroll overflow-y-auto ${
             selectedEntry
               ? isWideLayout
-                ? 'w-[44%] min-w-[260px] max-w-[520px] shrink-0 border-r border-white/10'
-                : 'h-[44%] min-h-[140px] shrink-0 border-b border-white/10'
+                ? 'min-w-[180px] shrink-0'
+                : 'min-h-[92px] shrink-0'
               : 'flex-1'
           }`}
         >
@@ -800,9 +912,45 @@ export const ApiInspectorApp: React.FC = () => {
           )}
         </div>
 
+        {/* Draggable Splitter between Request List & Detail Inspector */}
+        {selectedEntry && (
+          <div
+            role="separator"
+            aria-orientation={isWideLayout ? 'vertical' : 'horizontal'}
+            data-list-splitter="true"
+            onPointerDown={startListSplitResize}
+            onDoubleClick={resetListSplitRatio}
+            title="Drag to resize · Double-click to reset"
+            className={`group relative z-20 flex shrink-0 select-none items-center justify-center transition-colors ${
+              isWideLayout
+                ? 'w-2 cursor-col-resize'
+                : 'h-2 cursor-row-resize'
+            }`}
+          >
+            <div
+              className={`pointer-events-none transition-colors ${
+                isWideLayout ? 'h-full w-px' : 'h-px w-full'
+              } ${
+                draggingListSplit
+                  ? 'bg-indigo-500'
+                  : 'bg-white/10 group-hover:bg-indigo-500/70'
+              }`}
+            />
+            <div
+              className={`pointer-events-none absolute rounded-full transition-colors ${
+                isWideLayout ? 'h-8 w-1' : 'h-1 w-8'
+              } ${
+                draggingListSplit
+                  ? 'bg-indigo-400'
+                  : 'bg-white/20 group-hover:bg-indigo-400'
+              }`}
+            />
+          </div>
+        )}
+
         {/* Detail Inspector Panel */}
         {selectedEntry && selectedParts && (
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--velvy-surface-elevated)]">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--velvy-surface-elevated)]">
             {/* Selected Entry Summary Header */}
             <div className="flex shrink-0 items-start justify-between gap-2 border-b border-white/10 px-3 py-2">
               <div className="min-w-0 flex-1 space-y-1">
@@ -875,57 +1023,47 @@ export const ApiInspectorApp: React.FC = () => {
               </div>
             </div>
 
-            {/* Detail Sub-tabs */}
+            {/* Detail Sub-tabs: Request · Response · Body (or Frames/Events for WS/SSE) */}
             <div className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[var(--velvy-surface-subtle)] px-3">
               <div className="flex items-center gap-1">
-                {selectedEntry.kind === 'http' ? (
-                  <>
-                    <TabButton
-                      active={detailTab === 'response'}
-                      onClick={() => setDetailTab('response')}
-                      label="Response"
-                    />
-                    <TabButton
-                      active={detailTab === 'payload'}
-                      onClick={() => setDetailTab('payload')}
-                      label="Payload"
-                      badge={
-                        selectedParts.queryParams.length > 0 || selectedEntry.requestBody
-                          ? '•'
-                          : undefined
-                      }
-                    />
-                    <TabButton
-                      active={detailTab === 'headers'}
-                      onClick={() => setDetailTab('headers')}
-                      label="Headers"
-                    />
-                  </>
-                ) : (
-                  <>
-                    <TabButton
-                      active={detailTab === 'messages'}
-                      onClick={() => setDetailTab('messages')}
-                      label={selectedEntry.kind === 'websocket' ? 'Frames' : 'Events'}
-                      badge={String(effectiveMessages.length)}
-                    />
-                    {(selectedEntry.requestBody || selectedParts.queryParams.length > 0) && (
-                      <TabButton
-                        active={detailTab === 'payload'}
-                        onClick={() => setDetailTab('payload')}
-                        label="Payload"
-                      />
-                    )}
-                    <TabButton
-                      active={detailTab === 'headers'}
-                      onClick={() => setDetailTab('headers')}
-                      label="Headers"
-                    />
-                  </>
-                )}
+                <TabButton
+                  tabId="request"
+                  active={detailTab === 'request'}
+                  onClick={() => setDetailTab('request')}
+                  label="Request"
+                  badge={
+                    selectedParts.queryParams.length > 0 || selectedEntry.requestBody
+                      ? '•'
+                      : undefined
+                  }
+                />
+                <TabButton
+                  tabId="response"
+                  active={detailTab === 'response'}
+                  onClick={() => setDetailTab('response')}
+                  label="Response"
+                />
+                <TabButton
+                  tabId="data"
+                  active={detailTab === 'data'}
+                  onClick={() => setDetailTab('data')}
+                  label={
+                    selectedEntry.kind === 'websocket'
+                      ? 'Frames'
+                      : selectedEntry.kind === 'sse'
+                        ? 'Events'
+                        : 'Body'
+                  }
+                  badge={
+                    selectedEntry.kind === 'websocket' || selectedEntry.kind === 'sse'
+                      ? String(effectiveMessages.length)
+                      : undefined
+                  }
+                />
               </div>
 
-              {(detailTab === 'response' || detailTab === 'payload') && (
+              {((detailTab === 'data' && selectedEntry.kind === 'http') ||
+                (detailTab === 'request' && Boolean(selectedEntry.requestBody))) && (
                 <div className="flex items-center gap-1 py-1">
                   <button
                     type="button"
@@ -938,28 +1076,126 @@ export const ApiInspectorApp: React.FC = () => {
                   >
                     {prettyPrint ? 'Pretty' : 'Raw'}
                   </button>
-                  {detailTab === 'response' && formattedResponse?.text && (
-                    <button
-                      type="button"
-                      onClick={() => copyText('body', formattedResponse.text)}
-                      className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-white/60 hover:bg-white/10 hover:text-white"
-                    >
-                      {copiedKey === 'body' ? (
-                        <Check className="h-3 w-3 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      <span>Copy</span>
-                    </button>
-                  )}
+                  {detailTab === 'data' &&
+                    selectedEntry.kind === 'http' &&
+                    formattedResponse?.text && (
+                      <button
+                        type="button"
+                        onClick={() => copyText('body', formattedResponse.text)}
+                        className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-white/60 hover:bg-white/10 hover:text-white"
+                      >
+                        {copiedKey === 'body' ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>Copy</span>
+                      </button>
+                    )}
                 </div>
               )}
             </div>
 
             {/* Detail Tab Body */}
             <div className="velvy-scroll min-h-0 flex-1 overflow-y-auto p-3">
-              {/* HTTP Response */}
+              {/* Tab 1: Request (URL, Method, Type, Query Params, Payload, Request Headers) */}
+              {detailTab === 'request' && (
+                <div className="space-y-4">
+                  <HeaderSection
+                    title="Request"
+                    entries={[
+                      ['Request URL', selectedEntry.url],
+                      ['Method', selectedEntry.method],
+                      ['Type', `${selectedEntry.kind.toUpperCase()} (${selectedEntry.resourceType})`],
+                      ['Started', formatTime(selectedEntry.startedAt)]
+                    ]}
+                  />
+
+                  {selectedParts.queryParams.length > 0 && (
+                    <section className="space-y-1.5">
+                      <h4 className="text-[10.5px] font-semibold uppercase tracking-wider text-white/45">
+                        Query Parameters ({selectedParts.queryParams.length})
+                      </h4>
+                      <div className="divide-y divide-white/[0.06] rounded-lg border border-white/10 bg-[var(--velvy-input)]">
+                        {selectedParts.queryParams.map(([k, v], i) => (
+                          <div
+                            key={`${k}-${i}`}
+                            className="flex gap-2 px-2.5 py-1.5 font-mono text-[11px]"
+                          >
+                            <span className="shrink-0 font-medium text-indigo-300">{k}</span>
+                            <span className="select-text break-all text-white/85">{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
+                  {formattedPayload && (
+                    <section className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-[10.5px] font-semibold uppercase tracking-wider text-white/45">
+                          Payload
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => copyText('reqBody', formattedPayload.text)}
+                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-white/60 hover:bg-white/10 hover:text-white"
+                        >
+                          {copiedKey === 'reqBody' ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>Copy</span>
+                        </button>
+                      </div>
+                      <pre className="select-text whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-[var(--velvy-input)] p-3 font-mono text-[11px] leading-relaxed text-white/90">
+                        {formattedPayload.text}
+                      </pre>
+                    </section>
+                  )}
+
+                  <HeaderSection
+                    title={`Request Headers (${Object.keys(selectedEntry.requestHeaders).length})`}
+                    entries={Object.entries(selectedEntry.requestHeaders).sort(([a], [b]) =>
+                      a.localeCompare(b)
+                    )}
+                  />
+                </div>
+              )}
+
+              {/* Tab 2: Response (Status, Content Type, Timing, Size, Response Headers — no body) */}
               {detailTab === 'response' && (
+                <div className="space-y-4">
+                  <HeaderSection
+                    title="Response"
+                    entries={[
+                      [
+                        'Status',
+                        selectedEntry.status !== null
+                          ? `${selectedEntry.status} ${selectedEntry.statusText}`.trim()
+                          : selectedEntry.errorText || selectedEntry.state
+                      ],
+                      ['Content Type', selectedEntry.mimeType || '—'],
+                      ['Type', `${selectedEntry.kind.toUpperCase()} (${selectedEntry.resourceType})`],
+                      ['Duration', formatDuration(selectedEntry.durationMs)],
+                      ['Transfer Size', formatBytes(selectedEntry.encodedDataLength)],
+                      ...(selectedEntry.errorText
+                        ? ([['Error', selectedEntry.errorText]] as Array<[string, string]>)
+                        : [])
+                    ]}
+                  />
+                  <HeaderSection
+                    title={`Response Headers (${Object.keys(selectedEntry.responseHeaders).length})`}
+                    entries={Object.entries(selectedEntry.responseHeaders).sort(([a], [b]) =>
+                      a.localeCompare(b)
+                    )}
+                  />
+                </div>
+              )}
+
+              {/* Tab 3: Body (HTTP response data) / Frames (WebSocket) / Events (SSE) */}
+              {detailTab === 'data' && selectedEntry.kind === 'http' && (
                 <div>
                   {selectedEntry.state === 'pending' ? (
                     <p className="text-white/45">Waiting for response…</p>
@@ -981,8 +1217,7 @@ export const ApiInspectorApp: React.FC = () => {
                 </div>
               )}
 
-              {/* WebSocket / SSE Messages */}
-              {detailTab === 'messages' && (
+              {detailTab === 'data' && selectedEntry.kind !== 'http' && (
                 <div className="space-y-2">
                   <div className="relative">
                     <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-white/40" />
@@ -1084,93 +1319,6 @@ export const ApiInspectorApp: React.FC = () => {
                   )}
                 </div>
               )}
-
-              {/* Request Payload & Query Params */}
-              {detailTab === 'payload' && (
-                <div className="space-y-4">
-                  {selectedParts.queryParams.length > 0 && (
-                    <section className="space-y-1.5">
-                      <h4 className="text-[10.5px] font-semibold uppercase tracking-wider text-white/45">
-                        Query Parameters ({selectedParts.queryParams.length})
-                      </h4>
-                      <div className="divide-y divide-white/[0.06] rounded-lg border border-white/10 bg-[var(--velvy-input)]">
-                        {selectedParts.queryParams.map(([k, v], i) => (
-                          <div
-                            key={`${k}-${i}`}
-                            className="flex gap-2 px-2.5 py-1.5 font-mono text-[11px]"
-                          >
-                            <span className="shrink-0 font-medium text-indigo-300">{k}</span>
-                            <span className="select-text break-all text-white/85">{v}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {formattedPayload ? (
-                    <section className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-[10.5px] font-semibold uppercase tracking-wider text-white/45">
-                          Request Body
-                        </h4>
-                        <button
-                          type="button"
-                          onClick={() => copyText('reqBody', formattedPayload.text)}
-                          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-white/60 hover:bg-white/10 hover:text-white"
-                        >
-                          {copiedKey === 'reqBody' ? (
-                            <Check className="h-3 w-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          <span>Copy</span>
-                        </button>
-                      </div>
-                      <pre className="select-text whitespace-pre-wrap break-words rounded-lg border border-white/10 bg-[var(--velvy-input)] p-3 font-mono text-[11px] leading-relaxed text-white/90">
-                        {formattedPayload.text}
-                      </pre>
-                    </section>
-                  ) : (
-                    selectedParts.queryParams.length === 0 && (
-                      <p className="text-white/45">No query parameters or request body.</p>
-                    )
-                  )}
-                </div>
-              )}
-
-              {/* Headers */}
-              {detailTab === 'headers' && (
-                <div className="space-y-4">
-                  <HeaderSection
-                    title="General"
-                    entries={[
-                      ['Request URL', selectedEntry.url],
-                      ['Request Method', selectedEntry.method],
-                      [
-                        'Status',
-                        selectedEntry.status !== null
-                          ? `${selectedEntry.status} ${selectedEntry.statusText}`.trim()
-                          : selectedEntry.errorText || selectedEntry.state
-                      ],
-                      ['Type', `${selectedEntry.kind.toUpperCase()} (${selectedEntry.resourceType})`],
-                      ['MIME Type', selectedEntry.mimeType || '—'],
-                      ['Started', formatTime(selectedEntry.startedAt)]
-                    ]}
-                  />
-                  <HeaderSection
-                    title={`Response Headers (${Object.keys(selectedEntry.responseHeaders).length})`}
-                    entries={Object.entries(selectedEntry.responseHeaders).sort(([a], [b]) =>
-                      a.localeCompare(b)
-                    )}
-                  />
-                  <HeaderSection
-                    title={`Request Headers (${Object.keys(selectedEntry.requestHeaders).length})`}
-                    entries={Object.entries(selectedEntry.requestHeaders).sort(([a], [b]) =>
-                      a.localeCompare(b)
-                    )}
-                  />
-                </div>
-              )}
             </div>
           </div>
         )}
@@ -1180,13 +1328,16 @@ export const ApiInspectorApp: React.FC = () => {
 };
 
 const TabButton: React.FC<{
+  tabId: DetailTab;
   active: boolean;
   label: string;
   badge?: string;
   onClick: () => void;
-}> = ({ active, label, badge, onClick }) => (
+}> = ({ tabId, active, label, badge, onClick }) => (
   <button
     type="button"
+    data-detail-tab={tabId}
+    data-active={active ? 'true' : 'false'}
     onClick={onClick}
     className={`relative flex items-center gap-1 px-2 py-2 text-[11.5px] font-medium transition-colors ${
       active ? 'text-white' : 'text-white/50 hover:text-white/80'

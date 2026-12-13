@@ -1190,6 +1190,91 @@ try {
       sseEntry.messages.some((m) => m.eventName === 'update' && m.data.includes('hello-sse'))
   );
 
+  // Verify 3-tab structure (Request / Response / Body|Frames|Events) & sticky active tab across item switches
+  let stickyTabsOk = false;
+  if (httpEntry && wsEntry && sseEntry) {
+    await apiInspCdp.eval(`document.querySelector('[data-api-entry-id=${JSON.stringify(httpEntry.id)}]').click()`);
+    await sleep(150);
+    const httpTabLabels = await apiInspCdp.eval(
+      `Array.from(document.querySelectorAll('[data-detail-tab]')).map((el) => el.getAttribute('data-detail-tab') + ':' + el.textContent.trim())`
+    );
+    // Switch to 'request' tab on HTTP item, then click WS item -> must stay on 'request'!
+    await apiInspCdp.eval(`document.querySelector('[data-detail-tab="request"]').click()`);
+    await sleep(100);
+    await apiInspCdp.eval(`document.querySelector('[data-api-entry-id=${JSON.stringify(wsEntry.id)}]').click()`);
+    await sleep(120);
+    const activeAfterSwitch1 = await apiInspCdp.eval(
+      `document.querySelector('[data-detail-tab][data-active="true"]')?.getAttribute('data-detail-tab')`
+    );
+    // Switch to 'response' tab on WS item, then click SSE item -> must stay on 'response'!
+    await apiInspCdp.eval(`document.querySelector('[data-detail-tab="response"]').click()`);
+    await sleep(100);
+    await apiInspCdp.eval(`document.querySelector('[data-api-entry-id=${JSON.stringify(sseEntry.id)}]').click()`);
+    await sleep(120);
+    const activeAfterSwitch2 = await apiInspCdp.eval(
+      `document.querySelector('[data-detail-tab][data-active="true"]')?.getAttribute('data-detail-tab')`
+    );
+    // Switch to 'data' tab on SSE item, then click HTTP item -> must stay on 'data' (Body)!
+    await apiInspCdp.eval(`document.querySelector('[data-detail-tab="data"]').click()`);
+    await sleep(100);
+    await apiInspCdp.eval(`document.querySelector('[data-api-entry-id=${JSON.stringify(httpEntry.id)}]').click()`);
+    await sleep(150);
+    const activeAfterSwitch3 = await apiInspCdp.eval(
+      `document.querySelector('[data-detail-tab][data-active="true"]')?.getAttribute('data-detail-tab')`
+    );
+    stickyTabsOk =
+      httpTabLabels.length === 3 &&
+      httpTabLabels[0].startsWith('request:Request') &&
+      httpTabLabels[1] === 'response:Response' &&
+      httpTabLabels[2] === 'data:Body' &&
+      activeAfterSwitch1 === 'request' &&
+      activeAfterSwitch2 === 'response' &&
+      activeAfterSwitch3 === 'data';
+  }
+
+  // Verify internal splitter between API list & detail pane resizes smoothly via real pointer drag
+  let listResizeOk = false;
+  const splitterInfo = await apiInspCdp.eval(`(() => {
+    const sp = document.querySelector('[data-list-splitter="true"]');
+    const lp = document.querySelector('[data-api-list-pane="true"]');
+    if (!sp || !lp) return null;
+    const sr = sp.getBoundingClientRect();
+    const lr = lp.getBoundingClientRect();
+    return { sx: Math.round(sr.left + sr.width / 2), sy: Math.round(sr.top + sr.height / 2), listH: Math.round(lr.height) };
+  })()`);
+  if (splitterInfo) {
+    await apiInspCdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: splitterInfo.sx,
+      y: splitterInfo.sy
+    });
+    await apiInspCdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: splitterInfo.sx,
+      y: splitterInfo.sy,
+      button: 'left',
+      clickCount: 1
+    });
+    await apiInspCdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: splitterInfo.sx,
+      y: Math.max(120, splitterInfo.sy - 100),
+      buttons: 1
+    });
+    await apiInspCdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: splitterInfo.sx,
+      y: Math.max(120, splitterInfo.sy - 100),
+      button: 'left',
+      clickCount: 1
+    });
+    await sleep(120);
+    const listHAfter = await apiInspCdp.eval(
+      `Math.round(document.querySelector('[data-api-list-pane="true"]').getBoundingClientRect().height)`
+    );
+    listResizeOk = listHAfter < splitterInfo.listH - 40;
+  }
+
   // Switch dock: Bottom -> Left -> Detach -> Re-dock (preserving entries) -> Close
   await apiInspCdp.eval(`document.querySelector('[data-dock-btn="bottom"]').click()`);
   await sleep(300);
@@ -1281,6 +1366,8 @@ try {
       httpBodyOk &&
       wsFramesOk &&
       sseEventsOk &&
+      stickyTabsOk &&
+      listResizeOk &&
       staticIgnored &&
       bottomDockOk &&
       leftDockOk &&
@@ -1289,7 +1376,7 @@ try {
       redockedOk &&
       redockPreservedOk &&
       closedApiOk,
-    `menuBelow=${placedBelowInspect}, right=${rightDockedOk}, http=${httpBodyOk}, ws=${wsFramesOk}, sse=${sseEventsOk}, noStatic=${staticIgnored}, bottom=${bottomDockOk}, left=${leftDockOk}, detach=${detachedOk && detachedPreservedOk}, redock=${redockedOk && redockPreservedOk}, close=${closedApiOk}`
+    `menuBelow=${placedBelowInspect}, right=${rightDockedOk}, http=${httpBodyOk}, ws=${wsFramesOk}, sse=${sseEventsOk}, tabs=${stickyTabsOk}, listResize=${listResizeOk}, noStatic=${staticIgnored}, bottom=${bottomDockOk}, left=${leftDockOk}, detach=${detachedOk && detachedPreservedOk}, redock=${redockedOk && redockPreservedOk}, close=${closedApiOk}`
   );
 
   // 16. Clean shutdown

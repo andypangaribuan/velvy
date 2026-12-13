@@ -4830,7 +4830,8 @@ export const SettingsModal: React.FC<{
                     appUpdate.status === 'verifying' ||
                     appUpdate.status === 'installing';
 
-                  return (
+                    const isLocalPackage = Boolean(avail && !avail.releaseUrl);
+                    return (
                     <div
                       data-setting-id="software-update"
                       className={`rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-3 ${sectionCardHighlight('software-update')}`}
@@ -4843,6 +4844,11 @@ export const SettingsModal: React.FC<{
                             <span className="px-1.5 py-0.5 rounded bg-white/[0.07] font-mono text-[10px] text-white/75">
                               v{appUpdate.currentVersion}
                             </span>
+                            {showHiddenEngineTools && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-amber-500/18 border border-amber-400/35 text-[10px] font-medium text-amber-200">
+                                Local Mode
+                              </span>
+                            )}
                             {appUpdate.status === 'ready' && (
                               <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/18 border border-emerald-400/35 text-[10px] font-medium text-emerald-300">
                                 Ready to Install
@@ -4855,9 +4861,21 @@ export const SettingsModal: React.FC<{
                             )}
                           </div>
                           <div className="text-[11px] text-white/45 mt-0.5">
-                            Updates directly from GitHub Releases (
-                            <span className="font-mono">andypangaribuan/velvy</span>) with SHA-256
-                            verification.
+                            {showHiddenEngineTools ? (
+                              <>
+                                Local update mode enabled — select a local{' '}
+                                <span className="font-mono">.zip</span>,{' '}
+                                <span className="font-mono">.dmg</span>, or{' '}
+                                <span className="font-mono">Velvy.app</span> to replace &amp;
+                                relaunch without GitHub Releases.
+                              </>
+                            ) : (
+                              <>
+                                Updates directly from GitHub Releases (
+                                <span className="font-mono">andypangaribuan/velvy</span>) with
+                                SHA-256 verification.
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -4865,7 +4883,21 @@ export const SettingsModal: React.FC<{
                           {appUpdate.status !== 'downloading' &&
                             appUpdate.status !== 'verifying' &&
                             appUpdate.status !== 'ready' &&
-                            appUpdate.status !== 'installing' && (
+                            appUpdate.status !== 'installing' &&
+                            (showHiddenEngineTools ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmReplaceApp(false);
+                                  void window.velvy.selectLocalAppUpdate();
+                                }}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/18 hover:bg-amber-500/28 disabled:opacity-45 border border-amber-400/35 text-[11px] font-medium text-amber-100 transition-colors"
+                              >
+                                <FolderOpen className="w-3 h-3" />
+                                Update from Local…
+                              </button>
+                            ) : (
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -4879,7 +4911,7 @@ export const SettingsModal: React.FC<{
                                   ? 'Checking…'
                                   : 'Check for Updates'}
                               </button>
-                            )}
+                            ))}
                         </div>
                       </div>
 
@@ -5005,19 +5037,33 @@ export const SettingsModal: React.FC<{
                       {appUpdate.status === 'verifying' && (
                         <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-500/12 border border-indigo-400/25 text-[11px] text-indigo-200">
                           <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                          <span>Verifying SHA-256 checksum &amp; extracting Velvy.app…</span>
+                          <span>
+                            {showHiddenEngineTools
+                              ? 'Verifying local Velvy package & preparing app bundle…'
+                              : 'Verifying SHA-256 checksum & extracting Velvy.app…'}
+                          </span>
                         </div>
                       )}
 
                       {/* Ready to Replace & Relaunch */}
                       {appUpdate.status === 'ready' && avail && (
                         <div className="rounded-lg bg-emerald-500/10 border border-emerald-400/30 p-3 space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
                             <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-200">
                               <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0" />
                               <span>Velvy v{avail.version} Verified &amp; Ready</span>
                             </div>
+                            {isLocalPackage && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/18 border border-amber-400/30 text-[10px] font-medium text-amber-200">
+                                Local Package
+                              </span>
+                            )}
                           </div>
+                          {isLocalPackage && avail.notes && (
+                            <div className="text-[10px] font-mono text-white/60 truncate">
+                              {avail.notes}
+                            </div>
+                          )}
 
                           {!confirmReplaceApp ? (
                             <div className="space-y-2">
@@ -5037,6 +5083,16 @@ export const SettingsModal: React.FC<{
                                 >
                                   <RefreshCw className="w-3.5 h-3.5" />
                                   Replace &amp; Relaunch Velvy
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmReplaceApp(false);
+                                    void window.velvy.cancelAppUpdate();
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.08] text-[11px] text-white/75 hover:text-white transition-colors"
+                                >
+                                  Cancel
                                 </button>
                               </div>
                             </div>
@@ -5091,19 +5147,25 @@ export const SettingsModal: React.FC<{
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => void window.velvy.checkAppUpdate()}
+                              onClick={() =>
+                                void (showHiddenEngineTools
+                                  ? window.velvy.selectLocalAppUpdate()
+                                  : window.velvy.checkAppUpdate())
+                              }
                               className="px-2.5 py-1 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-white transition-colors"
                             >
-                              Retry
+                              {showHiddenEngineTools ? 'Choose Local File…' : 'Retry'}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => void window.velvy.openUpdateReleasePage(false)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-white/80 hover:text-white transition-colors"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                              Open GitHub Releases
-                            </button>
+                            {!showHiddenEngineTools && (
+                              <button
+                                type="button"
+                                onClick={() => void window.velvy.openUpdateReleasePage(false)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-white/80 hover:text-white transition-colors"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Open GitHub Releases
+                              </button>
+                            )}
                           </div>
                         </div>
                       )}

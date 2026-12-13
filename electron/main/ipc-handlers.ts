@@ -735,8 +735,11 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.CHECK_TECH_STACK_UPDATES, (controller) => controller.checkTechStackUpdates());
   handleUi(IPC.SET_DEFAULT_BROWSER, (controller) => controller.setAsDefaultBrowser());
 
-  // App Self-Updater (GitHub Releases)
+  // App Self-Updater (GitHub Releases & hidden Local Package updater)
   handleUi(IPC.CHECK_APP_UPDATE, () => windowManager.appUpdater.checkForUpdates({ silent: false }));
+  handleUi(IPC.SELECT_LOCAL_APP_UPDATE, (controller) =>
+    windowManager.appUpdater.selectLocalUpdate(controller.win)
+  );
   handleUi(IPC.DOWNLOAD_APP_UPDATE, () => windowManager.appUpdater.downloadUpdate());
   handleUi(IPC.CANCEL_APP_UPDATE, () => windowManager.appUpdater.cancelDownload());
   handleUi(IPC.INSTALL_APP_UPDATE, () => windowManager.appUpdater.installAndRelaunch());

@@ -376,8 +376,10 @@ const api: VelvyApi = {
     ipcRenderer.invoke(IPC.CHECK_TECH_STACK_UPDATES),
   setAsDefaultBrowser: (): Promise<boolean> => ipcRenderer.invoke(IPC.SET_DEFAULT_BROWSER),
 
-  // App Self-Updater (GitHub Releases)
+  // App Self-Updater (GitHub Releases & hidden Local Package updater)
   checkAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.CHECK_APP_UPDATE),
+  selectLocalAppUpdate: (): Promise<AppUpdateState> =>
+    ipcRenderer.invoke(IPC.SELECT_LOCAL_APP_UPDATE),
   downloadAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.DOWNLOAD_APP_UPDATE),
   cancelAppUpdate: (): Promise<AppUpdateState> => ipcRenderer.invoke(IPC.CANCEL_APP_UPDATE),
   installAppUpdate: (): Promise<{ ok: boolean; error?: string }> =>

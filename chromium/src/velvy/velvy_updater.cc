@@ -11,6 +11,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
+#include "base/task/thread_pool.h"
 #include "components/version_info/version_info.h"
 #include "crypto/hash.h"
 #include "net/base/load_flags.h"
@@ -64,7 +65,19 @@ VelvyUpdater* VelvyUpdater::GetInstance() {
 }
 
 VelvyUpdater::VelvyUpdater() = default;
-VelvyUpdater::~VelvyUpdater() = default;
+VelvyUpdater::~VelvyUpdater() {
+  if (!installing_update_) {
+    CleanupStagedDir();
+  }
+}
+
+void VelvyUpdater::CleanupStagedDir() {
+  if (!staged_dir_.empty()) {
+    base::DeletePathRecursively(staged_dir_);
+    staged_dir_.clear();
+  }
+  staged_app_path_.clear();
+}
 
 void VelvyUpdater::SetChangeObserver(base::RepeatingClosure on_change) {
   on_change_ = std::move(on_change);
@@ -605,15 +618,167 @@ void VelvyUpdater::OnDownloadComplete(
   if (callback) std::move(callback).Run(BuildStateDict());
 }
 
-base::DictValue VelvyUpdater::CancelDownload() {
+void VelvyUpdater::PrepareLocalUpdate(
+    const base::FilePath& source_path,
+    base::OnceCallback<void(base::DictValue)> callback) {
+  if (status_ == "downloading" || status_ == "verifying" ||
+      status_ == "installing") {
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  std::string reason;
+  if (!CanSelfReplaceAppBundle(&reason)) {
+    status_ = "error";
+    error_ = reason;
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  if (source_path.empty() || !base::PathExists(source_path)) {
+    status_ = "error";
+    error_ = "Selected local update file does not exist.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  const std::string ext = base::ToLowerASCII(source_path.Extension());
+  if (ext != ".zip" && ext != ".app" && ext != ".dmg") {
+    status_ = "error";
+    error_ =
+        "Unsupported file type — choose a Velvy .zip, .dmg, or Velvy.app bundle.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  if (ext == ".app") {
+    base::FilePath abs_src = base::MakeAbsoluteFilePath(source_path);
+    base::FilePath abs_cur = base::MakeAbsoluteFilePath(GetAppBundlePath());
+    if (!abs_src.empty() && !abs_cur.empty() && abs_src == abs_cur) {
+      status_ = "error";
+      error_ = "Selected Velvy.app is the currently running app bundle.";
+      NotifyChanged();
+      if (callback) std::move(callback).Run(BuildStateDict());
+      return;
+    }
+  }
+
   download_loader_.reset();
   if (!downloaded_zip_path_.empty()) {
     base::DeleteFile(downloaded_zip_path_);
     downloaded_zip_path_.clear();
   }
+  CleanupStagedDir();
+
+  base::FilePath staging_dir;
+  if (!base::CreateNewTempDirectory("velvy-update-", &staging_dir)) {
+    status_ = "error";
+    error_ = "Failed to create temporary staging directory.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+
+  const uint64_t nonce = ++local_stage_nonce_;
+  status_ = "verifying";
+  progress_ = 100;
+  downloaded_bytes_ = 0;
+  total_bytes_ = 0;
+  error_.clear();
+  NotifyChanged();
+
+  struct LocalStageResult {
+    bool ok = false;
+    base::FilePath staging_dir;
+    base::FilePath staged_app;
+    std::string version;
+    std::string sha256;
+    int64_t size = 0;
+    std::string error;
+    std::string basename;
+  };
+
+  const std::string basename = source_path.BaseName().value();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+      base::BindOnce(
+          [](base::FilePath src, base::FilePath stage,
+             std::string name) -> LocalStageResult {
+            LocalStageResult r;
+            r.staging_dir = stage;
+            r.basename = std::move(name);
+            r.ok = StageLocalUpdatePackage(src, stage, &r.staged_app,
+                                           &r.version, &r.sha256, &r.size,
+                                           &r.error);
+            if (!r.ok) {
+              base::DeletePathRecursively(stage);
+            }
+            return r;
+          },
+          source_path, staging_dir, basename),
+      base::BindOnce(
+          [](VelvyUpdater* self, uint64_t expected_nonce,
+             base::OnceCallback<void(base::DictValue)> cb,
+             LocalStageResult res) {
+            if (self->local_stage_nonce_ != expected_nonce) {
+              if (!res.staging_dir.empty()) {
+                base::DeletePathRecursively(res.staging_dir);
+              }
+              if (cb) std::move(cb).Run(self->BuildStateDict());
+              return;
+            }
+            if (!res.ok) {
+              self->status_ = "error";
+              self->progress_ = 0;
+              self->error_ =
+                  res.error.empty() ? "Failed to prepare local Velvy update."
+                                    : res.error;
+              self->NotifyChanged();
+              if (cb) std::move(cb).Run(self->BuildStateDict());
+              return;
+            }
+            self->staged_dir_ = res.staging_dir;
+            self->staged_app_path_ = res.staged_app;
+            AvailableRelease rel;
+            rel.version = res.version;
+            rel.notes = "Local package: " + res.basename;
+            rel.release_url.clear();
+            rel.sha256 = res.sha256;
+            rel.size = res.size;
+            rel.can_auto_install = true;
+            self->available_ = std::move(rel);
+            self->checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
+            self->status_ = "ready";
+            self->progress_ = 100;
+            self->downloaded_bytes_ = res.size;
+            self->total_bytes_ = res.size;
+            self->error_.clear();
+            self->NotifyChanged();
+            if (cb) std::move(cb).Run(self->BuildStateDict());
+          },
+          base::Unretained(this), nonce, std::move(callback)));
+}
+
+base::DictValue VelvyUpdater::CancelDownload() {
+  ++local_stage_nonce_;
+  download_loader_.reset();
+  if (!downloaded_zip_path_.empty()) {
+    base::DeleteFile(downloaded_zip_path_);
+    downloaded_zip_path_.clear();
+  }
+  CleanupStagedDir();
+  const bool was_local =
+      available_.has_value() && available_->release_url.empty();
+  if (was_local) {
+    available_.reset();
+  }
   status_ = available_.has_value() ? "available" : "idle";
   progress_ = 0;
   downloaded_bytes_ = 0;
+  total_bytes_ = 0;
   error_.clear();
   NotifyChanged();
   return BuildStateDict();
@@ -627,16 +792,28 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
     res.Set("error", reason);
     return res;
   }
-  if (downloaded_zip_path_.empty() || !base::PathExists(downloaded_zip_path_)) {
+
+  const bool has_staged_app =
+      !staged_app_path_.empty() && base::DirectoryExists(staged_app_path_);
+  const bool has_zip =
+      !downloaded_zip_path_.empty() && base::PathExists(downloaded_zip_path_);
+  if (!has_staged_app && !has_zip) {
     res.Set("ok", false);
-    res.Set("error", "No verified update archive ready to install.");
+    res.Set("error", "No verified update package ready to install.");
     return res;
   }
+
   status_ = "installing";
   NotifyChanged();
 
   std::string err;
-  if (!SpawnSelfUpdateHelper(downloaded_zip_path_, GetAppBundlePath(), &err)) {
+  const bool spawned =
+      has_staged_app
+          ? SpawnSelfUpdateHelperFromStagedApp(staged_app_path_, staged_dir_,
+                                               GetAppBundlePath(), &err)
+          : SpawnSelfUpdateHelper(downloaded_zip_path_, GetAppBundlePath(),
+                                  &err);
+  if (!spawned) {
     status_ = "error";
     error_ = err;
     NotifyChanged();
@@ -644,6 +821,7 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
     res.Set("error", err);
     return res;
   }
+  installing_update_ = true;
   res.Set("ok", true);
   return res;
 }

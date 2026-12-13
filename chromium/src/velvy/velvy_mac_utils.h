@@ -68,6 +68,32 @@ bool CanSelfReplaceAppBundle(std::string* reason_out);
 bool SpawnSelfUpdateHelper(const base::FilePath& zip_path,
                            const base::FilePath& target_app_path,
                            std::string* error_out);
+bool SpawnSelfUpdateHelperFromStagedApp(const base::FilePath& staged_app_path,
+                                        const base::FilePath& staging_dir,
+                                        const base::FilePath& target_app_path,
+                                        std::string* error_out);
+
+// Opens a native macOS file dialog allowing selection of a local Velvy update
+// package (.zip archive, .dmg disk image, or Velvy.app bundle).
+std::string PickLocalUpdatePackageDialog();
+
+// Reads CFBundleIdentifier, CFBundleShortVersionString, and CFBundleExecutable
+// from `<app_path>/Contents/Info.plist`.
+bool ReadAppBundleMetadata(const base::FilePath& app_path,
+                           std::string* bundle_id_out,
+                           std::string* version_out,
+                           std::string* executable_out);
+
+// Validates and stages a local .zip, .dmg, or .app Velvy update into a private
+// temporary directory without modifying or deleting `source_path`. Safe to run
+// on a worker thread (MayBlock).
+bool StageLocalUpdatePackage(const base::FilePath& source_path,
+                             const base::FilePath& staging_dir,
+                             base::FilePath* staged_app_out,
+                             std::string* version_out,
+                             std::string* sha256_out,
+                             int64_t* size_out,
+                             std::string* error_out);
 
 // Returns true if macOS is currently in Dark Mode.
 bool IsSystemDarkMode();

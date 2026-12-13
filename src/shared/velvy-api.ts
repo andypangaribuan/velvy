@@ -293,8 +293,9 @@ export interface VelvyApi {
   checkTechStackUpdates: () => Promise<TechStackCheckResult>;
   setAsDefaultBrowser: () => Promise<boolean>;
 
-  // App Self-Updater (GitHub Releases)
+  // App Self-Updater (GitHub Releases & hidden Local Package updater)
   checkAppUpdate: () => Promise<AppUpdateState>;
+  selectLocalAppUpdate: () => Promise<AppUpdateState>;
   downloadAppUpdate: () => Promise<AppUpdateState>;
   cancelAppUpdate: () => Promise<AppUpdateState>;
   installAppUpdate: () => Promise<{ ok: boolean; error?: string }>;

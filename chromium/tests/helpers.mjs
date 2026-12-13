@@ -48,7 +48,14 @@ export function createIsolatedEnv(prefix = 'velvy-chromium-test-') {
   };
 }
 
-export function launchVelvy({ appBin, userDataDir, fakeHome, cdpPort, windowSize = '1280,820' }) {
+export function launchVelvy({
+  appBin,
+  userDataDir,
+  fakeHome,
+  cdpPort,
+  windowSize = '1280,820',
+  extraEnv = {}
+}) {
   let stderr = '';
   const proc = spawn(
     appBin,
@@ -61,7 +68,7 @@ export function launchVelvy({ appBin, userDataDir, fakeHome, cdpPort, windowSize
       `--window-size=${windowSize}`
     ],
     {
-      env: { ...process.env, HOME: fakeHome },
+      env: { ...process.env, ...extraEnv, HOME: fakeHome },
       stdio: ['ignore', 'pipe', 'pipe']
     }
   );

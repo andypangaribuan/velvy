@@ -409,8 +409,10 @@ export const chromiumVelvyApi: VelvyApi = {
     invokeNative<TechStackCheckResult>(IPC.CHECK_TECH_STACK_UPDATES),
   setAsDefaultBrowser: (): Promise<boolean> => invokeNative<boolean>(IPC.SET_DEFAULT_BROWSER),
 
-  // App Self-Updater (GitHub Releases)
+  // App Self-Updater (GitHub Releases & hidden Local Package updater)
   checkAppUpdate: (): Promise<AppUpdateState> => invokeNative<AppUpdateState>(IPC.CHECK_APP_UPDATE),
+  selectLocalAppUpdate: (): Promise<AppUpdateState> =>
+    invokeNative<AppUpdateState>(IPC.SELECT_LOCAL_APP_UPDATE),
   downloadAppUpdate: (): Promise<AppUpdateState> =>
     invokeNative<AppUpdateState>(IPC.DOWNLOAD_APP_UPDATE),
   cancelAppUpdate: (): Promise<AppUpdateState> =>

@@ -38,6 +38,8 @@ class VelvyUpdater {
 
   void CheckForUpdates(scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
                        base::OnceCallback<void(base::DictValue)> callback);
+  void PrepareLocalUpdate(const base::FilePath& source_path,
+                          base::OnceCallback<void(base::DictValue)> callback);
   void DownloadUpdate(scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
                       base::OnceCallback<void(base::DictValue)> callback);
   base::DictValue CancelDownload();
@@ -87,6 +89,7 @@ class VelvyUpdater {
   void OnDownloadProgress(uint64_t current);
   void OnDownloadComplete(base::OnceCallback<void(base::DictValue)> callback,
                           base::FilePath path);
+  void CleanupStagedDir();
   void NotifyChanged();
 
   static int CompareSemVer(const std::string& a, const std::string& b);
@@ -100,6 +103,10 @@ class VelvyUpdater {
   int64_t total_bytes_ = 0;
   std::string error_;
   base::FilePath downloaded_zip_path_;
+  base::FilePath staged_dir_;
+  base::FilePath staged_app_path_;
+  bool installing_update_ = false;
+  uint64_t local_stage_nonce_ = 0;
 
   std::unique_ptr<network::SimpleURLLoader> manifest_loader_;
   std::unique_ptr<network::SimpleURLLoader> download_loader_;

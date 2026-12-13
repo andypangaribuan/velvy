@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { app, net, shell } from 'electron';
+import { app, dialog, net, shell, type BaseWindow } from 'electron';
 import type { AppUpdateInfo, AppUpdateState } from '@shared/types';
 import {
   DEFAULT_UPDATE_MANIFEST_URL,
@@ -207,6 +207,72 @@ function findExtractedAppBundle(extractDir: string): string | null {
     // ignore
   }
   return null;
+}
+
+async function computeFileSha256AndSize(
+  filePath: string
+): Promise<{ sha256: string; size: number }> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    let size = 0;
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      size += buf.byteLength;
+      hash.update(buf);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ sha256: hash.digest('hex'), size }));
+  });
+}
+
+async function verifyStagedAppBundle(
+  extractedApp: string
+): Promise<{ bundleId: string; version: string; executable: string }> {
+  const plistPath = path.join(extractedApp, 'Contents', 'Info.plist');
+  if (!fs.existsSync(plistPath)) {
+    throw new Error('Selected Velvy.app bundle is missing Contents/Info.plist.');
+  }
+
+  const { stdout: plistJson } = await execFileAsync(
+    '/usr/bin/plutil',
+    ['-convert', 'json', '-o', '-', plistPath],
+    { timeout: 15_000, maxBuffer: 1024 * 1024 }
+  );
+  const plist = JSON.parse(plistJson) as {
+    CFBundleIdentifier?: string;
+    CFBundleShortVersionString?: string;
+    CFBundleExecutable?: string;
+  };
+
+  if (plist.CFBundleIdentifier !== EXPECTED_BUNDLE_ID) {
+    throw new Error(
+      `Unexpected bundle identifier (${plist.CFBundleIdentifier ?? 'missing'}) — expected ${EXPECTED_BUNDLE_ID}.`
+    );
+  }
+
+  const executable =
+    typeof plist.CFBundleExecutable === 'string' && plist.CFBundleExecutable.trim().length > 0
+      ? plist.CFBundleExecutable.trim()
+      : 'Velvy';
+  if (executable.includes('/') || executable.includes('..')) {
+    throw new Error('Invalid CFBundleExecutable in Velvy.app.');
+  }
+  const exeBinPath = path.join(extractedApp, 'Contents', 'MacOS', executable);
+  if (!fs.existsSync(exeBinPath) || !fs.statSync(exeBinPath).isFile()) {
+    throw new Error(`Velvy.app bundle is incomplete (missing Contents/MacOS/${executable}).`);
+  }
+
+  const rawVer =
+    typeof plist.CFBundleShortVersionString === 'string'
+      ? plist.CFBundleShortVersionString.trim()
+      : '';
+  const version = parseSemver(rawVer)?.normalized ?? rawVer;
+  if (!version) {
+    throw new Error('Velvy.app is missing CFBundleShortVersionString.');
+  }
+
+  return { bundleId: plist.CFBundleIdentifier, version, executable };
 }
 
 export function resolveVelvyVersion(): string {
@@ -898,35 +964,11 @@ export class AppUpdater {
       }
 
       // Step 4: Verify extracted Info.plist bundle ID, version, and main executable
-      const plistPath = path.join(extractedApp, 'Contents', 'Info.plist');
-      const exeBinPath = path.join(extractedApp, 'Contents', 'MacOS', 'Velvy');
-      if (!fs.existsSync(plistPath) || !fs.existsSync(exeBinPath)) {
-        throw new Error('Extracted Velvy.app bundle is incomplete');
-      }
-
-      const { stdout: plistJson } = await execFileAsync(
-        '/usr/bin/plutil',
-        ['-convert', 'json', '-o', '-', plistPath],
-        { timeout: 15_000, maxBuffer: 1024 * 1024 }
-      );
-      const plist = JSON.parse(plistJson) as {
-        CFBundleIdentifier?: string;
-        CFBundleShortVersionString?: string;
-      };
-
-      if (plist.CFBundleIdentifier !== EXPECTED_BUNDLE_ID) {
+      // (supports both Electron-host `Velvy` and Chromium-host `Chromium` executables!)
+      const verified = await verifyStagedAppBundle(extractedApp);
+      if (verified.version !== avail.version) {
         throw new Error(
-          `Unexpected bundle identifier in update (${plist.CFBundleIdentifier ?? 'missing'})`
-        );
-      }
-
-      const bundleVer =
-        typeof plist.CFBundleShortVersionString === 'string'
-          ? parseSemver(plist.CFBundleShortVersionString)?.normalized
-          : null;
-      if (!bundleVer || bundleVer !== avail.version) {
-        throw new Error(
-          `Update bundle version (${bundleVer ?? 'missing'}) does not match manifest (${avail.version})`
+          `Update bundle version (${verified.version}) does not match manifest (${avail.version})`
         );
       }
 
@@ -965,17 +1007,225 @@ export class AppUpdater {
     }
   }
 
+  async selectLocalUpdate(parentWindow?: BaseWindow): Promise<AppUpdateState> {
+    if (
+      this.state.status === 'downloading' ||
+      this.state.status === 'verifying' ||
+      this.state.status === 'installing'
+    ) {
+      return this.getState();
+    }
+
+    const target = detectInstallTarget();
+    if (!target.canSelfReplace || !target.installTargetPath) {
+      this.setState({
+        status: 'error',
+        error:
+          target.fallbackReason ||
+          'Cannot replace this Velvy installation automatically. Move Velvy.app to /Applications first.',
+        canSelfReplace: false,
+        installTargetPath: target.installTargetPath,
+        fallbackReason: target.fallbackReason
+      });
+      return this.getState();
+    }
+
+    let pickedPath: string | null = null;
+    if (!app.isPackaged && process.env.VELVY_TEST_LOCAL_UPDATE_PATH) {
+      const candidate = path.resolve(process.env.VELVY_TEST_LOCAL_UPDATE_PATH);
+      const tmpRoot = fs.realpathSync(os.tmpdir());
+      try {
+        const realPath = fs.realpathSync(candidate);
+        if (realPath === tmpRoot || realPath.startsWith(`${tmpRoot}${path.sep}`)) {
+          pickedPath = realPath;
+        }
+      } catch {
+        // ignore invalid test path
+      }
+    }
+
+    if (!pickedPath) {
+      const openOpts = {
+        title: 'Select Local Velvy Update (.zip, .dmg, or Velvy.app)',
+        message: 'Choose a local Velvy .zip archive, .dmg image, or Velvy.app bundle to install.',
+        buttonLabel: 'Select Update',
+        properties: ['openFile'] as Array<'openFile'>,
+        filters: [{ name: 'Velvy Update (.zip, .app, .dmg)', extensions: ['zip', 'app', 'dmg'] }]
+      };
+      const result =
+        parentWindow && !parentWindow.isDestroyed()
+          ? await dialog.showOpenDialog(parentWindow, openOpts)
+          : await dialog.showOpenDialog(openOpts);
+      if (result.canceled || result.filePaths.length === 0) {
+        return this.getState();
+      }
+      pickedPath = result.filePaths[0];
+    }
+
+    const lower = pickedPath.toLowerCase();
+    const isZip = lower.endsWith('.zip');
+    const isApp = lower.endsWith('.app');
+    const isDmg = lower.endsWith('.dmg');
+    if (!isZip && !isApp && !isDmg) {
+      this.setState({
+        status: 'error',
+        error: 'Unsupported file type — choose a Velvy .zip, .dmg, or Velvy.app bundle.'
+      });
+      return this.getState();
+    }
+
+    try {
+      if (isApp && fs.realpathSync(pickedPath) === fs.realpathSync(target.installTargetPath)) {
+        this.setState({
+          status: 'error',
+          error: 'Selected Velvy.app is the currently running app bundle.'
+        });
+        return this.getState();
+      }
+    } catch {
+      // continue to stat/stage check below
+    }
+
+    this.cleanupStagingDir();
+    this.setState({
+      status: 'verifying',
+      progress: 100,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      error: null,
+      canSelfReplace: target.canSelfReplace,
+      installTargetPath: target.installTargetPath,
+      fallbackReason: target.fallbackReason
+    });
+
+    let dmgMountDir: string | null = null;
+    try {
+      const stat = fs.statSync(pickedPath);
+      if ((isZip || isDmg) && stat.size > MAX_ZIP_BYTES) {
+        throw new Error('Selected archive exceeds the 512 MB safety limit.');
+      }
+
+      const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'velvy-update-'));
+      fs.chmodSync(stagingDir, 0o700);
+      this.stagingDir = stagingDir;
+
+      const extractDir = path.join(stagingDir, 'extracted');
+      fs.mkdirSync(extractDir, { mode: 0o700 });
+
+      let stagedApp: string | null = null;
+      let fileSha256: string | null = null;
+      let fileSize: number | null = stat.isFile() ? stat.size : null;
+
+      if (isZip) {
+        const digest = await computeFileSha256AndSize(pickedPath);
+        fileSha256 = digest.sha256;
+        fileSize = digest.size;
+        await execFileAsync('/usr/bin/ditto', ['-x', '-k', pickedPath, extractDir], {
+          timeout: 120_000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        stagedApp = findExtractedAppBundle(extractDir);
+      } else if (isApp) {
+        if (!stat.isDirectory()) {
+          throw new Error('Selected .app path is not an application bundle.');
+        }
+        // Validate bundle ID before copying so wrong apps fail fast
+        await verifyStagedAppBundle(pickedPath);
+        const destApp = path.join(extractDir, 'Velvy.app');
+        await execFileAsync('/usr/bin/ditto', [pickedPath, destApp], {
+          timeout: 120_000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        stagedApp = destApp;
+      } else if (isDmg) {
+        const digest = await computeFileSha256AndSize(pickedPath);
+        fileSha256 = digest.sha256;
+        fileSize = digest.size;
+        dmgMountDir = path.join(stagingDir, 'dmg-mount');
+        fs.mkdirSync(dmgMountDir, { mode: 0o700 });
+        await execFileAsync(
+          '/usr/bin/hdiutil',
+          ['attach', '-nobrowse', '-readonly', '-mountpoint', dmgMountDir, pickedPath],
+          { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        const dmgApp = findExtractedAppBundle(dmgMountDir);
+        if (!dmgApp) {
+          throw new Error('Disk image did not contain Velvy.app.');
+        }
+        await verifyStagedAppBundle(dmgApp);
+        const destApp = path.join(extractDir, 'Velvy.app');
+        await execFileAsync('/usr/bin/ditto', [dmgApp, destApp], {
+          timeout: 120_000,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        stagedApp = destApp;
+      }
+
+      if (!stagedApp) {
+        throw new Error('Selected local package did not contain Velvy.app.');
+      }
+
+      const verified = await verifyStagedAppBundle(stagedApp);
+      const basename = path.basename(pickedPath);
+      const available: AppUpdateInfo = {
+        version: verified.version,
+        publishedAt: null,
+        notes: `Local package: ${basename}`,
+        releaseUrl: '',
+        zipUrl: null,
+        dmgUrl: null,
+        sha256: fileSha256,
+        size: fileSize,
+        canAutoInstall: true
+      };
+
+      this.stagedAppPath = stagedApp;
+      this.setState({
+        status: 'ready',
+        checkedAt: new Date().toISOString(),
+        available,
+        progress: 100,
+        downloadedBytes: fileSize ?? 0,
+        totalBytes: fileSize ?? 0,
+        error: null
+      });
+      return this.getState();
+    } catch (err) {
+      this.cleanupStagingDir();
+      const message = err instanceof Error ? err.message : 'Failed to prepare local Velvy update';
+      this.setState({
+        status: 'error',
+        progress: 0,
+        error: message
+      });
+      return this.getState();
+    } finally {
+      if (dmgMountDir) {
+        try {
+          await execFileAsync('/usr/bin/hdiutil', ['detach', '-force', dmgMountDir], {
+            timeout: 15_000
+          });
+        } catch {
+          // best-effort detach
+        }
+      }
+    }
+  }
+
   cancelDownload(): AppUpdateState {
     if (this.downloadAbort) {
       this.downloadAbort.abort();
       this.downloadAbort = null;
     }
-    if (this.state.status === 'downloading') {
+    if (this.state.status === 'downloading' || this.state.status === 'ready') {
+      const isLocal = Boolean(this.state.available && !this.state.available.releaseUrl);
       this.cleanupStagingDir();
       this.setState({
-        status: this.state.available ? 'available' : 'idle',
+        status: isLocal ? 'idle' : this.state.available ? 'available' : 'idle',
+        available: isLocal ? null : this.state.available,
         progress: 0,
         downloadedBytes: 0,
+        totalBytes: 0,
         error: null
       });
     }

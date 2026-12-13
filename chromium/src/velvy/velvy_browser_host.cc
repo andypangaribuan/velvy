@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -8774,6 +8775,43 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
                        ->GetURLLoaderFactoryForBrowserProcess();
     VelvyUpdater::GetInstance()->CheckForUpdates(
         std::move(factory),
+        base::BindOnce(
+            [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
+               int cid, base::DictValue state) {
+              if (self && self->ui_handlers_.count(h)) {
+                h->ResolveCall(cid, true, base::Value(std::move(state)));
+              }
+            },
+            weak_factory_.GetWeakPtr(), handler, call_id));
+    return;
+  }
+
+  if (channel == "velvy:select-local-app-update") {
+    std::string picked;
+    // Allow automated E2E tests to inject a temp-confined local update path
+    // without blocking on NSOpenPanel.
+    if (const char* env_path = std::getenv("VELVY_TEST_LOCAL_UPDATE_PATH");
+        env_path && env_path[0] != '\0') {
+      base::FilePath tmp_dir;
+      if (base::GetTempDir(&tmp_dir)) {
+        base::FilePath abs_tmp = base::MakeAbsoluteFilePath(tmp_dir);
+        base::FilePath abs_cand =
+            base::MakeAbsoluteFilePath(base::FilePath(env_path));
+        if (!abs_tmp.empty() && !abs_cand.empty() &&
+            (abs_cand == abs_tmp || abs_tmp.IsParent(abs_cand))) {
+          picked = abs_cand.value();
+        }
+      }
+    }
+    if (picked.empty()) {
+      picked = PickLocalUpdatePackageDialog();
+    }
+    if (picked.empty()) {
+      reply_ok(base::Value(VelvyUpdater::GetInstance()->BuildStateDict()));
+      return;
+    }
+    VelvyUpdater::GetInstance()->PrepareLocalUpdate(
+        base::FilePath(picked),
         base::BindOnce(
             [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
                int cid, base::DictValue state) {

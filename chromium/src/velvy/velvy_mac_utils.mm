@@ -21,14 +21,18 @@
 #include "base/apple/foundation_util.h"
 #include "base/apple/scoped_cftyperef.h"
 #include "base/command_line.h"
+#include "base/files/file.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/no_destructor.h"
 #include "base/rand_util.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "crypto/apple/keychain_v2.h"
+#include "crypto/hash.h"
 
 @interface VelvyMenuActionTarget : NSObject
 @property(nonatomic, assign) NSInteger selectedTag;
@@ -314,6 +318,418 @@ bool SpawnSelfUpdateHelper(const base::FilePath& zip_path,
     }
     return false;
   }
+  return true;
+}
+
+bool SpawnSelfUpdateHelperFromStagedApp(const base::FilePath& staged_app_path,
+                                        const base::FilePath& staging_dir,
+                                        const base::FilePath& target_app_path,
+                                        std::string* error_out) {
+  if (staged_app_path.empty() || staging_dir.empty() ||
+      target_app_path.empty()) {
+    if (error_out) {
+      *error_out = "Invalid staged app or target bundle path.";
+    }
+    return false;
+  }
+
+  // Pass all paths strictly as positional parameters ($1..$4), never
+  // interpolated into shell source.
+  NSString* script =
+      @"set -u\n"
+       "OLD_PID=\"$1\"\n"
+       "TARGET=\"$2\"\n"
+       "STAGED_APP=\"$3\"\n"
+       "STAGING_DIR=\"$4\"\n"
+       "BACKUP=\"${TARGET}.velvy-backup-${OLD_PID}\"\n"
+       "for i in $(seq 1 150); do kill -0 \"$OLD_PID\" 2>/dev/null || break; sleep 0.2; done\n"
+       "if kill -0 \"$OLD_PID\" 2>/dev/null; then exit 1; fi\n"
+       "sleep 0.25\n"
+       "[ -d \"$STAGED_APP\" ] || exit 1\n"
+       "BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$STAGED_APP/Contents/Info.plist\" 2>/dev/null || true)\n"
+       "[ \"$BID\" = 'studio.supervise.velvy' ] || { rm -rf \"$STAGING_DIR\"; exit 1; }\n"
+       "if [ -e \"$BACKUP\" ]; then rm -rf \"$BACKUP\" 2>/dev/null || true; fi\n"
+       "mv \"$TARGET\" \"$BACKUP\" || { rm -rf \"$STAGING_DIR\"; exit 1; }\n"
+       "if ! mv \"$STAGED_APP\" \"$TARGET\"; then mv \"$BACKUP\" \"$TARGET\" 2>/dev/null || true; rm -rf \"$STAGING_DIR\"; exit 1; fi\n"
+       "/usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n"
+       "/usr/bin/open -n \"$TARGET\" 2>/dev/null || true\n"
+       "sleep 1\n"
+       "rm -rf \"$BACKUP\" \"$STAGING_DIR\" 2>/dev/null || true\n";
+
+  NSTask* task = [[NSTask alloc] init];
+  task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+  task.arguments = @[
+    @"-c", script, @"--", [NSString stringWithFormat:@"%d", getpid()],
+    base::SysUTF8ToNSString(target_app_path.value()),
+    base::SysUTF8ToNSString(staged_app_path.value()),
+    base::SysUTF8ToNSString(staging_dir.value())
+  ];
+  NSFileHandle* dev_null = [NSFileHandle fileHandleWithNullDevice];
+  task.standardInput = dev_null;
+  task.standardOutput = dev_null;
+  task.standardError = dev_null;
+  NSError* err = nil;
+  if (![task launchAndReturnError:&err]) {
+    if (error_out) {
+      *error_out = err && err.localizedDescription
+                       ? base::SysNSStringToUTF8(err.localizedDescription)
+                       : "Failed to launch update helper.";
+    }
+    return false;
+  }
+  return true;
+}
+
+std::string PickLocalUpdatePackageDialog() {
+  NSOpenPanel* panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = YES;
+  panel.canChooseDirectories = NO;
+  panel.allowsMultipleSelection = NO;
+  panel.treatsFilePackagesAsDirectories = NO;
+  panel.message =
+      @"Choose a local Velvy .zip archive, .dmg image, or Velvy.app bundle.";
+  panel.prompt = @"Select Update";
+
+  NSMutableArray<UTType*>* types = [NSMutableArray array];
+  if (UTTypeZIP) {
+    [types addObject:UTTypeZIP];
+  }
+  if (UTTypeApplicationBundle) {
+    [types addObject:UTTypeApplicationBundle];
+  }
+  if (UTType* dmg_ut = [UTType typeWithFilenameExtension:@"dmg"]) {
+    [types addObject:dmg_ut];
+  }
+  if ([types count] > 0) {
+    panel.allowedContentTypes = types;
+  }
+
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    return base::SysNSStringToUTF8(panel.URL.path);
+  }
+  return "";
+}
+
+bool ReadAppBundleMetadata(const base::FilePath& app_path,
+                           std::string* bundle_id_out,
+                           std::string* version_out,
+                           std::string* executable_out) {
+  @autoreleasepool {
+    base::FilePath plist_path =
+        app_path.Append("Contents").Append("Info.plist");
+    NSDictionary* dict = [NSDictionary
+        dictionaryWithContentsOfFile:base::SysUTF8ToNSString(
+                                         plist_path.value())];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+      return false;
+    }
+    id bid = [dict objectForKey:@"CFBundleIdentifier"];
+    id ver = [dict objectForKey:@"CFBundleShortVersionString"];
+    id exec = [dict objectForKey:@"CFBundleExecutable"];
+    if (bundle_id_out) {
+      *bundle_id_out = [bid isKindOfClass:[NSString class]]
+                           ? base::SysNSStringToUTF8((NSString*)bid)
+                           : "";
+    }
+    if (version_out) {
+      *version_out = [ver isKindOfClass:[NSString class]]
+                         ? base::SysNSStringToUTF8((NSString*)ver)
+                         : "";
+    }
+    if (executable_out) {
+      *executable_out = [exec isKindOfClass:[NSString class]]
+                            ? base::SysNSStringToUTF8((NSString*)exec)
+                            : "";
+    }
+    return true;
+  }
+}
+
+namespace {
+
+bool RunMacSubprocess(NSString* executable,
+                      NSArray<NSString*>* args,
+                      std::string* error_out) {
+  @autoreleasepool {
+    NSTask* task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:executable];
+    task.arguments = args;
+    NSFileHandle* dev_null = [NSFileHandle fileHandleWithNullDevice];
+    NSPipe* err_pipe = [NSPipe pipe];
+    task.standardInput = dev_null;
+    task.standardOutput = dev_null;
+    task.standardError = err_pipe;
+
+    NSError* launch_err = nil;
+    if (![task launchAndReturnError:&launch_err]) {
+      if (error_out) {
+        *error_out =
+            launch_err && launch_err.localizedDescription
+                ? base::SysNSStringToUTF8(launch_err.localizedDescription)
+                : "Failed to launch macOS helper process.";
+      }
+      return false;
+    }
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) {
+      NSData* err_data = [[err_pipe fileHandleForReading] readDataToEndOfFile];
+      NSString* err_str =
+          err_data ? [[NSString alloc] initWithData:err_data
+                                           encoding:NSUTF8StringEncoding]
+                   : nil;
+      if (error_out) {
+        std::string msg = err_str ? base::SysNSStringToUTF8(err_str) : "";
+        base::TrimWhitespaceASCII(msg, base::TRIM_ALL, &msg);
+        *error_out = msg.empty() ? "Archive extraction or copy failed." : msg;
+      }
+      return false;
+    }
+    return true;
+  }
+}
+
+base::FilePath FindExtractedAppBundleInDir(const base::FilePath& dir) {
+  base::FilePath direct = dir.Append("Velvy.app");
+  if (base::DirectoryExists(direct)) {
+    return direct;
+  }
+  base::FileEnumerator e1(dir, false, base::FileEnumerator::DIRECTORIES);
+  for (base::FilePath entry = e1.Next(); !entry.empty(); entry = e1.Next()) {
+    if (base::ToLowerASCII(entry.Extension()) == ".app") {
+      return entry;
+    }
+    base::FilePath nested = entry.Append("Velvy.app");
+    if (base::DirectoryExists(nested)) {
+      return nested;
+    }
+  }
+  return base::FilePath();
+}
+
+bool ValidateVelvyBundle(const base::FilePath& app_path,
+                         std::string* version_out,
+                         std::string* error_out) {
+  std::string bid, ver, exec;
+  if (!ReadAppBundleMetadata(app_path, &bid, &ver, &exec)) {
+    if (error_out) {
+      *error_out = "Selected Velvy.app is missing Contents/Info.plist.";
+    }
+    return false;
+  }
+  if (bid != "studio.supervise.velvy") {
+    if (error_out) {
+      *error_out = "Unexpected bundle identifier (" +
+                   (bid.empty() ? std::string("missing") : bid) +
+                   ") — expected studio.supervise.velvy.";
+    }
+    return false;
+  }
+  if (exec.empty() || exec.find('/') != std::string::npos ||
+      exec.find("..") != std::string::npos) {
+    if (error_out) {
+      *error_out = "Invalid CFBundleExecutable in Velvy.app.";
+    }
+    return false;
+  }
+  base::FilePath exe_path =
+      app_path.Append("Contents").Append("MacOS").Append(exec);
+  if (!base::PathExists(exe_path) || base::DirectoryExists(exe_path)) {
+    if (error_out) {
+      *error_out = "Velvy.app bundle is incomplete (missing Contents/MacOS/" +
+                   exec + ").";
+    }
+    return false;
+  }
+  base::TrimWhitespaceASCII(ver, base::TRIM_ALL, &ver);
+  if (ver.empty()) {
+    if (error_out) {
+      *error_out = "Velvy.app is missing CFBundleShortVersionString.";
+    }
+    return false;
+  }
+  if (version_out) {
+    *version_out = ver;
+  }
+  return true;
+}
+
+bool ComputeFileSha256Hex(const base::FilePath& file_path,
+                          std::string* sha256_out,
+                          int64_t* size_out) {
+  base::File f(file_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) {
+    return false;
+  }
+  const int64_t len = f.GetLength();
+  if (len < 0) {
+    return false;
+  }
+  std::array<uint8_t, crypto::hash::kSha256Size> digest{};
+  if (!crypto::hash::HashFile(crypto::hash::kSha256, &f, digest)) {
+    return false;
+  }
+  if (sha256_out) {
+    *sha256_out = base::ToLowerASCII(base::HexEncode(digest));
+  }
+  if (size_out) {
+    *size_out = len;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool StageLocalUpdatePackage(const base::FilePath& source_path,
+                             const base::FilePath& staging_dir,
+                             base::FilePath* staged_app_out,
+                             std::string* version_out,
+                             std::string* sha256_out,
+                             int64_t* size_out,
+                             std::string* error_out) {
+  constexpr int64_t kMaxArchiveBytes = 512LL * 1024LL * 1024LL;
+  if (source_path.empty() || !base::PathExists(source_path)) {
+    if (error_out) *error_out = "Selected local update file was not found.";
+    return false;
+  }
+  const std::string ext = base::ToLowerASCII(source_path.Extension());
+  const bool is_zip = (ext == ".zip");
+  const bool is_app = (ext == ".app");
+  const bool is_dmg = (ext == ".dmg");
+  if (!is_zip && !is_app && !is_dmg) {
+    if (error_out) {
+      *error_out =
+          "Unsupported file type — choose a Velvy .zip, .dmg, or Velvy.app bundle.";
+    }
+    return false;
+  }
+
+  base::FilePath extract_dir = staging_dir.Append("extracted");
+  if (!base::CreateDirectory(extract_dir)) {
+    if (error_out) *error_out = "Failed to create temporary staging directory.";
+    return false;
+  }
+
+  base::FilePath staged_app;
+  std::string sha256_hex;
+  int64_t file_size = 0;
+
+  if (is_zip) {
+    std::optional<int64_t> sz = base::GetFileSize(source_path);
+    if (!sz.has_value() || *sz <= 0 || *sz > kMaxArchiveBytes) {
+      if (error_out) {
+        *error_out = "Selected .zip archive is invalid or exceeds 512 MB.";
+      }
+      return false;
+    }
+    if (!ComputeFileSha256Hex(source_path, &sha256_hex, &file_size)) {
+      if (error_out) *error_out = "Failed to read selected .zip archive.";
+      return false;
+    }
+    if (!RunMacSubprocess(
+            @"/usr/bin/ditto",
+            @[
+              @"-x", @"-k", base::SysUTF8ToNSString(source_path.value()),
+              base::SysUTF8ToNSString(extract_dir.value())
+            ],
+            error_out)) {
+      return false;
+    }
+    staged_app = FindExtractedAppBundleInDir(extract_dir);
+  } else if (is_app) {
+    if (!base::DirectoryExists(source_path)) {
+      if (error_out) {
+        *error_out = "Selected .app path is not an application bundle.";
+      }
+      return false;
+    }
+    // Fail fast before copying if the selected bundle is not Velvy.
+    std::string pre_ver;
+    if (!ValidateVelvyBundle(source_path, &pre_ver, error_out)) {
+      return false;
+    }
+    base::FilePath dest_app = extract_dir.Append("Velvy.app");
+    if (!RunMacSubprocess(
+            @"/usr/bin/ditto",
+            @[
+              base::SysUTF8ToNSString(source_path.value()),
+              base::SysUTF8ToNSString(dest_app.value())
+            ],
+            error_out)) {
+      return false;
+    }
+    staged_app = dest_app;
+  } else if (is_dmg) {
+    std::optional<int64_t> sz = base::GetFileSize(source_path);
+    if (!sz.has_value() || *sz <= 0 || *sz > kMaxArchiveBytes) {
+      if (error_out) {
+        *error_out = "Selected .dmg image is invalid or exceeds 512 MB.";
+      }
+      return false;
+    }
+    if (!ComputeFileSha256Hex(source_path, &sha256_hex, &file_size)) {
+      if (error_out) *error_out = "Failed to read selected .dmg image.";
+      return false;
+    }
+    base::FilePath mount_dir = staging_dir.Append("dmg-mount");
+    if (!base::CreateDirectory(mount_dir)) {
+      if (error_out) *error_out = "Failed to create DMG mount directory.";
+      return false;
+    }
+    if (!RunMacSubprocess(
+            @"/usr/bin/hdiutil",
+            @[
+              @"attach", @"-nobrowse", @"-readonly", @"-mountpoint",
+              base::SysUTF8ToNSString(mount_dir.value()),
+              base::SysUTF8ToNSString(source_path.value())
+            ],
+            error_out)) {
+      return false;
+    }
+    bool copy_ok = false;
+    base::FilePath dmg_app = FindExtractedAppBundleInDir(mount_dir);
+    if (dmg_app.empty()) {
+      if (error_out) *error_out = "Disk image did not contain Velvy.app.";
+    } else {
+      std::string pre_ver;
+      if (ValidateVelvyBundle(dmg_app, &pre_ver, error_out)) {
+        base::FilePath dest_app = extract_dir.Append("Velvy.app");
+        copy_ok = RunMacSubprocess(
+            @"/usr/bin/ditto",
+            @[
+              base::SysUTF8ToNSString(dmg_app.value()),
+              base::SysUTF8ToNSString(dest_app.value())
+            ],
+            error_out);
+        if (copy_ok) {
+          staged_app = dest_app;
+        }
+      }
+    }
+    std::string detach_err;
+    RunMacSubprocess(
+        @"/usr/bin/hdiutil",
+        @[ @"detach", @"-force", base::SysUTF8ToNSString(mount_dir.value()) ],
+        &detach_err);
+    if (!copy_ok) {
+      return false;
+    }
+  }
+
+  if (staged_app.empty()) {
+    if (error_out) {
+      *error_out = "Selected local package did not contain Velvy.app.";
+    }
+    return false;
+  }
+  std::string verified_ver;
+  if (!ValidateVelvyBundle(staged_app, &verified_ver, error_out)) {
+    return false;
+  }
+
+  if (staged_app_out) *staged_app_out = staged_app;
+  if (version_out) *version_out = verified_ver;
+  if (sha256_out) *sha256_out = sha256_hex;
+  if (size_out) *size_out = file_size;
   return true;
 }
 

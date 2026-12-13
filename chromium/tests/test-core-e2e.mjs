@@ -120,6 +120,26 @@ await new Promise((r) => httpsServer.listen(0, '127.0.0.1', r));
 const baseUrl = `http://127.0.0.1:${server.address().port}`;
 const httpsBaseUrl = `https://127.0.0.1:${httpsServer.address().port}`;
 
+// Build a minimal valid Velvy.app .zip archive inside env.tmpRoot to test the
+// hidden 3-click Local Velvy Updater end-to-end without touching GitHub or source files.
+const mockLocalAppDir = path.join(env.tmpRoot, 'local-pkg-src', 'Velvy.app');
+fs.mkdirSync(path.join(mockLocalAppDir, 'Contents', 'MacOS'), { recursive: true });
+fs.writeFileSync(
+  path.join(mockLocalAppDir, 'Contents', 'Info.plist'),
+  `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>studio.supervise.velvy</string>
+  <key>CFBundleShortVersionString</key><string>0.1.99</string>
+  <key>CFBundleExecutable</key><string>Chromium</string>
+</dict></plist>`
+);
+fs.writeFileSync(path.join(mockLocalAppDir, 'Contents', 'MacOS', 'Chromium'), '#!/bin/sh\nexit 0\n', {
+  mode: 0o755
+});
+const mockLocalZipPath = path.join(env.tmpRoot, 'Velvy-0.1.99-arm64.zip');
+execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', mockLocalAppDir, mockLocalZipPath]);
+
 let proc = null;
 
 try {
@@ -127,7 +147,8 @@ try {
     appBin: APP_BIN,
     userDataDir: env.userDataDir,
     fakeHome: env.fakeHome,
-    cdpPort: CDP_PORT
+    cdpPort: CDP_PORT,
+    extraEnv: { VELVY_TEST_LOCAL_UPDATE_PATH: mockLocalZipPath }
   });
   proc = launched.proc;
 
@@ -778,6 +799,46 @@ try {
       `liveSug=${liveSug.length}, update=${updateState?.status}`
     );
   }
+
+  // 18b. Hidden 3-click Settings gear Local Velvy Updater (.zip validation, staging & cancel)
+  await shell.eval(`window.velvy.showOverlay({ type: 'settings', initialTab: 'about' })`);
+  await sleep(300);
+  const hadCheckBtnBefore = await overlay.eval(
+    `[...document.querySelectorAll('button')].some((b) => b.textContent.includes('Check for Updates'))`
+  );
+  // Triple-click the Settings gear icon in SettingsModal sidebar header
+  await overlay.eval(`(() => {
+    const icon = document.querySelector('aside svg.lucide-settings');
+    const box = icon?.closest('div');
+    if (box) { box.click(); box.click(); box.click(); }
+  })()`);
+  await sleep(250);
+  const hasLocalBtnAfter3Clicks = await overlay.eval(
+    `[...document.querySelectorAll('button')].some((b) => b.textContent.includes('Update from Local'))`
+  );
+  const localReady = await shell.eval('window.velvy.selectLocalAppUpdate()', false, 15000);
+  await sleep(200);
+  const readyCardVisible = await overlay.eval(
+    `document.body.innerText.includes('Velvy v0.1.99 Verified & Ready') && document.body.innerText.includes('Local Package')`
+  );
+  const afterCancel = await shell.eval('window.velvy.cancelAppUpdate()');
+  await shell.eval('window.velvy.hideOverlay()');
+  await sleep(150);
+  const sourceZipStillIntact = fs.existsSync(mockLocalZipPath);
+  record(
+    '18b. Hidden 3-click gear Local Velvy Updater (UI toggle, .zip bundle verify, ready & cancel)',
+    hadCheckBtnBefore &&
+      hasLocalBtnAfter3Clicks &&
+      localReady?.status === 'ready' &&
+      localReady?.available?.version === '0.1.99' &&
+      localReady?.available?.releaseUrl === '' &&
+      /^[0-9a-f]{64}$/i.test(localReady?.available?.sha256 || '') &&
+      readyCardVisible &&
+      afterCancel?.status === 'idle' &&
+      afterCancel?.available === null &&
+      sourceZipStillIntact,
+    `ver=${localReady?.available?.version}, status=${localReady?.status}->${afterCancel?.status}`
+  );
 
   // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
   loginCdp.close();

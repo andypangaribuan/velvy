@@ -8,6 +8,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Columns2,
   Copy,
@@ -56,6 +58,7 @@ import {
   countBookmarkNodes,
   filterBookmarkTree,
   findBookmarkNodeById,
+  getBookmarkFolderCollapseSummary,
   isBookmarkFolder,
   isDescendantOfFolder,
   MAX_BOOKMARK_FOLDER_DEPTH
@@ -1376,8 +1379,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         onClick={() => void window.velvy.toggleAppMode(focusedTab.id)}
                         title={
                           focusedTab.appMode
-                            ? 'IDE Shortcut Passthrough ON: Cmd+W/P/F/K go to app. Use Cmd+Opt+... for Velvy. Click to disable.'
-                            : 'Normal Browser Shortcuts. Click to enable IDE Shortcut Passthrough for code-server.'
+                            ? 'IDE Shortcut Passthrough ON: All shortcuts (except ⌘Q to quit) are sent directly to this page. Click to disable.'
+                            : 'Normal Browser Shortcuts. Click to enable IDE Shortcut Passthrough (all shortcuts except ⌘Q go to page).'
                         }
                         className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium border transition-colors shrink-0 ${
                           focusedTab.appMode
@@ -1602,6 +1605,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </span>
                       </button>
                     )}
+
+                    {/* Expand All / Collapse All Folders & Sub-Folders */}
+                    {(() => {
+                      if (bookmarkFilter.trim()) return null;
+                      const folderSummary = getBookmarkFolderCollapseSummary(activeSpace.bookmarks);
+                      if (folderSummary.totalFolders === 0) return null;
+                      return (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={!folderSummary.hasCollapsed}
+                            onClick={() =>
+                              void window.velvy.setAllBookmarkFoldersCollapsed(
+                                activeSpace.id,
+                                false
+                              )
+                            }
+                            title="Expand all bookmark folders and sub-folders"
+                            className="flex-1 flex items-center justify-center gap-1 py-1 px-2 rounded-md text-[10px] font-medium bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-40 disabled:pointer-events-none text-white/70 hover:text-white border border-white/[0.06] transition-colors"
+                          >
+                            <ChevronsUpDown className="w-3 h-3 shrink-0" />
+                            <span>Expand All</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!folderSummary.hasExpanded}
+                            onClick={() =>
+                              void window.velvy.setAllBookmarkFoldersCollapsed(
+                                activeSpace.id,
+                                true
+                              )
+                            }
+                            title="Collapse all bookmark folders and sub-folders"
+                            className="flex-1 flex items-center justify-center gap-1 py-1 px-2 rounded-md text-[10px] font-medium bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-40 disabled:pointer-events-none text-white/70 hover:text-white border border-white/[0.06] transition-colors"
+                          >
+                            <ChevronsDownUp className="w-3 h-3 shrink-0" />
+                            <span>Collapse All</span>
+                          </button>
+                        </div>
+                      );
+                    })()}
 
                     {/* Top-Level Drop Strip (shown only while dragging a nested bookmark/folder) */}
                     {dragItem?.kind === 'bookmark' && dragItem.parentId !== null && (

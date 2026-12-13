@@ -68,6 +68,7 @@ import {
   isBookmarkLeaf,
   MAX_BOOKMARK_FOLDER_DEPTH,
   moveBookmarkNode,
+  setAllBookmarkFoldersCollapsed,
   removeBookmarkNodeById,
   reorderBookmarkNodeBefore
 } from '@shared/bookmarks';
@@ -1354,6 +1355,7 @@ export class BrowserController {
         if (!tabId) return false;
         return Boolean(this.tabs.get(tabId)?.info.appMode);
       },
+      isFocusedTabAppMode: () => Boolean(this.getFocusedTab()?.info.appMode),
       isOverlayOpen: () => this.overlay !== null || this.glance !== null,
       hasDomOverlayOpen: () => this.overlay !== null && this.overlay.type !== 'tab-switcher',
       isBlockingModalOpen: () =>
@@ -1523,7 +1525,14 @@ export class BrowserController {
         if (this.isPrivateWindow) return;
         this.setOverlay({ type: 'extensions' });
       },
-      openShortcutsHelp: () => this.setOverlay({ type: 'shortcuts' })
+      openShortcutsHelp: () => this.setOverlay({ type: 'shortcuts' }),
+      hideApp: () => app.hide(),
+      minimizeWindow: () => {
+        if (!this.win.isDestroyed()) this.win.minimize();
+      },
+      toggleFullScreen: () => {
+        if (!this.win.isDestroyed()) this.win.setFullScreen(!this.win.isFullScreen());
+      }
     };
   }
 
@@ -3176,6 +3185,18 @@ export class BrowserController {
     if (changed) this.scheduleBroadcast();
   }
 
+  setAllBookmarkFoldersCollapsed(spaceId: string, collapsed: boolean): void {
+    let changed = false;
+    this.configStore.update((draft) => {
+      const space = draft.spaces.find((s) => s.id === spaceId);
+      if (!space) return;
+      if (setAllBookmarkFoldersCollapsed(space.bookmarks, Boolean(collapsed))) {
+        changed = true;
+      }
+    });
+    if (changed) this.scheduleBroadcast();
+  }
+
   moveBookmarkItem(
     spaceId: string,
     itemId: string,
@@ -3335,6 +3356,12 @@ export class BrowserController {
         const fav = space?.favorites.find((f) => f.id === tab.info.favoriteId);
         if (fav) fav.appMode = tab.info.appMode;
       });
+    }
+    if (!this.overlay && !this.glance && tab === this.getFocusedTab()) {
+      const wc = tab.view?.webContents;
+      if (wc && !wc.isDestroyed()) {
+        wc.focus();
+      }
     }
     this.schedulePersistSession();
     this.scheduleBroadcast();

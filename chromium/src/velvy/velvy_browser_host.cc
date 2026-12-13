@@ -666,6 +666,27 @@ bool RemoveBookmarkNodeByIdRecursive(base::ListValue* list,
   return false;
 }
 
+bool SetAllBookmarkFoldersCollapsedRecursive(base::ListValue* list,
+                                             bool collapsed,
+                                             int depth = 0) {
+  if (!list || depth > kMaxBookmarkFolderDepth + 2) return false;
+  bool changed = false;
+  for (auto& item : *list) {
+    if (!item.is_dict()) continue;
+    auto& d = item.GetDict();
+    if (!IsBookmarkFolderDict(d)) continue;
+    if (d.FindBool("collapsed").value_or(false) != collapsed) {
+      d.Set("collapsed", collapsed);
+      changed = true;
+    }
+    if (SetAllBookmarkFoldersCollapsedRecursive(d.FindList("children"),
+                                                collapsed, depth + 1)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 int CountBookmarkNodesRecursive(const base::ListValue* list, int depth = 0) {
   if (!list || depth > kMaxBookmarkFolderDepth + 2) return 0;
   int total = 0;
@@ -1243,6 +1264,12 @@ class VelvyBrowserHost::TabObserver : public content::WebContentsObserver {
     if (!next_pane.empty() && host_->space_focused_pane_[sp] != next_pane) {
       host_->space_focused_pane_[sp] = next_pane;
       host_->ScheduleSnapshotBroadcast();
+    }
+    if (host_->browser_view_ && host_->shell_web_view_) {
+      if (auto* fm = host_->browser_view_->GetFocusManager();
+          fm && fm->GetFocusedView() == host_->shell_web_view_) {
+        fm->ClearFocus();
+      }
     }
   }
   void DidFinishNavigation(content::NavigationHandle* handle) override {
@@ -2263,11 +2290,35 @@ std::string VelvyBrowserHost::ResolveShortcutCombo(
 }
 
 bool VelvyBrowserHost::IsIdeModeActive() const {
-  if (overlay_state_.has_value()) {
+  if (overlay_state_.has_value() || glance_active_) {
     return false;
   }
   const TabRecord* focused = GetFocusedTab();
   return focused && focused->app_mode;
+}
+
+bool VelvyBrowserHost::IsIdeFullPassthroughActive() const {
+  return IsIdeModeActive() && dragging_resize_.empty();
+}
+
+void VelvyBrowserHost::FocusTabWebContents(content::WebContents* wc) {
+  if (!wc || !browser_view_) return;
+  if (auto* fm = browser_view_->GetFocusManager()) {
+    views::View* fv = fm->GetFocusedView();
+    if ((shell_web_view_ && fv == shell_web_view_) ||
+        (overlay_web_view_ && fv == overlay_web_view_)) {
+      fm->ClearFocus();
+    }
+  }
+  if (split_right_web_view_ && split_right_web_view_->GetVisible() &&
+      split_right_web_view_->GetWebContents() == wc) {
+    split_right_web_view_->RequestFocus();
+  } else if (auto* mcv = browser_view_->multi_contents_view()) {
+    if (auto* acv = mcv->GetActiveContentsView()) {
+      acv->RequestFocus();
+    }
+  }
+  wc->Focus();
 }
 
 bool VelvyBrowserHost::IsTabSwitcherOpen() const {
@@ -2304,8 +2355,13 @@ bool VelvyBrowserHost::IsOverlayFocused() const {
 
 bool VelvyBrowserHost::IsShellOrOverlayFocused() const {
   if (IsOverlayFocused()) return true;
+  if (auto* tab_wc = GetFocusedTabWebContents()) {
+    if (auto* tab_rwhv = tab_wc->GetRenderWidgetHostView();
+        tab_rwhv && tab_rwhv->HasFocus()) {
+      return false;
+    }
+  }
   if (shell_web_view_) {
-    if (shell_web_view_->HasFocus()) return true;
     if (auto* wc = shell_web_view_->GetWebContents()) {
       if (auto* rwhv = wc->GetRenderWidgetHostView(); rwhv && rwhv->HasFocus()) {
         return true;
@@ -2354,7 +2410,7 @@ void VelvyBrowserHost::ToggleSidebar() {
   LayoutBrowserView();
   if (next_collapsed && !overlay_state_.has_value()) {
     if (auto* wc = GetFocusedTabWebContents()) {
-      wc->Focus();
+      FocusTabWebContents(wc);
     }
   }
   BroadcastSnapshotNow();
@@ -2402,7 +2458,7 @@ void VelvyBrowserHost::CycleSpace(int delta) {
   store->Save();
   SyncActiveWebContentsToTabStrip();
   if (auto* wc = GetFocusedTabWebContents()) {
-    wc->Focus();
+    FocusTabWebContents(wc);
   } else if (shell_web_view_) {
     shell_web_view_->RequestFocus();
     if (shell_web_view_->GetWebContents()) {
@@ -2528,7 +2584,7 @@ void VelvyBrowserHost::SetSidebarPeek(bool peeking) {
   BroadcastSnapshotNow();
   if (!peeking && !overlay_state_.has_value()) {
     if (auto* wc = GetFocusedTabWebContents()) {
-      wc->Focus();
+      FocusTabWebContents(wc);
     }
   }
 }
@@ -2705,7 +2761,7 @@ void VelvyBrowserHost::DismissOverlay() {
   overlay_state_.reset();
   LayoutBrowserView();
   if (auto* wc = GetFocusedTabWebContents()) {
-    wc->Focus();
+    FocusTabWebContents(wc);
   } else if (shell_web_view_ && shell_web_view_->GetWebContents()) {
     shell_web_view_->RequestFocus();
     shell_web_view_->GetWebContents()->Focus();
@@ -2793,6 +2849,34 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
   }
 
   const bool switcher_open = IsTabSwitcherOpen();
+  const bool transient_bar_open = IsTransientBarOpen();
+
+  // Full IDE Mode passthrough: whenever the active tab is in IDE Mode
+  // (e.g. code-server) and no Velvy overlay/switcher/bar/Glance/drag is active,
+  // send EVERY shortcut (except Cmd+Q, handled by macOS Quit) straight to the
+  // IDE page — including Ctrl+Tab and Cmd+Opt+* chords.
+  if (!switcher_open && !transient_bar_open && IsIdeFullPassthroughActive()) {
+    const bool is_quit =
+        ev.cmd && !ev.ctrl && !ev.opt && !ev.shift && ev.key_token == "Q";
+    // If the Sidebar momentarily held OS focus (e.g. user clicked >_ IDE or a
+    // sidebar item without clicking back into code-server yet), transfer OS
+    // focus to the IDE tab BEFORE AppKit dispatches this shortcut so the IDE
+    // page receives it immediately on the very first keypress!
+    if (!force_shell_or_overlay && !is_quit && (ev.ctrl || ev.cmd || ev.opt) &&
+        IsShellOrOverlayFocused()) {
+      const bool is_text_edit =
+          ev.cmd && !ev.ctrl && !ev.opt &&
+          (ev.key_token == "A" || ev.key_token == "C" || ev.key_token == "V" ||
+           ev.key_token == "X" || ev.key_token == "Z");
+      if (!is_text_edit) {
+        if (auto* ide_wc = GetFocusedTabWebContents()) {
+          FocusTabWebContents(ide_wc);
+        }
+      }
+    }
+    return false;
+  }
+
   const std::string combo = BuildCanonicalCombo(ev);
 
   // Fast O(1) bailout on plain typing (no Cmd/Ctrl/Opt modifier, not Fn key).
@@ -2854,7 +2938,7 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
 
   // While Command Bar or Find Bar is open: allow Cmd+W to close bar and
   // Cmd+T/L/F to switch/re-focus bars, while leaving Cmd+A/C/V/X/Z untouched.
-  if (IsTransientBarOpen()) {
+  if (transient_bar_open) {
     if (ev.is_repeat) return false;
     if (hit("closeTab") || hit("ideCloseTab")) {
       DismissOverlay();
@@ -2875,19 +2959,15 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
     return false;
   }
 
-  const bool ide_passthrough =
-      IsIdeModeActive() && !force_shell_or_overlay && !IsShellOrOverlayFocused();
-
   // Only allow Zoom shortcuts to auto-repeat on key hold; swallow repeated
   // triggers of Velvy shortcuts so they never leak to stock Chrome NSMenu!
   if (ev.is_repeat) {
-    if (!ide_passthrough &&
-        (hit("zoomIn") ||
-         (ev.cmd && ev.shift && !ev.ctrl && !ev.opt && ev.key_token == "="))) {
+    if (hit("zoomIn") ||
+        (ev.cmd && ev.shift && !ev.ctrl && !ev.opt && ev.key_token == "=")) {
       AdjustFocusedTabZoom(+1);
       return true;
     }
-    if (!ide_passthrough && hit("zoomOut")) {
+    if (hit("zoomOut")) {
       AdjustFocusedTabZoom(-1);
       return true;
     }
@@ -2899,7 +2979,7 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
   }
 
   // -------------------------------------------------------------------------
-  // 1. Universal / IDE-Safe Shortcuts (work in both Normal & code-server IDE)
+  // 1. Alternate / Sidebar Chords (Normal Mode & when Sidebar/Shell has focus)
   // -------------------------------------------------------------------------
   if (hit("ideToggleSidebar")) {
     ToggleSidebar();
@@ -2956,17 +3036,11 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
     CycleSpace(+1);
     return true;
   }
-  // Cmd+Opt+1..9 -> Favorites even in IDE Mode
+  // Cmd+Opt+1..9 -> Favorites (Normal Mode / Sidebar focus)
   if (ev.cmd && ev.opt && !ev.ctrl && !ev.shift && ev.key_token.size() == 1 &&
       ev.key_token[0] >= '1' && ev.key_token[0] <= '9') {
     OpenFavoriteByIndex(static_cast<size_t>(ev.key_token[0] - '1'));
     return true;
-  }
-
-  // In IDE Mode (e.g. code-server), let all Normal Mode shortcuts pass straight
-  // through to the web editor when the editor tab has focus!
-  if (ide_passthrough) {
-    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -3102,28 +3176,20 @@ std::optional<bool> VelvyBrowserHost::OverrideReservedCommand(
   if (shortcut_recording_) {
     return false;
   }
+  // Full IDE Mode passthrough: ONLY Cmd+Q (IDC_EXIT) stays browser-reserved;
+  // every other Chrome/macOS command (Ctrl+Tab, Cmd+W/T/N/H/M/,, Cmd+Opt+*,
+  // Cmd+1..9, etc.) goes straight to the IDE page!
+  if (IsIdeFullPassthroughActive()) {
+    if (command_id == IDC_EXIT) {
+      return true;
+    }
+    return false;
+  }
   if (command_id == IDC_CYCLE_TO_NEXT_TAB ||
       command_id == IDC_CYCLE_TO_PREV_TAB ||
       command_id == IDC_SELECT_NEXT_TAB ||
       command_id == IDC_SELECT_PREVIOUS_TAB) {
     return true;
-  }
-  if (IsIdeModeActive()) {
-    switch (command_id) {
-      case IDC_CLOSE_TAB:
-      case IDC_NEW_TAB:
-      case IDC_FOCUS_LOCATION:
-      case IDC_FIND:
-      case IDC_PRINT:
-      case IDC_RELOAD:
-      case IDC_RELOAD_BYPASSING_CACHE:
-      case IDC_STOP:
-      case IDC_BOOKMARK_THIS_TAB:
-      case IDC_BOOKMARK_ALL_TABS:
-        return false;
-      default:
-        break;
-    }
   }
   // Ensure macOS Fullscreen never disables Velvy's core browser shortcuts
   // (Chrome disables reserved commands when toolbar is hidden in fullscreen).
@@ -3187,15 +3253,17 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
     return true;
   }
 
-  const bool ide_mode = IsIdeModeActive();
+  const bool ide_mode = IsIdeFullPassthroughActive();
 
   switch (command_id) {
     case IDC_CYCLE_TO_NEXT_TAB:
     case IDC_SELECT_NEXT_TAB:
+      if (ide_mode) return true;
       OpenTabSwitcher(/*reverse=*/false);
       return true;
     case IDC_CYCLE_TO_PREV_TAB:
     case IDC_SELECT_PREVIOUS_TAB:
+      if (ide_mode) return true;
       OpenTabSwitcher(/*reverse=*/true);
       return true;
 
@@ -3346,9 +3414,42 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
   }
 }
 
+bool VelvyBrowserHost::ShouldAbsorbUnhandledKeyboardEvent(
+    const input::NativeWebKeyboardEvent& event) const {
+  // Full IDE Mode passthrough: if an IDE tab did not consume a shortcut, allow
+  // ONLY Cmd+Q (Quit Velvy) and native macOS Edit chords (Cmd+C/V/X/A/Z,
+  // Cmd+Shift+V/Z) to fall through to AppKit / Chrome menus. Every other
+  // shortcut (Ctrl+Tab, Cmd+W/T/N/H/M/,, Ctrl+Cmd+F, Cmd+Opt+*, etc.) is
+  // absorbed so neither Velvy nor Chrome/macOS hijacks it!
+  if (!IsIdeFullPassthroughActive()) {
+    return false;
+  }
+  const int mods = event.GetModifiers();
+  const bool meta = (mods & blink::WebInputEvent::kMetaKey) != 0;
+  const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
+  const bool alt = (mods & blink::WebInputEvent::kAltKey) != 0;
+  const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
+  const bool is_quit =
+      meta && !ctrl && !alt && !shift && event.windows_key_code == ui::VKEY_Q;
+  const bool is_mac_edit =
+      meta && !ctrl && !alt &&
+      ((!shift && (event.windows_key_code == ui::VKEY_C ||
+                   event.windows_key_code == ui::VKEY_V ||
+                   event.windows_key_code == ui::VKEY_X ||
+                   event.windows_key_code == ui::VKEY_A ||
+                   event.windows_key_code == ui::VKEY_Z)) ||
+       (shift && (event.windows_key_code == ui::VKEY_Z ||
+                  event.windows_key_code == ui::VKEY_V)));
+  return !is_quit && !is_mac_edit;
+}
+
 bool VelvyBrowserHost::HandleUnhandledKeyboardEvent(
     content::WebContents* source,
     const input::NativeWebKeyboardEvent& event) {
+  if (source && source == GetFocusedTabWebContents() &&
+      ShouldAbsorbUnhandledKeyboardEvent(event)) {
+    return true;
+  }
   if (browser_view_ && browser_view_->HandleKeyboardEvent(event)) {
     return true;
   }
@@ -4082,7 +4183,7 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     SyncActiveWebContentsToTabStrip();
     CleanupPlaceholderTabs();
     if (!overlay_state_.has_value()) {
-      wc->Focus();
+      FocusTabWebContents(wc);
     }
   } else {
     CleanupPlaceholderTabs();
@@ -4103,13 +4204,13 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
       if (!cur_left.empty() && !cur_right.empty()) {
         if (cur_right == tab_id) {
           space_focused_pane_[sp] = "right";
-          if (tab.web_contents) tab.web_contents->Focus();
+          if (tab.web_contents) FocusTabWebContents(tab.web_contents);
           ScheduleSnapshotBroadcast();
           return;
         }
         if (cur_left == tab_id) {
           space_focused_pane_[sp] = "left";
-          if (tab.web_contents) tab.web_contents->Focus();
+          if (tab.web_contents) FocusTabWebContents(tab.web_contents);
           ScheduleSnapshotBroadcast();
           return;
         }
@@ -4124,7 +4225,7 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
       SyncActiveWebContentsToTabStrip();
       if (!overlay_state_.has_value()) {
         if (auto* target = FindTabById(tab_id); target && target->web_contents) {
-          target->web_contents->Focus();
+          FocusTabWebContents(target->web_contents);
         }
       }
       ScheduleSnapshotBroadcast();
@@ -7248,6 +7349,19 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     return;
   }
 
+  if (channel == "velvy:set-all-bookmark-folders-collapsed" &&
+      args.size() >= 2 && args[0].is_string() && args[1].is_bool()) {
+    if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
+      if (SetAllBookmarkFoldersCollapsedRecursive(sp->FindList("bookmarks"),
+                                                  args[1].GetBool())) {
+        store->Save();
+        BroadcastAllHosts();
+      }
+    }
+    reply_ok();
+    return;
+  }
+
   if (channel == "velvy:move-bookmark-item" && args.size() >= 2 &&
       args[0].is_string() && args[1].is_string()) {
     const std::string target_parent =
@@ -7747,6 +7861,27 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
                           : (GetFocusedTab() ? GetFocusedTab()->id : "");
     if (auto* t = FindTabById(tid)) {
       t->app_mode = !t->app_mode;
+      // Persist appMode on the matching Favorite (matching Electron behavior)
+      if (!t->favorite_id.empty()) {
+        if (auto* sp = FindSpaceDict(store->mutable_config(), t->space_id)) {
+          if (auto* favs = sp->FindList("favorites")) {
+            for (auto& item : *favs) {
+              if (!item.is_dict()) continue;
+              auto& fd = item.GetDict();
+              if (const std::string* fid = fd.FindString("id");
+                  fid && *fid == t->favorite_id) {
+                fd.Set("appMode", t->app_mode);
+                store->Save();
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!overlay_state_.has_value() && !glance_active_ &&
+          t == GetFocusedTab() && t->web_contents) {
+        FocusTabWebContents(t->web_contents);
+      }
       SchedulePersistSession();
       ScheduleSnapshotBroadcast();
     }

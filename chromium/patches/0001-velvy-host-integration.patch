@@ -394,7 +394,7 @@ index 6917e720a4..f53e08aedc 100644
  
  bool AppMenuButton::IsDrawn() const {
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab..3f933eef1e 100644
+index 12c6d09eab..0ad673b059 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -222,6 +222,7 @@
@@ -447,7 +447,17 @@ index 12c6d09eab..3f933eef1e 100644
    if ((event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) &&
        (event.GetType() != blink::WebInputEvent::Type::kKeyUp)) {
      return content::KeyboardEventProcessingResult::NOT_HANDLED;
-@@ -4520,6 +4535,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
+@@ -3210,6 +3225,9 @@ void BrowserView::HandleDragEnded() {
+ }
+ 
+ bool BrowserView::HandleKeyboardEvent(const NativeWebKeyboardEvent& event) {
++  if (velvy_host_ && velvy_host_->ShouldAbsorbUnhandledKeyboardEvent(event)) {
++    return true;
++  }
+   if (browser_widget_->HandleKeyboardEvent(event)) {
+     return true;
+   }
+@@ -4520,6 +4538,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
  }
  
  int BrowserView::NonClientHitTest(const gfx::Point& point) {
@@ -457,7 +467,7 @@ index 12c6d09eab..3f933eef1e 100644
  #if BUILDFLAG(IS_MAC)
    // The top container while in immersive fullscreen on macOS lives in another
    // Widget (OverlayWidgetMac). This means that BrowserView does not need to
-@@ -4800,6 +4818,32 @@ void BrowserView::Layout(PassKey) {
+@@ -4800,6 +4821,32 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -490,7 +500,7 @@ index 12c6d09eab..3f933eef1e 100644
    LayoutSuperclass<views::View>(this);
  
    // TODO(jamescook): Why was this in the middle of layout code?
-@@ -5074,6 +5118,10 @@ void BrowserView::AddedToWidget() {
+@@ -5074,6 +5121,10 @@ void BrowserView::AddedToWidget() {
    fallback_popup_anchor_ = std::make_unique<views::ViewSubregionAnchor>(
        kFallbackPopupAnchorElementId, *this);
  

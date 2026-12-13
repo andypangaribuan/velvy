@@ -640,7 +640,7 @@ try {
   await sleep(150);
   record('11. Custom config.shortcuts override (commandBar = Cmd+K)', customCmdKWorked);
 
-  // 12. IDE Mode (code-server) passthrough + Cmd+Opt+* universal chords
+  // 12. Full IDE Mode (code-server) passthrough — ALL shortcuts except Cmd+Q go to IDE page
   await shell.eval(`window.velvy.openUrl(${JSON.stringify(baseUrl + '/code-server/')}, 'new-tab')`);
   await sleep(700);
   snap = await shell.eval('window.velvy.getSnapshot()');
@@ -652,36 +652,61 @@ try {
   await ideCdp.connect();
   webClients.push(ideCdp);
 
-  dispatchMacKey(ideCdp, { key: 'w', code: 'KeyW', vk: 87, modifiers: 4 });
-  dispatchMacKey(ideCdp, { key: 't', code: 'KeyT', vk: 84, modifiers: 4 });
-  dispatchMacKey(ideCdp, { key: 'f', code: 'KeyF', vk: 70, modifiers: 4 });
-  dispatchMacKey(ideCdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 });
-  await sleep(250);
+  // Send standard browser shortcuts, Ctrl+Tab / Ctrl+Shift+Tab, Cmd+H/M/N/,, AND Cmd+Opt+* chords
+  dispatchMacKey(ideCdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 }); // Ctrl+Tab
+  dispatchMacKey(ideCdp, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 | 8 }); // Ctrl+Shift+Tab
+  dispatchMacKey(ideCdp, { key: 'w', code: 'KeyW', vk: 87, modifiers: 4 }); // Cmd+W
+  dispatchMacKey(ideCdp, { key: 't', code: 'KeyT', vk: 84, modifiers: 4 }); // Cmd+T
+  dispatchMacKey(ideCdp, { key: 'f', code: 'KeyF', vk: 70, modifiers: 4 }); // Cmd+F
+  dispatchMacKey(ideCdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 }); // Cmd+.
+  dispatchMacKey(ideCdp, { key: ',', code: 'Comma', vk: 188, modifiers: 4 }); // Cmd+,
+  dispatchMacKey(ideCdp, { key: 'h', code: 'KeyH', vk: 72, modifiers: 4 }); // Cmd+H
+  dispatchMacKey(ideCdp, { key: 'm', code: 'KeyM', vk: 77, modifiers: 4 }); // Cmd+M
+  dispatchMacKey(ideCdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 | 1 }); // Cmd+Opt+.
+  dispatchMacKey(ideCdp, { key: 't', code: 'KeyT', vk: 84, modifiers: 4 | 1 }); // Cmd+Opt+T
+  dispatchMacKey(ideCdp, { key: 'w', code: 'KeyW', vk: 87, modifiers: 4 | 1 }); // Cmd+Opt+W
+  dispatchMacKey(ideCdp, { key: 'f', code: 'KeyF', vk: 70, modifiers: 4 | 1 }); // Cmd+Opt+F
+  dispatchMacKey(ideCdp, { key: 'a', code: 'KeyA', vk: 65, modifiers: 4 | 1 }); // Cmd+Opt+A
+  dispatchMacKey(ideCdp, { key: 'i', code: 'KeyI', vk: 73, modifiers: 4 | 1 }); // Cmd+Opt+I
+  dispatchMacKey(ideCdp, { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37, modifiers: 4 | 1 }); // Cmd+Opt+Left
+  await sleep(350);
   snap = await shell.eval('window.velvy.getSnapshot()');
   const ideKeys = await ideCdp.eval('window.__ideKeys');
+  const ideStillActive = snap.tabs.find((t) => t.id === ideTab.id);
   const passedAllToIde =
     snap.overlay === null &&
-    snap.tabs.some((t) => t.id === ideTab.id) &&
+    Boolean(ideStillActive) &&
+    ideStillActive.appMode === true &&
     snap.config.sidebarCollapsed === false &&
-    ['w', 't', 'f', '.'].every((k) => ideKeys.some((e) => e.key === k && e.meta));
+    ideKeys.some((e) => e.key === 'tab' && e.ctrl && !e.shift) &&
+    ideKeys.some((e) => e.key === 'tab' && e.ctrl && e.shift) &&
+    ['w', 't', 'f', '.', ',', 'h', 'm'].every((k) =>
+      ideKeys.some((e) => e.key === k && e.meta && !e.alt)
+    ) &&
+    ['.', 't', 'w', 'f', 'a', 'i', 'arrowleft'].every((k) =>
+      ideKeys.some((e) => e.key === k && e.meta && e.alt)
+    );
 
-  dispatchMacKey(ideCdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 | 1 });
-  await sleep(200);
-  const collapsedInIde =
-    (await shell.eval('window.velvy.getSnapshot()')).config.sidebarCollapsed === true;
-  dispatchMacKey(ideCdp, { key: '.', code: 'Period', vk: 190, modifiers: 4 | 1 });
+  // Also verify manual >_ IDE button toggle on a non-auto-IDE page:
+  // clicking >_ IDE in Sidebar immediately returns focus to the page so Ctrl+Tab
+  // goes straight to the page without opening Velvy's Tab Switcher!
+  await shell.eval(`window.velvy.toggleAppMode(${JSON.stringify(ideTab.id)})`); // turn OFF
   await sleep(150);
-
-  dispatchMacKey(ideCdp, { key: 't', code: 'KeyT', vk: 84, modifiers: 4 | 1 });
+  await shell.eval(`window.velvy.toggleAppMode(${JSON.stringify(ideTab.id)})`); // turn ON (like clicking >_ IDE)
   await sleep(200);
-  const cmdBarInIde = (await shell.eval('window.velvy.getSnapshot()')).overlay?.type === 'command-bar';
-  await shell.eval('window.velvy.hideOverlay()');
-  await sleep(150);
+  // Even a shortcut sent while shell had focus must NOT open Velvy overlays while IDE Mode is ON!
+  dispatchMacKey(shell, { key: 'Tab', code: 'Tab', vk: 9, modifiers: 2 });
+  dispatchMacKey(shell, { key: 't', code: 'KeyT', vk: 84, modifiers: 4 });
+  await sleep(200);
+  const noVelvyHijackFromSidebar =
+    (await shell.eval('window.velvy.getSnapshot()')).overlay === null;
 
   record(
-    '12. IDE Mode (code-server) passes Cmd+W/T/F/. while Cmd+Opt+./T control Velvy',
-    passedAllToIde && collapsedInIde && cmdBarInIde,
-    `ideKeys=${JSON.stringify(ideKeys.map((k) => k.key))}`
+    '12. IDE Mode passes ALL shortcuts (Ctrl+Tab, Cmd+*, Cmd+Opt+*) to IDE page & never hijacks from Sidebar',
+    passedAllToIde && noVelvyHijackFromSidebar,
+    `count=${ideKeys.length}, noSidebarHijack=${noVelvyHijackFromSidebar}, ideKeys=${JSON.stringify(
+      ideKeys.map((k) => `${k.ctrl ? '^' : ''}${k.meta ? '⌘' : ''}${k.alt ? '⌥' : ''}${k.shift ? '⇧' : ''}${k.key}`)
+    )}`
   );
 
   // 13. target="_blank" link adoption + background-tab open keeps active tab unchanged

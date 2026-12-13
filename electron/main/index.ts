@@ -35,7 +35,8 @@ function installMinimalMacMenu(wm: WindowManager): void {
   };
 
   // Keep accelerators minimal so ShortcutManager (before-input-event) controls
-  // Cmd+W, Cmd+P, Cmd+F, Cmd+R, Cmd+L, Cmd+N, Cmd+Y cleanly for code-server App Passthrough Mode!
+  // all shortcuts cleanly — in IDE Mode (code-server), EVERY shortcut except Cmd+Q
+  // (role: 'quit') and native text Edit actions passes straight through to the IDE page!
   const template: MenuItemConstructorOptions[] = [
     {
       label: 'Velvy',
@@ -71,8 +72,11 @@ function installMinimalMacMenu(wm: WindowManager): void {
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
-        { role: 'hide' },
-        { role: 'hideOthers' },
+        { label: 'Hide Velvy', click: () => app.hide() },
+        {
+          label: 'Hide Others',
+          click: () => Menu.sendActionToFirstResponder('hideOtherApplications:')
+        },
         { role: 'unhide' },
         { type: 'separator' },
         { role: 'quit' }
@@ -140,7 +144,10 @@ function installMinimalMacMenu(wm: WindowManager): void {
         { label: 'Toggle Sidebar (⌘.)', click: () => withActive((c) => c.toggleSidebar()) },
         { label: 'Toggle DevTools (⌘⌥I)', click: () => withActive((c) => c.openDevTools()) },
         { type: 'separator' },
-        { role: 'togglefullscreen' }
+        {
+          label: 'Toggle Full Screen',
+          click: () => withActive((c) => c.win.setFullScreen(!c.win.isFullScreen()))
+        }
       ]
     },
     {
@@ -160,7 +167,10 @@ function installMinimalMacMenu(wm: WindowManager): void {
     {
       label: 'Window',
       submenu: [
-        { role: 'minimize' },
+        {
+          label: 'Minimize',
+          click: () => withActive((c) => c.win.minimize())
+        },
         { role: 'zoom' },
         { type: 'separator' },
         { role: 'front' }

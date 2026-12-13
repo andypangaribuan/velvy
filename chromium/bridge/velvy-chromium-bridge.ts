@@ -246,6 +246,8 @@ export const chromiumVelvyApi: VelvyApi = {
     invokeNative<string | null>(IPC.CREATE_BOOKMARK_FOLDER, spaceId, title, parentId ?? null),
   toggleBookmarkFolder: (spaceId: string, folderId: string): Promise<void> =>
     invokeNative(IPC.TOGGLE_BOOKMARK_FOLDER, spaceId, folderId),
+  setAllBookmarkFoldersCollapsed: (spaceId: string, collapsed: boolean): Promise<void> =>
+    invokeNative(IPC.SET_ALL_BOOKMARK_FOLDERS_COLLAPSED, spaceId, collapsed),
   moveBookmarkItem: (
     spaceId: string,
     itemId: string,

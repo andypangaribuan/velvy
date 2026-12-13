@@ -10,6 +10,7 @@ export interface ShortcutActions {
   isRecordingShortcut: () => boolean;
   onModifierState?: (meta: boolean, shift: boolean) => void;
   isAppModeActive: (wc: WebContents) => boolean;
+  isFocusedTabAppMode?: () => boolean;
   isOverlayOpen: () => boolean;
   hasDomOverlayOpen?: () => boolean;
   isBlockingModalOpen: () => boolean;
@@ -45,6 +46,9 @@ export interface ShortcutActions {
   openSettings: () => void;
   openExtensions: () => void;
   openShortcutsHelp: () => void;
+  hideApp?: () => void;
+  minimizeWindow?: () => void;
+  toggleFullScreen?: () => void;
 }
 
 interface NormalizedShortcutIndex {
@@ -71,8 +75,11 @@ function getNormalizedShortcuts(shortcuts: ShortcutMap): Record<keyof ShortcutMa
  *
  * - Computes the canonical combo string ONCE per `keyDown` and bails out immediately on
  *   plain character typing for minimal CPU overhead inside editors like `code-server`.
- * - Universal / IDE-Safe shortcuts work in both Normal Mode and `code-server` IDE Mode.
- * - Normal Mode shortcuts pass straight through to the web app when `appMode` is enabled.
+ * - Full IDE Mode passthrough: when an IDE tab (`appMode: true`) has focus and no Velvy
+ *   overlay/Glance is open, EVERY keyboard shortcut (except `Cmd+Q` to quit Velvy) is
+ *   passed straight through to the IDE page — including `Ctrl+Tab` and `Cmd+Opt+*`.
+ * - When the Sidebar/Shell or an Overlay has focus (or in Normal Mode), all Velvy
+ *   shortcuts work normally.
  * - Bypassed completely while the user is recording a new keybinding in Settings.
  */
 export function attachShortcutHandler(
@@ -144,6 +151,18 @@ export function attachShortcutHandler(
       return;
     }
 
+    // Full IDE Mode passthrough: whenever the active focused tab is in IDE Mode
+    // (e.g. code-server) and no Velvy overlay/Glance/drag is open, NEVER intercept
+    // ANY shortcut (except Cmd+Q, handled by macOS App Menu) — even if the user
+    // just clicked the Sidebar!
+    if (
+      !actions.isOverlayOpen() &&
+      !actions.isDraggingResize?.() &&
+      (actions.isFocusedTabAppMode?.() ?? (!isShellOrOverlay && actions.isAppModeActive(wc)))
+    ) {
+      return;
+    }
+
     const tabSwitcherOpen = actions.isTabSwitcherOpen();
 
     // Fast O(1) bailout for regular text typing (no Cmd/Ctrl/Opt modifier, not Fn key).
@@ -202,14 +221,14 @@ export function attachShortcutHandler(
     }
 
     // -----------------------------------------------------------------------
-    // 1. Universal / IDE-Safe Shortcuts (always active, even inside code-server)
+    // 1. Alternate / Sidebar Chords (active in Normal Mode & when Sidebar has focus)
     // -----------------------------------------------------------------------
     if (input.isAutoRepeat) {
       // Only allow zoom shortcuts to auto-repeat on key hold
-      if (!(!isShellOrOverlay && actions.isAppModeActive(wc)) && hit(s.zoomIn)) {
+      if (hit(s.zoomIn)) {
         event.preventDefault();
         actions.zoomIn();
-      } else if (!(!isShellOrOverlay && actions.isAppModeActive(wc)) && hit(s.zoomOut)) {
+      } else if (hit(s.zoomOut)) {
         event.preventDefault();
         actions.zoomOut();
       }
@@ -277,7 +296,7 @@ export function attachShortcutHandler(
       return;
     }
 
-    // Cmd+Option+1..9 -> Favorites even in App Mode
+    // Cmd+Option+1..9 -> Favorites (Normal Mode / Sidebar focus)
     if (cmd && alt && !ctrl && !shift) {
       const digitMatch = input.code.match(/^Digit([1-9])$/);
       if (digitMatch) {
@@ -285,11 +304,6 @@ export function attachShortcutHandler(
         actions.openFavoriteIndex(Number(digitMatch[1]) - 1);
         return;
       }
-    }
-
-    // If focused tab is in App Passthrough Mode (e.g. code-server), let all Normal Mode shortcuts pass!
-    if (!isShellOrOverlay && actions.isAppModeActive(wc)) {
-      return;
     }
 
     // -----------------------------------------------------------------------
@@ -415,6 +429,24 @@ export function attachShortcutHandler(
     if (cmd && !alt && !ctrl && !shift && /^[1-9]$/.test(key)) {
       event.preventDefault();
       actions.openFavoriteIndex(Number(key) - 1);
+      return;
+    }
+
+    // Standard macOS window/app shortcuts in Normal Mode & Sidebar focus only
+    // (kept out of NSMenu accelerators so IDE Mode passes Cmd+H / Cmd+M / Ctrl+Cmd+F to the page)
+    if (cmd && !alt && !ctrl && !shift && key === 'h' && actions.hideApp) {
+      event.preventDefault();
+      actions.hideApp();
+      return;
+    }
+    if (cmd && !alt && !ctrl && !shift && key === 'm' && actions.minimizeWindow) {
+      event.preventDefault();
+      actions.minimizeWindow();
+      return;
+    }
+    if (cmd && ctrl && !alt && !shift && key === 'f' && actions.toggleFullScreen) {
+      event.preventDefault();
+      actions.toggleFullScreen();
       return;
     }
   });

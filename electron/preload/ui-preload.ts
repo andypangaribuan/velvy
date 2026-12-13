@@ -205,6 +205,8 @@ const api: VelvyApi = {
     ipcRenderer.invoke(IPC.CREATE_BOOKMARK_FOLDER, spaceId, title, parentId ?? null),
   toggleBookmarkFolder: (spaceId: string, folderId: string): Promise<void> =>
     ipcRenderer.invoke(IPC.TOGGLE_BOOKMARK_FOLDER, spaceId, folderId),
+  setAllBookmarkFoldersCollapsed: (spaceId: string, collapsed: boolean): Promise<void> =>
+    ipcRenderer.invoke(IPC.SET_ALL_BOOKMARK_FOLDERS_COLLAPSED, spaceId, collapsed),
   moveBookmarkItem: (
     spaceId: string,
     itemId: string,

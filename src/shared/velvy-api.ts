@@ -174,6 +174,7 @@ export interface VelvyApi {
     parentId?: string | null
   ) => Promise<string | null>;
   toggleBookmarkFolder: (spaceId: string, folderId: string) => Promise<void>;
+  setAllBookmarkFoldersCollapsed: (spaceId: string, collapsed: boolean) => Promise<void>;
   moveBookmarkItem: (
     spaceId: string,
     itemId: string,

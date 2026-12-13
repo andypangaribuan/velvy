@@ -26,80 +26,77 @@ const ACCENT_SWATCHES: ReadonlyArray<{ hex: string; name: string }> = [
 export const ShortcutsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snapshot }) => {
   const s = resolveShortcuts(snapshot.config.shortcuts);
   const rows: Array<[string, string, string]> = [
+    ['Quit Velvy', '⌘ Q', '⌘ Q (only reserved key)'],
     [
       'Switch Space Page (Regex Search + Tab)',
       `${formatShortcutDisplay(s.switchPageNext)} / ${formatShortcutDisplay(s.switchPagePrev)}`,
-      `${formatShortcutDisplay(s.switchPageNext)} / ${formatShortcutDisplay(s.switchPagePrev)}`
+      '— (passed to IDE)'
     ],
     [
       'Collapse / Expand Sidebar',
-      formatShortcutDisplay(s.toggleSidebar),
-      formatShortcutDisplay(s.ideToggleSidebar)
+      `${formatShortcutDisplay(s.toggleSidebar)} / ${formatShortcutDisplay(s.ideToggleSidebar)}`,
+      '— (passed to IDE)'
     ],
     [
       'Command Bar (New Tab)',
-      formatShortcutDisplay(s.commandBar),
-      formatShortcutDisplay(s.ideCommandBar)
+      `${formatShortcutDisplay(s.commandBar)} / ${formatShortcutDisplay(s.ideCommandBar)}`,
+      '— (passed to IDE)'
     ],
     [
       'Command Bar (Edit URL)',
-      formatShortcutDisplay(s.editUrl),
-      formatShortcutDisplay(s.ideEditUrl)
+      `${formatShortcutDisplay(s.editUrl)} / ${formatShortcutDisplay(s.ideEditUrl)}`,
+      '— (passed to IDE)'
     ],
-    ['Close Active Tab', formatShortcutDisplay(s.closeTab), formatShortcutDisplay(s.ideCloseTab)],
-    ['New Browser Window', formatShortcutDisplay(s.newWindow), 'File → New Window'],
-    ['New Private Window', formatShortcutDisplay(s.newPrivateWindow), 'File → New Private Window'],
-    ['Browsing History', formatShortcutDisplay(s.openHistory), 'History → Show History'],
-    ['Reopen Closed Tab', formatShortcutDisplay(s.reopenClosedTab), '— (passed to app)'],
-    ['Mute / Unmute Tab', formatShortcutDisplay(s.toggleMuteTab), '— (passed to app)'],
-    ['Print Page', formatShortcutDisplay(s.printPage), '— (passed to app)'],
-    ['Autofill Saved Password', formatShortcutDisplay(s.autofillPassword), '— (passed to app)'],
+    [
+      'Close Active Tab',
+      `${formatShortcutDisplay(s.closeTab)} / ${formatShortcutDisplay(s.ideCloseTab)}`,
+      '— (passed to IDE)'
+    ],
+    ['New Browser Window', formatShortcutDisplay(s.newWindow), '— (passed to IDE)'],
+    ['New Private Window', formatShortcutDisplay(s.newPrivateWindow), '— (passed to IDE)'],
+    ['Browsing History', formatShortcutDisplay(s.openHistory), '— (passed to IDE)'],
+    ['Reopen Closed Tab', formatShortcutDisplay(s.reopenClosedTab), '— (passed to IDE)'],
+    ['Mute / Unmute Tab', formatShortcutDisplay(s.toggleMuteTab), '— (passed to IDE)'],
+    ['Print Page', formatShortcutDisplay(s.printPage), '— (passed to IDE)'],
+    ['Autofill Saved Password', formatShortcutDisplay(s.autofillPassword), '— (passed to IDE)'],
     [
       'Reload / Hard Reload',
       `${formatShortcutDisplay(s.reloadTab)} / ${formatShortcutDisplay(s.hardReloadTab)}`,
-      formatShortcutDisplay(s.ideReloadTab)
+      '— (passed to IDE)'
     ],
     [
       'Find in Page',
-      formatShortcutDisplay(s.findInPage),
-      formatShortcutDisplay(s.ideFindInPage)
+      `${formatShortcutDisplay(s.findInPage)} / ${formatShortcutDisplay(s.ideFindInPage)}`,
+      '— (passed to IDE)'
     ],
     [
       'Toggle Split View',
-      formatShortcutDisplay(s.toggleSplitView),
-      formatShortcutDisplay(s.ideToggleSplitView)
+      `${formatShortcutDisplay(s.toggleSplitView)} / ${formatShortcutDisplay(s.ideToggleSplitView)}`,
+      '— (passed to IDE)'
     ],
     [
       'Toggle IDE Passthrough Mode',
       formatShortcutDisplay(s.toggleAppMode),
-      formatShortcutDisplay(s.toggleAppMode)
+      'Sidebar >_ IDE button'
     ],
-    ['Jump to Favorite 1–9', '⌘ 1 … 9', '⌘ ⌥ 1 … 9'],
+    ['Jump to Favorite 1–9', '⌘ 1 … 9 / ⌘ ⌥ 1 … 9', '— (passed to IDE)'],
     [
       'Switch Space Prev / Next',
       `${formatShortcutDisplay(s.prevSpace)} / ${formatShortcutDisplay(s.nextSpace)}`,
-      `${formatShortcutDisplay(s.prevSpace)} / ${formatShortcutDisplay(s.nextSpace)}`
+      '— (passed to IDE)'
     ],
-    [
-      'Chrome Extensions Manager',
-      formatShortcutDisplay(s.openExtensions),
-      formatShortcutDisplay(s.openExtensions)
-    ],
-    [
-      'Toggle Chrome DevTools',
-      formatShortcutDisplay(s.toggleDevTools),
-      formatShortcutDisplay(s.toggleDevTools)
-    ],
-    ['Copy Current URL', formatShortcutDisplay(s.copyCurrentUrl), '— (passed to app)'],
+    ['Chrome Extensions Manager', formatShortcutDisplay(s.openExtensions), '— (passed to IDE)'],
+    ['Toggle Chrome DevTools', formatShortcutDisplay(s.toggleDevTools), '— (passed to IDE)'],
+    ['Copy Current URL', formatShortcutDisplay(s.copyCurrentUrl), '— (passed to IDE)'],
     [
       'Back / Forward',
       `${formatShortcutDisplay(s.goBack)} / ${formatShortcutDisplay(s.goForward)}`,
-      '— (passed to app)'
+      '— (passed to IDE)'
     ],
     [
       'Zoom In / Out / Reset',
       `${formatShortcutDisplay(s.zoomIn)} / ${formatShortcutDisplay(s.zoomOut)} / ${formatShortcutDisplay(s.zoomReset)}`,
-      '— (passed to app)'
+      '— (passed to IDE)'
     ],
     ['Settings', formatShortcutDisplay(s.openSettings), 'Menu / Gear icon']
   ];
@@ -118,8 +115,9 @@ export const ShortcutsModal: React.FC<{ snapshot: BrowserSnapshot }> = ({ snapsh
             <div>
               <h2 className="text-sm font-semibold text-white">Keyboard Shortcuts & IDE Mode</h2>
               <p className="text-[11px] text-white/50">
-                In IDE Mode (<code>code-server</code>), standard editor keys pass directly to your
-                app.
+                In IDE Mode (<code>code-server</code>), all shortcuts except <code>⌘Q</code> (quit)
+                pass directly to the IDE page. Click <code>&gt;_ IDE</code> or switch tabs to use
+                Velvy shortcuts.
               </p>
             </div>
           </div>

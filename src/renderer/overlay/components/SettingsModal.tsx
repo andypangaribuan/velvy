@@ -3183,9 +3183,9 @@ export const SettingsModal: React.FC<{
                     IDE Shortcut Passthrough URL Patterns
                   </div>
                   <p className="text-[11px] text-white/50">
-                    Comma-separated URL substrings. Matching tabs automatically pass{' '}
-                    <code>⌘W</code>, <code>⌘P</code>, <code>⌘F</code>, and <code>⌘K</code>{' '}
-                    directly to the web app (ideal for <code>code-server</code>).
+                    Comma-separated URL substrings. Matching tabs automatically enable IDE Mode and
+                    send all keyboard shortcuts (except <code>⌘Q</code> to quit) directly to the web
+                    app (ideal for <code>code-server</code>).
                   </p>
                   <input
                     value={patternsText}
@@ -3313,8 +3313,8 @@ export const SettingsModal: React.FC<{
                       >
                         <div className="px-3 py-1.5 border-b border-white/[0.07] bg-[var(--velvy-inset-tint)] text-[10px] uppercase tracking-wider font-semibold text-white/45">
                           {group === 'universal'
-                            ? 'Universal & IDE Mode — Always Active'
-                            : 'Normal Mode — Passed to App in IDE Mode'}
+                            ? 'Alternate / Sidebar Chords — Active in Normal Mode & Sidebar'
+                            : 'Primary Browser Shortcuts — Passed to Page in IDE Mode'}
                         </div>
                         <div className="divide-y divide-white/[0.045]">
                           {defs.map((def) => {

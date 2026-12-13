@@ -485,6 +485,19 @@ try {
   const obsFld = infraFld?.children?.find((n) => n.id === subFolderId);
   const grafanaInSub = obsFld?.children?.some((n) => n.title === 'Grafana');
   const folderCollapsedOk = infraFld?.collapsed === true;
+  // Collapse All & Expand All recursively across root + nested sub-folders
+  await shell.eval(`window.velvy.setAllBookmarkFoldersCollapsed(${JSON.stringify(spaceId)}, true)`);
+  await sleep(120);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const infraAllCol = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((n) => n.id === rootFolderId);
+  const obsAllCol = infraAllCol?.children?.find((n) => n.id === subFolderId);
+  const collapseAllOk = infraAllCol?.collapsed === true && obsAllCol?.collapsed === true;
+  await shell.eval(`window.velvy.setAllBookmarkFoldersCollapsed(${JSON.stringify(spaceId)}, false)`);
+  await sleep(120);
+  snap = await shell.eval('window.velvy.getSnapshot()');
+  const infraAllExp = snap.config.spaces.find((s) => s.id === spaceId).bookmarks.find((n) => n.id === rootFolderId);
+  const obsAllExp = infraAllExp?.children?.find((n) => n.id === subFolderId);
+  const expandAllOk = infraAllExp?.collapsed === false && obsAllExp?.collapsed === false;
   // Move top-level bookmark into nested sub-folder (should auto-expand) + test cycle guard + move back to root
   await shell.eval(
     `window.velvy.moveBookmarkItem(${JSON.stringify(spaceId)}, ${JSON.stringify(bm.id)}, ${JSON.stringify(subFolderId)})`
@@ -520,10 +533,12 @@ try {
       obsFld?.title === 'Observability' &&
       grafanaInSub &&
       folderCollapsedOk &&
+      collapseAllOk &&
+      expandAllOk &&
       movedIntoSubOk &&
       bmBackAtRoot &&
       folderDeletedClean,
-    `sub=${Boolean(obsFld)}, grafana=${grafanaInSub}, move=${movedIntoSubOk}, backRoot=${bmBackAtRoot}`
+    `sub=${Boolean(obsFld)}, grafana=${grafanaInSub}, colAll=${collapseAllOk}, expAll=${expandAllOk}, move=${movedIntoSubOk}, backRoot=${bmBackAtRoot}`
   );
 
   // 10. Per-site Prevent Automatic New Tabs

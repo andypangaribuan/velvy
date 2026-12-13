@@ -80,6 +80,58 @@ export function countBookmarkNodes(nodes: BookmarkNode[], depth = 0): number {
   return total;
 }
 
+export interface BookmarkFolderCollapseSummary {
+  totalFolders: number;
+  hasCollapsed: boolean;
+  hasExpanded: boolean;
+}
+
+export function getBookmarkFolderCollapseSummary(
+  nodes: BookmarkNode[],
+  depth = 0
+): BookmarkFolderCollapseSummary {
+  const summary: BookmarkFolderCollapseSummary = {
+    totalFolders: 0,
+    hasCollapsed: false,
+    hasExpanded: false
+  };
+  if (depth > MAX_BOOKMARK_FOLDER_DEPTH + 2) return summary;
+  for (const node of nodes) {
+    if (!isBookmarkFolder(node)) continue;
+    summary.totalFolders += 1;
+    if (node.collapsed) {
+      summary.hasCollapsed = true;
+    } else {
+      summary.hasExpanded = true;
+    }
+    const child = getBookmarkFolderCollapseSummary(node.children, depth + 1);
+    summary.totalFolders += child.totalFolders;
+    if (child.hasCollapsed) summary.hasCollapsed = true;
+    if (child.hasExpanded) summary.hasExpanded = true;
+  }
+  return summary;
+}
+
+export function setAllBookmarkFoldersCollapsed(
+  nodes: BookmarkNode[],
+  collapsed: boolean,
+  depth = 0
+): boolean {
+  if (depth > MAX_BOOKMARK_FOLDER_DEPTH + 2) return false;
+  let changed = false;
+  for (const node of nodes) {
+    if (!isBookmarkFolder(node)) continue;
+    if (Boolean(node.collapsed) !== collapsed) {
+      node.collapsed = collapsed;
+      changed = true;
+    }
+    if (setAllBookmarkFoldersCollapsed(node.children, collapsed, depth + 1)) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function collectAllBookmarkUrls(
   nodes: BookmarkNode[],
   out: Set<string> = new Set(),

@@ -8,13 +8,13 @@ Velvy is engineered for daily personal use with internal self-hosted services (`
 
 Standard browsers break web-based IDEs because macOS accelerators hijack `Cmd+W` (closing your editor tab), `Cmd+P`, `Cmd+Shift+P`, `Cmd+K`, `Cmd+F`, `Cmd+B`, and `Cmd+.` (Quick Fix).
 
-Velvy solves this in [`electron/main/shortcut-manager.ts`](../electron/main/shortcut-manager.ts) and [`electron/main/index.ts`](../electron/main/index.ts):
-- The native macOS Application Menu omits global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, `Cmd+T`, and `Cmd+.` accelerators.
-- All browser shortcuts are routed through `webContents.on('before-input-event')` using physical `input.code` matching so macOS `Option+<key>` dead/remapped characters resolve reliably.
-- When a tab has **`appMode: true`** ("IDE Mode"):
-  - Standard `Cmd+W`, `Cmd+P`, `Cmd+Shift+P`, `Cmd+K`, `Cmd+F`, `Cmd+B`, `Cmd+L`, `Cmd+T`, `Cmd+R`, and `Cmd+.` pass **100% untouched** to `code-server`.
-  - Velvy controls remain available via `⌃Tab` / `⌃⇧Tab` (Space Page Switcher HUD) and `Cmd+Option+<key>` chords (`⌘⌥.` collapse/expand sidebar, `⌘⌥T` / `⌘⌥L` Command Bar, `⌘⌥W` close tab, `⌘⌥R` reload, `⌘⌥F` find, `⌘⌥D` split view, `⌘⌥A` toggle IDE Mode, `⌘⌥E` extensions, `⌘⌥I` DevTools, `⌘⌥1..9` Favorites, `⌘⌥←/→` Spaces).
-  - Outside IDE Mode (Normal Mode and Shell/Overlay), plain `⌘.` collapses/expands the sidebar directly.
+Velvy solves this in [`electron/main/shortcut-manager.ts`](../electron/main/shortcut-manager.ts), [`electron/main/index.ts`](../electron/main/index.ts), and [`chromium/src/velvy/velvy_browser_host.cc`](../chromium/src/velvy/velvy_browser_host.cc):
+- The native macOS Application Menu omits global `Cmd+W`, `Cmd+P`, `Cmd+F`, `Cmd+R`, `Cmd+L`, `Cmd+T`, `Cmd+.`, `Cmd+H`, `Cmd+M`, and `Ctrl+Cmd+F` accelerators (retaining `Cmd+Q` to quit and native Edit actions).
+- All browser shortcuts are routed through `webContents.on('before-input-event')` (Electron) and `VelvyBrowserHost` (`HandleNativeKeyEvent` / `OverrideReservedCommand` / `HandleUnhandledKeyboardEvent` in Chromium) using physical key matching.
+- When a tab has **`appMode: true`** ("IDE Mode") and has focus (with no Velvy overlay/Glance open):
+  - **Every keyboard shortcut except `⌘Q` (Quit Velvy)** passes **100% untouched** to `code-server` — including `⌃Tab`, `⌃⇧Tab`, `⌘W`, `⌘T`, `⌘P`, `⌘F`, `⌘.`, `⌘H`, `⌘M`, `⌘N`, `⌘,`, `⌘1..9`, and `⌘⌥*` chords.
+  - Clicking the Sidebar (or Hover-to-Peek Sidebar when collapsed) focuses Velvy's shell so Velvy shortcuts and controls work again, and clicking the `>_ IDE` badge toggles IDE Mode off.
+  - Outside IDE Mode (Normal Mode and Shell/Overlay), plain `⌘.` collapses/expands the sidebar directly, `⌃Tab` / `⌃⇧Tab` opens the Space Page Switcher, and all `⌘⌥*` alternate chords remain available.
 - **Auto-Activation**: Any URL matching `defaultAppModePatterns` in `config.json` (default: `["code-server", "vscode", ":8080", ":8443/code"]`) or any Favorite with `appMode: true` enables IDE Mode automatically.
 - **Keep-Alive**: Favorites default to `keepAlive: true`, preserving WebSocket connections and integrated terminals when switching tabs or Spaces.
 

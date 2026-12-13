@@ -90,6 +90,12 @@ class VelvyBrowserHost : public TabStripModelObserver,
       const input::NativeWebKeyboardEvent& event,
       bool from_shell_or_overlay = false);
 
+  // Called by BrowserView::HandleKeyboardEvent() so unhandled shortcuts bounced
+  // back from a focused IDE Mode tab never trigger Chrome/NSMenu commands
+  // (except Cmd+Q to quit and standard macOS Edit chords Cmd+C/V/X/A/Z).
+  bool ShouldAbsorbUnhandledKeyboardEvent(
+      const input::NativeWebKeyboardEvent& event) const;
+
   // Called by BrowserCommandController::IsReservedCommandOrKey() so macOS
   // shortcut recording & `code-server` IDE Mode passthrough work cleanly.
   std::optional<bool> OverrideReservedCommand(int command_id) const;
@@ -213,6 +219,8 @@ class VelvyBrowserHost : public TabStripModelObserver,
 
   // Focus, Shortcut, Hover-Peek & Overlay helpers
   bool IsIdeModeActive() const;
+  bool IsIdeFullPassthroughActive() const;
+  void FocusTabWebContents(content::WebContents* wc);
   bool IsBlockingModalOpen() const;
   bool IsTransientBarOpen() const;
   bool IsTabSwitcherOpen() const;

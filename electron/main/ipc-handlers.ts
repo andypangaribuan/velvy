@@ -375,6 +375,14 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
     }
   });
   handleUi(
+    IPC.SET_ALL_BOOKMARK_FOLDERS_COLLAPSED,
+    (controller, _e, spaceId: string, collapsed: boolean) => {
+      if (isNonEmptyString(spaceId) && typeof collapsed === 'boolean') {
+        controller.setAllBookmarkFoldersCollapsed(spaceId, collapsed);
+      }
+    }
+  );
+  handleUi(
     IPC.MOVE_BOOKMARK_ITEM,
     (
       controller,

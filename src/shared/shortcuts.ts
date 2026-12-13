@@ -1,5 +1,5 @@
 export type ShortcutActionId =
-  // Universal / IDE-Safe (work in both Normal Mode and code-server IDE Mode)
+  // Alternate / Sidebar chords (active in Normal Mode & when Sidebar has focus; passed to page in IDE Mode)
   | 'ideToggleSidebar'
   | 'switchPageNext'
   | 'switchPagePrev'
@@ -14,7 +14,7 @@ export type ShortcutActionId =
   | 'toggleDevTools'
   | 'prevSpace'
   | 'nextSpace'
-  // Normal Mode (passed through to code-server when IDE Mode is active)
+  // Primary Normal Mode shortcuts (all passed through to IDE page except Cmd+Q)
   | 'toggleSidebar'
   | 'newWindow'
   | 'newPrivateWindow'

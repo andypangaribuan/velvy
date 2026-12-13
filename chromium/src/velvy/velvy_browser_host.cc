@@ -1963,6 +1963,14 @@ void VelvyBrowserHost::LayoutBrowserView() {
     }
     if (active_wc) {
       SetBoundsIfChanged(mcv, left_rect);
+      // Always lay out multi_contents_view_ when it or its active
+      // ContentsContainerView invalidated layout (e.g. docked DevTools opening,
+      // resizing its splitter, changing dock side, or closing while mcv's outer
+      // bounds stay unchanged).
+      auto* active_ccv = mcv->GetActiveContentsContainerView();
+      if (mcv->needs_layout() || (active_ccv && active_ccv->needs_layout())) {
+        mcv->DeprecatedLayoutImmediately();
+      }
       if (active_wc->GetVisibility() != content::Visibility::VISIBLE) {
         mcv->DeprecatedLayoutImmediately();
         if (auto* acv = mcv->GetActiveContentsView(); acv && acv->holder()) {

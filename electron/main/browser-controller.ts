@@ -2522,7 +2522,10 @@ export class BrowserController {
       {
         label: 'Inspect Element',
         click: () => {
-          if (!wc.isDestroyed()) wc.inspectElement(params.x, params.y);
+          if (!wc.isDestroyed()) {
+            if (!wc.isDevToolsOpened()) wc.openDevTools({ mode: 'detach' });
+            wc.inspectElement(params.x, params.y);
+          }
         }
       }
     );
@@ -5626,7 +5629,10 @@ export class BrowserController {
       {
         label: 'Inspect Element',
         click: () => {
-          if (!wc.isDestroyed()) wc.inspectElement(params.x, params.y);
+          if (!wc.isDestroyed()) {
+            if (!wc.isDevToolsOpened()) wc.openDevTools({ mode: 'detach' });
+            wc.inspectElement(params.x, params.y);
+          }
         }
       },
       { type: 'separator' },

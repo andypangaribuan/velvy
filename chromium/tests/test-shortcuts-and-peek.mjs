@@ -965,6 +965,45 @@ try {
     `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, restored=${bannerRestoredViaMenu}, cancelOk=${pickerClosedOnCancel && bannerStillVisibleAfterCancel && noRuleSavedOnCancel}, iframePick=${iframeBrandHidden && iframeStillVisible && iframeBodyStillVisible && iframeBrandRestored}`
   );
 
+  // 15b. Page right-click "Inspect" opens visible docked Chrome DevTools & closing restores full page bounds
+  const pageDimsBeforeDt = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+  const ctxInspect = await openAndClickPageMenuItem('Inspect');
+  let dtTargetFound = false;
+  let pageDimsDuringDt = pageDimsBeforeDt;
+  for (let i = 0; i < 25; i++) {
+    await sleep(150);
+    const curTargets = await fetchTargets(CDP_PORT);
+    dtTargetFound = curTargets.some((t) => t.url.startsWith('devtools://'));
+    pageDimsDuringDt = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+    if (
+      dtTargetFound &&
+      (pageDimsDuringDt.w < pageDimsBeforeDt.w - 100 ||
+        pageDimsDuringDt.h < pageDimsBeforeDt.h - 100)
+    ) {
+      break;
+    }
+  }
+  const dockedVisible =
+    dtTargetFound &&
+    (pageDimsDuringDt.w < pageDimsBeforeDt.w - 100 ||
+      pageDimsDuringDt.h < pageDimsBeforeDt.h - 100);
+  await shell.eval('window.velvy.openDevTools()');
+  let pageDimsAfterDt = pageDimsDuringDt;
+  for (let i = 0; i < 15; i++) {
+    await sleep(120);
+    pageDimsAfterDt = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+    if (pageDimsAfterDt.w === pageDimsBeforeDt.w && pageDimsAfterDt.h === pageDimsBeforeDt.h) {
+      break;
+    }
+  }
+  const restoredAfterDtClose =
+    pageDimsAfterDt.w === pageDimsBeforeDt.w && pageDimsAfterDt.h === pageDimsBeforeDt.h;
+  record(
+    '15b. Page right-click "Inspect" opens visible docked DevTools & close restores page bounds',
+    ctxInspect.clicked && dockedVisible && restoredAfterDtClose,
+    `clicked=${ctxInspect.clicked}, dt=${dtTargetFound}, dims=${pageDimsBeforeDt.w}x${pageDimsBeforeDt.h}->${pageDimsDuringDt.w}x${pageDimsDuringDt.h}->${pageDimsAfterDt.w}x${pageDimsAfterDt.h}`
+  );
+
   // 16. Clean shutdown
   for (const c of webClients) c.close();
   shell.close();

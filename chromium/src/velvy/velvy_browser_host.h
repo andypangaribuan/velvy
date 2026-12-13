@@ -53,11 +53,14 @@ class SimpleURLLoader;
 
 namespace views {
 class WebView;
+class Widget;
+class WidgetDelegate;
 }
 
 namespace velvy {
 
 struct NativeKeyEventInfo;
+class VelvyApiInspector;
 class VelvyWebUIHandler;
 
 // Owns Velvy's 3+1 Layer WebUI chrome (`shell_web_view_`, native tab
@@ -405,7 +408,21 @@ class VelvyBrowserHost : public TabStripModelObserver,
   void ClearPageModificationsForHost(const std::string& host);
   std::vector<VelvyHooks::ContextMenuItem> GetPageContextMenuItems(
       content::WebContents* wc) const;
+  std::vector<VelvyHooks::ContextMenuItem> GetPostInspectPageContextMenuItems(
+      content::WebContents* wc) const;
   void ExecutePageContextMenuCommand(content::WebContents* wc, int command_id);
+
+  // Inspect API (dockable Right/Bottom/Left + detachable window)
+  void OpenApiInspectorForWebContents(content::WebContents* wc);
+  void OpenApiInspectorForTabId(const std::string& tab_id);
+  void CloseApiInspector();
+  void SetApiInspectorDock(const std::string& side);
+  void SetApiInspectorSizeRatio(double ratio);
+  void EnsureDockedApiInspectorView();
+  void OpenDetachedApiInspectorWindow();
+  void DestroyDetachedApiInspectorWindow();
+  void OnDetachedApiInspectorWindowClosed();
+  void BroadcastApiInspectorState(const base::DictValue& state);
   void PollElementPickerResult();
   void InjectInlinePasswordHelper(content::WebContents* wc,
                                   const std::string& url);
@@ -427,15 +444,25 @@ class VelvyBrowserHost : public TabStripModelObserver,
   bool is_private_window_ = false;
   std::string active_space_id_;
 
-  // Layer 1, 2-right, 3, 4 WebViews (owned by BrowserView's view hierarchy)
+  // Layer 1, 2-right, 2-inspector, 3, 4 WebViews (owned by BrowserView's view hierarchy)
   raw_ptr<views::WebView> shell_web_view_ = nullptr;
   raw_ptr<views::WebView> split_right_web_view_ = nullptr;
+  raw_ptr<views::WebView> api_inspector_web_view_ = nullptr;
   raw_ptr<views::WebView> overlay_web_view_ = nullptr;
   raw_ptr<views::WebView> glance_web_view_ = nullptr;
 
   std::unique_ptr<UiWebContentsDelegate> shell_delegate_;
   std::unique_ptr<UiWebContentsDelegate> overlay_delegate_;
+  std::unique_ptr<UiWebContentsDelegate> api_inspector_delegate_;
   std::unique_ptr<GlanceWebContentsDelegate> glance_delegate_;
+
+  // Native CDP Network API Inspector (docked or detached window)
+  std::unique_ptr<VelvyApiInspector> api_inspector_;
+  std::unique_ptr<views::Widget> api_inspector_detached_widget_;
+  std::unique_ptr<views::WidgetDelegate> api_inspector_detached_widget_delegate_;
+  raw_ptr<views::WebView> api_inspector_detached_web_view_ = nullptr;
+  std::unique_ptr<UiWebContentsDelegate> api_inspector_detached_delegate_;
+  bool closing_detached_api_inspector_ = false;
 
   // Draggable regions reported by shell_web_view_
   struct DragRegionRect {
@@ -515,6 +542,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   std::optional<bool> last_traffic_lights_visible_;
   float last_inner_radius_ = -1.0f;
   float last_split_inner_radius_ = -1.0f;
+  float last_api_inspector_inner_radius_ = -1.0f;
 
   base::WeakPtrFactory<VelvyBrowserHost> weak_factory_{this};
 };

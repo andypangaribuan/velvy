@@ -101,8 +101,10 @@
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
 #include "url/gurl.h"
 #include "velvy/host/velvy_ad_blocker.h"
+#include "velvy/host/velvy_api_inspector.h"
 #include "velvy/host/velvy_config_store.h"
 #include "velvy/host/velvy_hooks.h"
 #include "velvy/host/velvy_mac_utils.h"
@@ -405,6 +407,47 @@ gfx::Rect ComputeGlanceCardRect(const gfx::Rect& content_bounds) {
   int x = std::max(8, (content_bounds.width() - width) / 2);
   int y = std::max(8, (content_bounds.height() - height) / 2);
   return gfx::Rect(x, y, width, height);
+}
+
+void ComputeDockedApiInspectorLayout(const gfx::Rect& content,
+                                     const std::string& dock_side,
+                                     double size_ratio,
+                                     gfx::Rect* page_rect_out,
+                                     gfx::Rect* inspector_rect_out) {
+  const double clamped =
+      std::clamp(std::isfinite(size_ratio) ? size_ratio : 0.42, 0.2, 0.78);
+  if (dock_side == "bottom") {
+    const int avail_h = std::max(240, content.height() - kSplitGap);
+    const int min_insp = std::min(180, avail_h / 2);
+    const int min_page = std::min(160, avail_h / 2);
+    const int insp_h = std::clamp(
+        static_cast<int>(std::round(avail_h * clamped)), min_insp,
+        avail_h - min_page);
+    const int page_h = std::max(100, content.height() - kSplitGap - insp_h);
+    *page_rect_out =
+        gfx::Rect(content.x(), content.y(), content.width(), page_h);
+    *inspector_rect_out = gfx::Rect(content.x(), content.y() + page_h + kSplitGap,
+                                    content.width(), insp_h);
+    return;
+  }
+
+  const int avail_w = std::max(280, content.width() - kSplitGap);
+  const int min_insp = std::min(280, avail_w / 2);
+  const int min_page = std::min(220, avail_w / 2);
+  const int insp_w = std::clamp(
+      static_cast<int>(std::round(avail_w * clamped)), min_insp,
+      avail_w - min_page);
+  const int page_w = std::max(120, content.width() - kSplitGap - insp_w);
+  if (dock_side == "left") {
+    *inspector_rect_out =
+        gfx::Rect(content.x(), content.y(), insp_w, content.height());
+    *page_rect_out = gfx::Rect(content.x() + insp_w + kSplitGap, content.y(),
+                               page_w, content.height());
+    return;
+  }
+  *page_rect_out = gfx::Rect(content.x(), content.y(), page_w, content.height());
+  *inspector_rect_out = gfx::Rect(content.x() + page_w + kSplitGap, content.y(),
+                                  insp_w, content.height());
 }
 
 bool ListContainsString(const base::ListValue* list, const std::string& val) {
@@ -1292,8 +1335,12 @@ class VelvyBrowserHost::TabObserver : public content::WebContentsObserver {
 class VelvyBrowserHost::UiWebContentsDelegate
     : public content::WebContentsDelegate {
  public:
-  explicit UiWebContentsDelegate(VelvyBrowserHost* host, bool capture_drag)
-      : host_(host), capture_drag_(capture_drag) {}
+  explicit UiWebContentsDelegate(VelvyBrowserHost* host,
+                                 bool capture_drag,
+                                 bool is_detached_window = false)
+      : host_(host),
+        capture_drag_(capture_drag),
+        is_detached_window_(is_detached_window) {}
 
   void DraggableRegionsChanged(
       const std::vector<blink::mojom::DraggableRegionPtr>& regions,
@@ -1306,11 +1353,80 @@ class VelvyBrowserHost::UiWebContentsDelegate
   content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
+    if (is_detached_window_) {
+      if (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown ||
+          event.GetType() == blink::WebInputEvent::Type::kKeyDown) {
+        const int mods = event.GetModifiers();
+        const bool meta = (mods & blink::WebInputEvent::kMetaKey) != 0;
+        const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
+        const bool alt = (mods & blink::WebInputEvent::kAltKey) != 0;
+        const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
+        if (meta && !ctrl && !alt && !shift &&
+            event.windows_key_code == ui::VKEY_W) {
+          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+              FROM_HERE,
+              base::BindOnce(&VelvyBrowserHost::CloseApiInspector,
+                             host_->weak_factory_.GetWeakPtr()));
+          return content::KeyboardEventProcessingResult::HANDLED;
+        }
+      }
+      return content::KeyboardEventProcessingResult::NOT_HANDLED;
+    }
     return host_->PreHandleKeyboardEvent(event, /*from_shell_or_overlay=*/true);
   }
   bool HandleKeyboardEvent(
       content::WebContents* source,
       const input::NativeWebKeyboardEvent& event) override {
+    if (is_detached_window_) {
+      if (source &&
+          (event.GetType() == blink::WebInputEvent::Type::kRawKeyDown ||
+           event.GetType() == blink::WebInputEvent::Type::kKeyDown)) {
+        const int mods = event.GetModifiers();
+        const bool meta = (mods & blink::WebInputEvent::kMetaKey) != 0;
+        const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
+        const bool alt = (mods & blink::WebInputEvent::kAltKey) != 0;
+        const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
+        if (meta && !ctrl && !alt) {
+          switch (event.windows_key_code) {
+            case ui::VKEY_V:
+              if (shift) {
+                source->PasteAndMatchStyle();
+              } else {
+                source->Paste();
+              }
+              return true;
+            case ui::VKEY_C:
+              if (!shift) {
+                source->Copy();
+                return true;
+              }
+              break;
+            case ui::VKEY_X:
+              if (!shift) {
+                source->Cut();
+                return true;
+              }
+              break;
+            case ui::VKEY_A:
+              if (!shift) {
+                source->SelectAll();
+                return true;
+              }
+              break;
+            case ui::VKEY_Z:
+              if (shift) {
+                source->Redo();
+              } else {
+                source->Undo();
+              }
+              return true;
+            default:
+              break;
+          }
+        }
+      }
+      return false;
+    }
     return host_->HandleUnhandledKeyboardEvent(source, event);
   }
   content::WebContents* OpenURLFromTab(
@@ -1388,6 +1504,7 @@ class VelvyBrowserHost::UiWebContentsDelegate
  private:
   raw_ptr<VelvyBrowserHost> host_;
   bool capture_drag_;
+  bool is_detached_window_;
 };
 
 class VelvyBrowserHost::GlanceWebContentsDelegate
@@ -1588,6 +1705,15 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
                          }
                        },
                        weak_wc, inspect_x, inspect_y));
+    menu.AddAction("Inspect API",
+                   base::BindOnce(
+                       [](base::WeakPtr<VelvyBrowserHost> h,
+                          base::WeakPtr<content::WebContents> w) {
+                         if (h && w) {
+                           h->OpenApiInspectorForWebContents(w.get());
+                         }
+                       },
+                       weak_host, weak_wc));
     menu.Show();
     return true;
   }
@@ -1720,6 +1846,9 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
   glance_view->SetVisible(false);
   glance_web_view_ = browser_view_->AddChildView(std::move(glance_view));
 
+  api_inspector_ = std::make_unique<VelvyApiInspector>(base::BindRepeating(
+      &VelvyBrowserHost::BroadcastApiInspectorState, base::Unretained(this)));
+
   // Restore sleeping session tabs on the first normal window.
   if (!is_private_window_ && GetAllHosts().size() == 1) {
     RestoreSessionFromConfig();
@@ -1841,6 +1970,8 @@ VelvyBrowserHost::~VelvyBrowserHost() {
     browser_view_->browser()->GetTabStripModel()->RemoveObserver(this);
   }
   placeholder_tabs_.clear();
+  CloseApiInspector();
+  api_inspector_.reset();
   CloseGlance();
   auto& reg = GetUiWebContentsRegistry();
   if (shell_web_view_ && shell_web_view_->GetWebContents()) {
@@ -1850,6 +1981,10 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   if (overlay_web_view_ && overlay_web_view_->GetWebContents()) {
     overlay_web_view_->GetWebContents()->SetDelegate(nullptr);
     reg.erase(overlay_web_view_->GetWebContents());
+  }
+  if (api_inspector_web_view_ && api_inspector_web_view_->GetWebContents()) {
+    api_inspector_web_view_->GetWebContents()->SetDelegate(nullptr);
+    reg.erase(api_inspector_web_view_->GetWebContents());
   }
   tabs_.clear();
 }
@@ -1890,7 +2025,8 @@ void VelvyBrowserHost::LayoutBrowserView() {
   // visibility; instead collapse its bounds to 0x0 on the Welcome screen).
   for (views::View* child : browser_view_->children()) {
     if (child == shell_web_view_ || child == split_right_web_view_ ||
-        child == overlay_web_view_ || child == glance_web_view_ ||
+        child == api_inspector_web_view_ || child == overlay_web_view_ ||
+        child == glance_web_view_ ||
         child == browser_view_->multi_contents_view()) {
       continue;
     }
@@ -1930,14 +2066,27 @@ void VelvyBrowserHost::LayoutBrowserView() {
   }
 
   // Layer 2: Chromium native tab container (`multi_contents_view_`) + optional
-  // Split View right pane (`split_right_web_view_`).
+  // Split View right pane (`split_right_web_view_`) + optional docked Inspect API.
   const gfx::Rect content_bounds = ComputeContentAreaBounds(bounds);
   content::WebContents* active_wc = GetActiveTabWebContents();
   content::WebContents* right_wc = GetSplitRightTabWebContents();
   const bool has_split = (active_wc != nullptr && right_wc != nullptr &&
                           right_wc != active_wc);
 
-  gfx::Rect left_rect = content_bounds;
+  const bool api_docked_open =
+      api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->dock_side() != "detached" &&
+      api_inspector_web_view_ != nullptr;
+
+  gfx::Rect page_bounds = content_bounds;
+  gfx::Rect api_inspector_rect;
+  if (api_docked_open) {
+    ComputeDockedApiInspectorLayout(content_bounds, api_inspector_->dock_side(),
+                                    api_inspector_->size_ratio(), &page_bounds,
+                                    &api_inspector_rect);
+  }
+
+  gfx::Rect left_rect = page_bounds;
   gfx::Rect right_rect;
   if (has_split) {
     double ratio = 0.5;
@@ -1945,15 +2094,15 @@ void VelvyBrowserHost::LayoutBrowserView() {
         it != space_split_ratio_.end()) {
       ratio = std::clamp(it->second, 0.2, 0.8);
     }
-    const int avail = std::max(240, content_bounds.width() - kSplitGap);
+    const int avail = std::max(240, page_bounds.width() - kSplitGap);
     const int min_pane = std::min(220, avail / 2);
     const int left_w = std::clamp(
         static_cast<int>(std::round(avail * ratio)), min_pane, avail - min_pane);
     const int right_w = std::max(100, avail - left_w);
     left_rect =
-        gfx::Rect(content_bounds.x(), content_bounds.y(), left_w, content_bounds.height());
-    right_rect = gfx::Rect(content_bounds.x() + left_w + kSplitGap,
-                           content_bounds.y(), right_w, content_bounds.height());
+        gfx::Rect(page_bounds.x(), page_bounds.y(), left_w, page_bounds.height());
+    right_rect = gfx::Rect(page_bounds.x() + left_w + kSplitGap,
+                           page_bounds.y(), right_w, page_bounds.height());
   }
 
   if (auto* mcv = browser_view_->multi_contents_view()) {
@@ -1998,9 +2147,12 @@ void VelvyBrowserHost::LayoutBrowserView() {
   }
 
   const size_t child_count = browser_view_->children().size();
+  const size_t reserved_top = api_inspector_web_view_ ? 4 : 3;
   if (split_right_web_view_) {
     const size_t split_idx =
-        child_count >= 3 ? child_count - 3 : (child_count > 0 ? child_count - 1 : 0);
+        child_count >= reserved_top
+            ? child_count - reserved_top
+            : (child_count > 0 ? child_count - 1 : 0);
     EnsureChildIndex(browser_view_, split_right_web_view_, split_idx);
     if (has_split) {
       const bool right_wc_changed =
@@ -2036,6 +2188,34 @@ void VelvyBrowserHost::LayoutBrowserView() {
       }
       SetVisibleIfChanged(split_right_web_view_, false);
       SetBoundsIfChanged(split_right_web_view_, gfx::Rect());
+    }
+  }
+
+  // Layer 2 (Docked Inspect API): Sits beside web pages, below Overlay & Glance.
+  if (api_inspector_web_view_) {
+    const size_t insp_idx =
+        child_count >= 3 ? child_count - 3 : (child_count > 0 ? child_count - 1 : 0);
+    EnsureChildIndex(browser_view_, api_inspector_web_view_, insp_idx);
+    if (api_docked_open) {
+      SetVisibleIfChanged(api_inspector_web_view_, true);
+      SetBoundsIfChanged(api_inspector_web_view_, api_inspector_rect);
+      if (auto* insp_wc = api_inspector_web_view_->GetWebContents();
+          insp_wc && insp_wc->GetVisibility() != content::Visibility::VISIBLE) {
+        if (api_inspector_web_view_->holder()) {
+          api_inspector_web_view_->holder()->DeprecatedLayoutImmediately();
+        }
+        insp_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
+      }
+      if (api_inspector_web_view_->layer() &&
+          last_api_inspector_inner_radius_ != inner_r) {
+        last_api_inspector_inner_radius_ = inner_r;
+        api_inspector_web_view_->layer()->SetRoundedCornerRadius(
+            gfx::RoundedCornersF(inner_r));
+        api_inspector_web_view_->layer()->SetIsFastRoundedCorner(true);
+      }
+    } else {
+      SetVisibleIfChanged(api_inspector_web_view_, false);
+      SetBoundsIfChanged(api_inspector_web_view_, gfx::Rect());
     }
   }
 
@@ -3675,6 +3855,10 @@ void VelvyBrowserHost::OnTabStripModelChanged(
           } else {
             std::string dead_id = (*it)->id;
             std::string sp = (*it)->space_id;
+            if (api_inspector_ && api_inspector_->is_open() &&
+                api_inspector_->inspected_tab_id() == dead_id) {
+              CloseApiInspector();
+            }
             tabs_.erase(it);
             ClearSavedSplitPairIfContains(sp, dead_id);
             if (space_split_right_tab_id_[sp] == dead_id) {
@@ -3852,6 +4036,12 @@ void VelvyBrowserHost::OnTabContentsUpdated(content::WebContents* wc) {
   if (!visible_url.empty()) tab->url = visible_url;
   const std::string title = base::UTF16ToUTF8(wc->GetTitle());
   if (!title.empty()) tab->title = title;
+  if (api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->inspected_tab_id() == tab->id) {
+    api_inspector_->UpdateTabMetadata(
+        tab->id,
+        !tab->custom_title.empty() ? tab->custom_title : tab->title, tab->url);
+  }
   RefreshTabFaviconDataUrl(tab, wc);
   ScheduleSnapshotBroadcast();
 }
@@ -3861,6 +4051,10 @@ void VelvyBrowserHost::OnTabDidFinishNavigation(content::WebContents* wc,
   auto* tab = FindTabByWebContents(wc);
   if (!tab) return;
   tab->url = url;
+  if (api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->inspected_tab_id() == tab->id) {
+    api_inspector_->OnTabNavigated(tab->id, url);
+  }
   tab->blocked_count = 0;
   tab->blocked_popups_count = 0;
   tab->has_password_form = false;
@@ -4277,6 +4471,10 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
 void VelvyBrowserHost::SleepTab(const std::string& tab_id) {
   auto* tab = FindTabById(tab_id);
   if (!tab || tab->is_sleeping) return;
+  if (api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->inspected_tab_id() == tab_id) {
+    CloseApiInspector();
+  }
   std::string sp = tab->space_id;
   if (space_split_right_tab_id_[sp] == tab_id) {
     if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
@@ -4327,6 +4525,11 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
                            return t->id == tab_id;
                          });
   if (it == tabs_.end()) return;
+
+  if (api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->inspected_tab_id() == tab_id) {
+    CloseApiInspector();
+  }
 
   std::string sp = (*it)->space_id;
   if ((*it)->kind == "today" && !(*it)->url.empty()) {
@@ -6277,6 +6480,10 @@ void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
 
 void VelvyBrowserHost::CloseGlance() {
   if (!glance_active_ && !glance_contents_) return;
+  if (api_inspector_ && api_inspector_->is_open() &&
+      api_inspector_->inspected_tab_id() == "glance") {
+    CloseApiInspector();
+  }
   glance_active_ = false;
   if (glance_web_view_) {
     glance_web_view_->SetWebContents(nullptr);
@@ -8957,6 +9164,108 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     return;
   }
 
+  // ---- Inspect API (CDP Network: HTTP / WebSocket / SSE) ----
+  if (channel == "velvy:open-api-inspector") {
+    std::string target_tab_id;
+    if (!args.empty() && args[0].is_string()) {
+      target_tab_id = args[0].GetString();
+    }
+    OpenApiInspectorForTabId(target_tab_id);
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:close-api-inspector") {
+    const bool from_detached =
+        api_inspector_detached_web_view_ &&
+        handler->GetWebContents() ==
+            api_inspector_detached_web_view_->GetWebContents();
+    reply_ok();
+    if (from_detached) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(&VelvyBrowserHost::CloseApiInspector,
+                                    weak_factory_.GetWeakPtr()));
+    } else {
+      CloseApiInspector();
+    }
+    return;
+  }
+
+  if (channel == "velvy:get-api-inspector-state") {
+    reply_ok(api_inspector_ ? base::Value(api_inspector_->BuildStateDict())
+                            : base::Value(base::DictValue()));
+    return;
+  }
+
+  if (channel == "velvy:set-api-inspector-dock" && !args.empty() &&
+      args[0].is_string()) {
+    const std::string side = args[0].GetString();
+    const bool from_detached =
+        api_inspector_detached_web_view_ &&
+        handler->GetWebContents() ==
+            api_inspector_detached_web_view_->GetWebContents();
+    reply_ok();
+    if (from_detached && side != "detached") {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(&VelvyBrowserHost::SetApiInspectorDock,
+                                    weak_factory_.GetWeakPtr(), side));
+    } else {
+      SetApiInspectorDock(side);
+    }
+    return;
+  }
+
+  if (channel == "velvy:set-api-inspector-size-ratio" && !args.empty()) {
+    if (std::optional<double> ratio = args[0].GetIfDouble(); ratio.has_value()) {
+      SetApiInspectorSizeRatio(*ratio);
+    }
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:set-api-inspector-paused" && !args.empty() &&
+      args[0].is_bool()) {
+    if (api_inspector_) api_inspector_->SetPaused(args[0].GetBool());
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:set-api-inspector-preserve-log" && !args.empty() &&
+      args[0].is_bool()) {
+    if (api_inspector_) api_inspector_->SetPreserveLog(args[0].GetBool());
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:clear-api-inspector") {
+    if (api_inspector_) api_inspector_->Clear();
+    reply_ok();
+    return;
+  }
+
+  if (channel == "velvy:get-api-inspector-response-body" && !args.empty() &&
+      args[0].is_string()) {
+    if (!api_inspector_) {
+      base::DictValue err;
+      err.Set("body", "");
+      err.Set("base64Encoded", false);
+      err.Set("error", "API Inspector is not open.");
+      reply_ok(base::Value(std::move(err)));
+      return;
+    }
+    api_inspector_->GetResponseBody(
+        args[0].GetString(),
+        base::BindOnce(
+            [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
+               int cid, base::DictValue res) {
+              if (self && self->ui_handlers_.count(h)) {
+                h->ResolveCall(cid, true, base::Value(std::move(res)));
+              }
+            },
+            weak_factory_.GetWeakPtr(), handler, call_id));
+    return;
+  }
+
   // Graceful no-op fallback for remaining secondary channels.
   VLOG(1) << "[velvy-chromium] Unhandled channel (no-op): " << channel;
   reply_ok();
@@ -9070,6 +9379,15 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
           -> std::vector<VelvyHooks::ContextMenuItem> {
         if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
           return host->GetPageContextMenuItems(wc);
+        }
+        return {};
+      }));
+
+  VelvyHooks::SetPostInspectContextMenuProvider(base::BindRepeating(
+      [](content::WebContents* wc)
+          -> std::vector<VelvyHooks::ContextMenuItem> {
+        if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
+          return host->GetPostInspectPageContextMenuItems(wc);
         }
         return {};
       }));
@@ -10339,9 +10657,23 @@ VelvyBrowserHost::GetPageContextMenuItems(content::WebContents* wc) const {
   return items;
 }
 
+std::vector<VelvyHooks::ContextMenuItem>
+VelvyBrowserHost::GetPostInspectPageContextMenuItems(
+    content::WebContents* wc) const {
+  std::vector<VelvyHooks::ContextMenuItem> items;
+  if (!wc) return items;
+  items.push_back({VelvyHooks::kContextMenuInspectApi, u"Inspect API"});
+  return items;
+}
+
 void VelvyBrowserHost::ExecutePageContextMenuCommand(content::WebContents* wc,
                                                      int command_id) {
-  if (!wc || is_private_window_) return;
+  if (!wc) return;
+  if (command_id == VelvyHooks::kContextMenuInspectApi) {
+    OpenApiInspectorForWebContents(wc);
+    return;
+  }
+  if (is_private_window_) return;
   if (command_id == VelvyHooks::kContextMenuRemoveElement) {
     StartElementPickerForWebContents(wc);
     return;
@@ -10352,6 +10684,199 @@ void VelvyBrowserHost::ExecutePageContextMenuCommand(content::WebContents* wc,
     UndoLastPageSelector(host);
   } else if (command_id == VelvyHooks::kContextMenuRestoreRemovedElements) {
     ClearPageModificationsForHost(host);
+  }
+}
+
+void VelvyBrowserHost::EnsureDockedApiInspectorView() {
+  if (api_inspector_web_view_ || !browser_view_) return;
+  Profile* profile = browser_view_->GetProfile();
+  auto view = std::make_unique<views::WebView>(profile);
+  view->SetPaintToLayer();
+  content::WebContents* wc = view->GetWebContents();
+  api_inspector_delegate_ = std::make_unique<UiWebContentsDelegate>(this, false);
+  wc->SetDelegate(api_inspector_delegate_.get());
+  GetUiWebContentsRegistry()[wc] = this;
+  view->LoadInitialURL(GURL("chrome://velvy/api-inspector/index.html"));
+  view->SetVisible(false);
+  api_inspector_web_view_ = browser_view_->AddChildView(std::move(view));
+}
+
+void VelvyBrowserHost::OpenDetachedApiInspectorWindow() {
+  if (api_inspector_detached_widget_) {
+    api_inspector_detached_widget_->Show();
+    api_inspector_detached_widget_->Activate();
+    return;
+  }
+  if (!browser_view_) return;
+  Profile* profile = browser_view_->GetProfile();
+
+  auto delegate = std::make_unique<views::WidgetDelegate>();
+  delegate->SetTitle(u"Inspect API \x2014 Velvy");
+  delegate->SetShowTitle(true);
+  delegate->SetShowCloseButton(true);
+  delegate->SetHasWindowSizeControls(true);
+  delegate->SetCanFullscreen(false);
+
+  auto web_view = std::make_unique<views::WebView>(profile);
+  content::WebContents* wc = web_view->GetWebContents();
+  api_inspector_detached_delegate_ = std::make_unique<UiWebContentsDelegate>(
+      this, /*capture_drag=*/false, /*is_detached_window=*/true);
+  wc->SetDelegate(api_inspector_detached_delegate_.get());
+  GetUiWebContentsRegistry()[wc] = this;
+  web_view->LoadInitialURL(GURL("chrome://velvy/api-inspector/index.html"));
+  api_inspector_detached_web_view_ =
+      delegate->SetContentsView(std::move(web_view));
+  api_inspector_detached_widget_delegate_ = std::move(delegate);
+
+  gfx::Rect bounds(160, 120, 960, 680);
+  if (browser_view_->GetWidget()) {
+    gfx::Rect parent_bounds = browser_view_->GetWidget()->GetWindowBoundsInScreen();
+    bounds = gfx::Rect(parent_bounds.x() + 80, parent_bounds.y() + 60, 960, 680);
+  }
+
+  auto widget = std::make_unique<views::Widget>();
+  views::Widget::InitParams params(
+      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+      views::Widget::InitParams::TYPE_WINDOW);
+  params.delegate = api_inspector_detached_widget_delegate_.get();
+  params.bounds = bounds;
+  params.name = "VelvyApiInspectorWindow";
+  if (browser_view_->GetWidget()) {
+    params.context = browser_view_->GetWidget()->GetNativeWindow();
+  }
+  widget->Init(std::move(params));
+  widget->MakeCloseSynchronous(base::BindOnce(
+      [](base::WeakPtr<VelvyBrowserHost> self, views::Widget::ClosedReason) {
+        if (self) {
+          self->OnDetachedApiInspectorWindowClosed();
+        }
+      },
+      weak_factory_.GetWeakPtr()));
+  api_inspector_detached_widget_ = std::move(widget);
+  api_inspector_detached_widget_->Show();
+}
+
+void VelvyBrowserHost::DestroyDetachedApiInspectorWindow() {
+  if (!api_inspector_detached_widget_ &&
+      !api_inspector_detached_widget_delegate_) {
+    return;
+  }
+  closing_detached_api_inspector_ = true;
+  if (api_inspector_detached_web_view_) {
+    if (content::WebContents* wc =
+            api_inspector_detached_web_view_->GetWebContents()) {
+      wc->SetDelegate(nullptr);
+      GetUiWebContentsRegistry().erase(wc);
+    }
+    api_inspector_detached_web_view_ = nullptr;
+  }
+  api_inspector_detached_widget_.reset();
+  api_inspector_detached_widget_delegate_.reset();
+  api_inspector_detached_delegate_.reset();
+  closing_detached_api_inspector_ = false;
+}
+
+void VelvyBrowserHost::OnDetachedApiInspectorWindowClosed() {
+  if (closing_detached_api_inspector_) return;
+  CloseApiInspector();
+}
+
+void VelvyBrowserHost::OpenApiInspectorForWebContents(
+    content::WebContents* wc) {
+  if (!api_inspector_ || !wc) return;
+  std::string tab_id;
+  std::string title;
+  std::string url = wc->GetVisibleURL().spec();
+  if (TabRecord* tab = FindTabByWebContents(wc)) {
+    tab_id = tab->id;
+    title = !tab->custom_title.empty()
+                ? tab->custom_title
+                : (!tab->title.empty() ? tab->title : tab->url);
+    if (!tab->url.empty()) url = tab->url;
+  } else if (glance_contents_.get() == wc) {
+    tab_id = "glance";
+    title = !glance_title_.empty() ? glance_title_ : glance_url_;
+    if (!glance_url_.empty()) url = glance_url_;
+  } else {
+    return;
+  }
+
+  api_inspector_->AttachToTab(tab_id, wc, title, url);
+  if (api_inspector_->dock_side() == "detached") {
+    OpenDetachedApiInspectorWindow();
+  } else {
+    DestroyDetachedApiInspectorWindow();
+    EnsureDockedApiInspectorView();
+  }
+  LayoutBrowserView();
+  BroadcastApiInspectorState(api_inspector_->BuildStateDict());
+}
+
+void VelvyBrowserHost::OpenApiInspectorForTabId(const std::string& tab_id) {
+  if (!api_inspector_) return;
+  content::WebContents* target_wc = nullptr;
+  if (!tab_id.empty()) {
+    if (tab_id == "glance") {
+      target_wc = glance_contents_.get();
+    } else if (TabRecord* tab = FindTabById(tab_id)) {
+      target_wc = tab->web_contents;
+    }
+  } else {
+    target_wc = GetFocusedTabWebContents();
+  }
+  if (target_wc) {
+    OpenApiInspectorForWebContents(target_wc);
+  }
+}
+
+void VelvyBrowserHost::CloseApiInspector() {
+  if (api_inspector_) {
+    api_inspector_->Close();
+  }
+  DestroyDetachedApiInspectorWindow();
+  LayoutBrowserView();
+}
+
+void VelvyBrowserHost::SetApiInspectorDock(const std::string& side) {
+  if (!api_inspector_) return;
+  if (side != "right" && side != "bottom" && side != "left" &&
+      side != "detached") {
+    return;
+  }
+  api_inspector_->SetDockSide(side);
+  if (!api_inspector_->is_open()) return;
+  if (side == "detached") {
+    OpenDetachedApiInspectorWindow();
+  } else {
+    DestroyDetachedApiInspectorWindow();
+    EnsureDockedApiInspectorView();
+  }
+  LayoutBrowserView();
+  BroadcastApiInspectorState(api_inspector_->BuildStateDict());
+}
+
+void VelvyBrowserHost::SetApiInspectorSizeRatio(double ratio) {
+  if (!api_inspector_) return;
+  api_inspector_->SetSizeRatio(ratio);
+  if (api_inspector_->is_open() && api_inspector_->dock_side() != "detached") {
+    LayoutBrowserView();
+  }
+}
+
+void VelvyBrowserHost::BroadcastApiInspectorState(
+    const base::DictValue& state) {
+  content::WebContents* docked_wc =
+      api_inspector_web_view_ ? api_inspector_web_view_->GetWebContents()
+                              : nullptr;
+  content::WebContents* detached_wc =
+      api_inspector_detached_web_view_
+          ? api_inspector_detached_web_view_->GetWebContents()
+          : nullptr;
+  for (VelvyWebUIHandler* h : ui_handlers_) {
+    content::WebContents* wc = h->GetWebContents();
+    if (wc && (wc == docked_wc || wc == detached_wc)) {
+      h->EmitApiInspectorState(state);
+    }
   }
 }
 

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import {
   CdpClient,
@@ -57,6 +58,40 @@ const server = http.createServer((req, res) => {
     </body></html>`);
     return;
   }
+  if (u.pathname === '/api/users') {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, users: ['alice', 'bob'], echo: bodyStr }));
+    });
+    return;
+  }
+  if (u.pathname === '/static-logo.png') {
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': png1x1.length });
+    res.end(png1x1);
+    return;
+  }
+  if (u.pathname === '/events') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive'
+    });
+    res.write('event: ping\nid: 1\ndata: {"seq":1}\n\n');
+    const t = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.write('event: update\nid: 2\ndata: {"seq":2,"msg":"hello-sse"}\n\n');
+      }
+    }, 60);
+    req.on('close', () => clearTimeout(t));
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (u.pathname === '/iframe-app') {
     res.end(`<!doctype html><html><body style="margin:0;padding:12px;background:#1e1b2e;color:#fff;">
@@ -85,6 +120,58 @@ const server = http.createServer((req, res) => {
 });
 
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
+server.on('upgrade', (req, socket) => {
+  if (!req.url || !req.url.startsWith('/ws')) {
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.destroy();
+    return;
+  }
+  const accept = crypto
+    .createHash('sha1')
+    .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+    .digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+  socket.on('data', (buf) => {
+    if (buf.length < 2) return;
+    const opcode = buf[0] & 0x0f;
+    if (opcode === 0x8) {
+      socket.end();
+      return;
+    }
+    const masked = (buf[1] & 0x80) !== 0;
+    let len = buf[1] & 0x7f;
+    let offset = 2;
+    if (len === 126) {
+      len = buf.readUInt16BE(2);
+      offset = 4;
+    }
+    let payload = Buffer.alloc(len);
+    if (masked) {
+      const mask = buf.subarray(offset, offset + 4);
+      offset += 4;
+      for (let i = 0; i < len; i++) {
+        payload[i] = buf[offset + i] ^ mask[i % 4];
+      }
+    } else {
+      payload = buf.subarray(offset, offset + len);
+    }
+    const reply = Buffer.from(`echo:${payload.toString('utf8')}`, 'utf8');
+    const hdr =
+      reply.length < 126
+        ? Buffer.from([0x81, reply.length])
+        : Buffer.from([0x81, 126, (reply.length >> 8) & 0xff, reply.length & 0xff]);
+    socket.write(Buffer.concat([hdr, reply]));
+  });
+});
 const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
 const env = createIsolatedEnv('velvy-shortcuts-qa-');
@@ -1002,6 +1089,207 @@ try {
     '15b. Page right-click "Inspect" opens visible docked DevTools & close restores page bounds',
     ctxInspect.clicked && dockedVisible && restoredAfterDtClose,
     `clicked=${ctxInspect.clicked}, dt=${dtTargetFound}, dims=${pageDimsBeforeDt.w}x${pageDimsBeforeDt.h}->${pageDimsDuringDt.w}x${pageDimsDuringDt.h}->${pageDimsAfterDt.w}x${pageDimsAfterDt.h}`
+  );
+
+  // 15c. Right-click "Inspect API" (below "Inspect"): HTTP JSON + WS frames + SSE + Dock Right/Bottom/Left + Detach/Re-dock
+  const ctxApi = await openAndClickPageMenuItem('Inspect API');
+  const inspectMenuIdx = ctxApi.titles.indexOf('Inspect');
+  const inspectApiMenuIdx = ctxApi.titles.indexOf('Inspect API');
+  const placedBelowInspect = inspectMenuIdx >= 0 && inspectApiMenuIdx === inspectMenuIdx + 1;
+
+  let apiInspTarget = null;
+  let pageDimsRightDock = pageDimsBeforeDt;
+  for (let i = 0; i < 25; i++) {
+    await sleep(150);
+    const curTargets = await fetchTargets(CDP_PORT);
+    apiInspTarget = curTargets.find((t) => t.url.includes('chrome://velvy/api-inspector/'));
+    pageDimsRightDock = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+    if (apiInspTarget && pageDimsRightDock.w < pageDimsBeforeDt.w - 150) break;
+  }
+  const rightDockedOk =
+    Boolean(apiInspTarget) &&
+    pageDimsRightDock.w < pageDimsBeforeDt.w - 150 &&
+    pageDimsRightDock.h === pageDimsBeforeDt.h;
+
+  const apiInspCdp = new CdpClient(apiInspTarget.webSocketDebuggerUrl);
+  await apiInspCdp.connect();
+  webClients.push(apiInspCdp);
+  for (let i = 0; i < 30; i++) {
+    await sleep(100);
+    const ready = await apiInspCdp.eval(
+      `document.readyState === 'complete' && Boolean(window.velvy && document.querySelector('[data-velvy-api-inspector]'))`,
+      false
+    );
+    if (ready) break;
+  }
+
+  // Trigger static image (must be filtered out), HTTP POST JSON, WebSocket send/recv, and SSE stream
+  const wsUrl = baseUrl.replace(/^http:/, 'ws:') + '/ws';
+  await pageACdp.eval(`(async () => {
+    await new Promise((resolve) => {
+      const img = new Image();
+      img.onload = img.onerror = () => resolve();
+      img.src = '/static-logo.png?t=' + Date.now();
+    });
+    await fetch('/api/users?role=admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hello: 'velvy' })
+    });
+    await new Promise((resolve) => {
+      const ws = new WebSocket(${JSON.stringify(wsUrl)});
+      ws.onopen = () => ws.send(JSON.stringify({ ping: 42 }));
+      ws.onmessage = () => { ws.close(); resolve(); };
+      setTimeout(() => { try { ws.close(); } catch {} resolve(); }, 3000);
+    });
+    await new Promise((resolve) => {
+      const es = new EventSource('/events');
+      es.addEventListener('update', () => { es.close(); resolve(); });
+      setTimeout(() => { try { es.close(); } catch {} resolve(); }, 3000);
+    });
+  })()`);
+
+  let apiState = null;
+  for (let i = 0; i < 25; i++) {
+    await sleep(150);
+    apiState = await apiInspCdp.eval(`window.velvy.getApiInspectorState()`);
+    const hasHttp = apiState.entries.some((e) => e.kind === 'http' && e.url.includes('/api/users') && e.state === 'complete');
+    const hasWs = apiState.entries.some(
+      (e) =>
+        e.kind === 'websocket' &&
+        e.messages.some((m) => m.direction === 'sent' && m.data.includes('42')) &&
+        e.messages.some((m) => m.direction === 'received' && m.data.includes('echo:'))
+    );
+    const hasSse = apiState.entries.some(
+      (e) =>
+        e.kind === 'sse' &&
+        e.messages.some((m) => m.eventName === 'update' && m.data.includes('hello-sse'))
+    );
+    if (hasHttp && hasWs && hasSse) break;
+  }
+
+  const httpEntry = apiState.entries.find((e) => e.kind === 'http' && e.url.includes('/api/users'));
+  const wsEntry = apiState.entries.find((e) => e.kind === 'websocket' && e.url.includes('/ws'));
+  const sseEntry = apiState.entries.find((e) => e.kind === 'sse' && e.url.includes('/events'));
+  const staticIgnored = !apiState.entries.some((e) => e.url.includes('/static-logo.png'));
+  const httpBodyRes = httpEntry
+    ? await apiInspCdp.eval(`window.velvy.getApiInspectorResponseBody(${JSON.stringify(httpEntry.id)})`)
+    : null;
+  const httpBodyOk = Boolean(
+    httpBodyRes && httpBodyRes.body.includes('"alice"') && httpBodyRes.body.includes('velvy')
+  );
+  const wsFramesOk = Boolean(
+    wsEntry &&
+      wsEntry.messages.some((m) => m.direction === 'sent' && m.data.includes('42')) &&
+      wsEntry.messages.some((m) => m.direction === 'received' && m.data.includes('echo:'))
+  );
+  const sseEventsOk = Boolean(
+    sseEntry &&
+      sseEntry.state === 'complete' &&
+      sseEntry.messages.some((m) => m.eventName === 'ping') &&
+      sseEntry.messages.some((m) => m.eventName === 'update' && m.data.includes('hello-sse'))
+  );
+
+  // Switch dock: Bottom -> Left -> Detach -> Re-dock (preserving entries) -> Close
+  await apiInspCdp.eval(`document.querySelector('[data-dock-btn="bottom"]').click()`);
+  await sleep(300);
+  const dimsBottom = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+  const bottomDockOk =
+    dimsBottom.w === pageDimsBeforeDt.w && dimsBottom.h < pageDimsBeforeDt.h - 100;
+
+  await apiInspCdp.eval(`document.querySelector('[data-dock-btn="left"]').click()`);
+  await sleep(300);
+  const dimsLeft = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+  const leftDockOk =
+    dimsLeft.w < pageDimsBeforeDt.w - 150 && dimsLeft.h === pageDimsBeforeDt.h;
+
+  await apiInspCdp.eval(`document.querySelector('[data-dock-btn="detached"]').click()`);
+  let detachedTarget = null;
+  let dimsDetached = dimsLeft;
+  for (let i = 0; i < 20; i++) {
+    await sleep(150);
+    dimsDetached = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+    const curTargets = await fetchTargets(CDP_PORT);
+    detachedTarget = curTargets.find(
+      (t) => t.url.includes('chrome://velvy/api-inspector/') && t.id !== apiInspTarget.id
+    );
+    if (
+      detachedTarget &&
+      dimsDetached.w === pageDimsBeforeDt.w &&
+      dimsDetached.h === pageDimsBeforeDt.h
+    ) {
+      break;
+    }
+  }
+  const detachedOk =
+    Boolean(detachedTarget) &&
+    dimsDetached.w === pageDimsBeforeDt.w &&
+    dimsDetached.h === pageDimsBeforeDt.h;
+
+  let detachedPreservedOk = false;
+  let redockedOk = false;
+  if (detachedTarget) {
+    const detCdp = new CdpClient(detachedTarget.webSocketDebuggerUrl);
+    await detCdp.connect();
+    webClients.push(detCdp);
+    for (let i = 0; i < 30; i++) {
+      await sleep(100);
+      const ready = await detCdp.eval(
+        `document.readyState === 'complete' && Boolean(window.velvy && document.querySelector('[data-dock-btn="redock"]'))`,
+        false
+      );
+      if (ready) break;
+    }
+    const detState = await detCdp.eval(`window.velvy.getApiInspectorState()`);
+    detachedPreservedOk =
+      detState.dockSide === 'detached' &&
+      detState.lastDockedSide === 'left' &&
+      detState.entries.length >= 3;
+    // Click "Dock" (re-dock) button INSIDE the detached window!
+    // Use fire-and-forget because re-docking destroys the detached window's WebContents.
+    detCdp.fire('Runtime.evaluate', {
+      expression: `document.querySelector('[data-dock-btn="redock"]').click()`,
+      returnByValue: true
+    });
+    await sleep(150);
+    detCdp.close();
+    for (let i = 0; i < 20; i++) {
+      await sleep(150);
+      const dimsRedock = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+      if (dimsRedock.w < pageDimsBeforeDt.w - 150 && dimsRedock.h === pageDimsBeforeDt.h) {
+        redockedOk = true;
+        break;
+      }
+    }
+  }
+
+  const stateAfterRedock = await apiInspCdp.eval(`window.velvy.getApiInspectorState()`);
+  const redockPreservedOk =
+    stateAfterRedock.dockSide === 'left' && stateAfterRedock.entries.length >= 3;
+
+  await shell.eval(`window.velvy.closeApiInspector()`);
+  await sleep(300);
+  const dimsAfterApiClose = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+  const closedApiOk =
+    dimsAfterApiClose.w === pageDimsBeforeDt.w && dimsAfterApiClose.h === pageDimsBeforeDt.h;
+
+  record(
+    '15c. Right-click "Inspect API" (below Inspect): HTTP+WS+SSE capture, static filter, Left/Bottom/Right dock & Detach/Re-dock',
+    ctxApi.clicked &&
+      placedBelowInspect &&
+      rightDockedOk &&
+      httpBodyOk &&
+      wsFramesOk &&
+      sseEventsOk &&
+      staticIgnored &&
+      bottomDockOk &&
+      leftDockOk &&
+      detachedOk &&
+      detachedPreservedOk &&
+      redockedOk &&
+      redockPreservedOk &&
+      closedApiOk,
+    `menuBelow=${placedBelowInspect}, right=${rightDockedOk}, http=${httpBodyOk}, ws=${wsFramesOk}, sse=${sseEventsOk}, noStatic=${staticIgnored}, bottom=${bottomDockOk}, left=${leftDockOk}, detach=${detachedOk && detachedPreservedOk}, redock=${redockedOk && redockPreservedOk}, close=${closedApiOk}`
   );
 
   // 16. Clean shutdown

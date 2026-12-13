@@ -1,5 +1,8 @@
 import type {
   AdBlockerConfig,
+  ApiInspectorDockSide,
+  ApiInspectorResponseBody,
+  ApiInspectorState,
   AppIconId,
   AppUpdateState,
   BookmarksTransferResult,
@@ -305,4 +308,16 @@ export interface VelvyApi {
   startElementPicker: () => Promise<void>;
   removePageSelector: (host: string, selector: string) => Promise<void>;
   clearPageModifications: (host: string) => Promise<void>;
+
+  // Inspect API (HTTP Fetch/XHR, WebSocket & Server-Sent Events)
+  openApiInspector: (tabId?: string) => Promise<void>;
+  closeApiInspector: () => Promise<void>;
+  getApiInspectorState: () => Promise<ApiInspectorState>;
+  onApiInspectorUpdated: (listener: (state: ApiInspectorState) => void) => () => void;
+  setApiInspectorDock: (dockSide: ApiInspectorDockSide) => Promise<void>;
+  setApiInspectorSizeRatio: (ratio: number) => Promise<void>;
+  setApiInspectorPaused: (paused: boolean) => Promise<void>;
+  setApiInspectorPreserveLog: (preserveLog: boolean) => Promise<void>;
+  clearApiInspector: () => Promise<void>;
+  getApiInspectorResponseBody: (requestId: string) => Promise<ApiInspectorResponseBody>;
 }

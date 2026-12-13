@@ -263,6 +263,60 @@ export interface AppUpdateState {
   fallbackReason: string | null;
 }
 
+export type ApiInspectorDockSide = 'right' | 'bottom' | 'left' | 'detached';
+export type ApiInspectorDockedSide = 'right' | 'bottom' | 'left';
+export type ApiEntryKind = 'http' | 'websocket' | 'sse';
+export type ApiEntryState = 'pending' | 'open' | 'complete' | 'error';
+
+export interface ApiInspectorMessage {
+  id: string;
+  direction: 'sent' | 'received';
+  timestamp: number; // epoch ms
+  data: string;
+  opcode?: number; // WebSocket: 1 = text, 2 = binary
+  eventName?: string; // SSE event:
+  eventId?: string; // SSE id:
+}
+
+export interface ApiInspectorEntry {
+  id: string;
+  kind: ApiEntryKind;
+  method: string;
+  url: string;
+  status: number | null;
+  statusText: string;
+  mimeType: string;
+  resourceType: string;
+  startedAt: number; // epoch ms
+  durationMs: number | null;
+  encodedDataLength: number;
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string>;
+  requestBody: string | null;
+  errorText: string | null;
+  state: ApiEntryState;
+  messages: ApiInspectorMessage[];
+}
+
+export interface ApiInspectorState {
+  open: boolean;
+  tabId: string | null;
+  tabTitle: string;
+  tabUrl: string;
+  dockSide: ApiInspectorDockSide;
+  lastDockedSide: ApiInspectorDockedSide;
+  sizeRatio: number; // 0.2 .. 0.78
+  paused: boolean;
+  preserveLog: boolean;
+  entries: ApiInspectorEntry[];
+}
+
+export interface ApiInspectorResponseBody {
+  body: string;
+  base64Encoded: boolean;
+  error?: string;
+}
+
 export interface HistoryEntry {
   id: string;
   url: string;

@@ -73,6 +73,7 @@ class VelvyHooks {
   static constexpr int kContextMenuRemoveElement = 58000;
   static constexpr int kContextMenuUndoRemovedElement = 58001;
   static constexpr int kContextMenuRestoreRemovedElements = 58002;
+  static constexpr int kContextMenuInspectApi = 58003;
   static constexpr int kContextMenuCommandLast = 58099;
 
   struct ContextMenuItem {
@@ -141,6 +142,10 @@ class VelvyHooks {
 
   static void SetContextMenuProvider(ContextMenuProvider provider);
   static std::vector<ContextMenuItem> GetContextMenuItems(
+      content::WebContents* web_contents);
+
+  static void SetPostInspectContextMenuProvider(ContextMenuProvider provider);
+  static std::vector<ContextMenuItem> GetPostInspectContextMenuItems(
       content::WebContents* web_contents);
 
   static void SetContextMenuExecutor(ContextMenuExecutor executor);

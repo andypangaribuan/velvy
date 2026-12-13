@@ -24,6 +24,8 @@ source_set("velvy_host") {
   sources = [
     "velvy_ad_blocker.cc",
     "velvy_ad_blocker.h",
+    "velvy_api_inspector.cc",
+    "velvy_api_inspector.h",
     "velvy_browser_host.cc",
     "velvy_browser_host.h",
     "velvy_config_store.cc",

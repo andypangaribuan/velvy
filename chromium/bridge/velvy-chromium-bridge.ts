@@ -7,6 +7,9 @@ import type {
 } from '@shared/velvy-api';
 import type {
   AdBlockerConfig,
+  ApiInspectorDockSide,
+  ApiInspectorResponseBody,
+  ApiInspectorState,
   AppUpdateState,
   BookmarksTransferResult,
   BrowserSnapshot,
@@ -427,7 +430,26 @@ export const chromiumVelvyApi: VelvyApi = {
   removePageSelector: (host: string, selector: string): Promise<void> =>
     invokeNative(IPC.REMOVE_PAGE_SELECTOR, host, selector),
   clearPageModifications: (host: string): Promise<void> =>
-    invokeNative(IPC.CLEAR_PAGE_MODIFICATIONS, host)
+    invokeNative(IPC.CLEAR_PAGE_MODIFICATIONS, host),
+
+  // Inspect API (HTTP Fetch/XHR, WebSocket & Server-Sent Events)
+  openApiInspector: (tabId?: string): Promise<void> => invokeNative(IPC.OPEN_API_INSPECTOR, tabId),
+  closeApiInspector: (): Promise<void> => invokeNative(IPC.CLOSE_API_INSPECTOR),
+  getApiInspectorState: (): Promise<ApiInspectorState> =>
+    invokeNative<ApiInspectorState>(IPC.GET_API_INSPECTOR_STATE),
+  onApiInspectorUpdated: (cb: (state: ApiInspectorState) => void): (() => void) =>
+    subscribeNative<ApiInspectorState>(IPC.API_INSPECTOR_UPDATED, cb),
+  setApiInspectorDock: (dockSide: ApiInspectorDockSide): Promise<void> =>
+    invokeNative(IPC.SET_API_INSPECTOR_DOCK, dockSide),
+  setApiInspectorSizeRatio: (ratio: number): Promise<void> =>
+    invokeNative(IPC.SET_API_INSPECTOR_SIZE_RATIO, ratio),
+  setApiInspectorPaused: (paused: boolean): Promise<void> =>
+    invokeNative(IPC.SET_API_INSPECTOR_PAUSED, paused),
+  setApiInspectorPreserveLog: (preserveLog: boolean): Promise<void> =>
+    invokeNative(IPC.SET_API_INSPECTOR_PRESERVE_LOG, preserveLog),
+  clearApiInspector: (): Promise<void> => invokeNative(IPC.CLEAR_API_INSPECTOR),
+  getApiInspectorResponseBody: (requestId: string): Promise<ApiInspectorResponseBody> =>
+    invokeNative<ApiInspectorResponseBody>(IPC.GET_API_INSPECTOR_RESPONSE_BODY, requestId)
 };
 
 // Expose globally on `window.velvy` inside Chromium WebUI contexts (never overwrites Electron preload)

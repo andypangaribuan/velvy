@@ -1,5 +1,6 @@
 import type { BaseWindow, Rectangle, WebContentsView } from 'electron';
 import {
+  computeDockedApiInspectorLayout,
   computeFindBarBounds,
   computeGlanceFrame,
   computePeekSidebarBounds,
@@ -7,7 +8,7 @@ import {
   GLANCE_INSET,
   SPLIT_GAP
 } from '@shared/layout';
-import type { GlanceBounds } from '@shared/types';
+import type { ApiInspectorDockSide, GlanceBounds } from '@shared/types';
 
 export { SPLIT_GAP };
 
@@ -26,6 +27,9 @@ export interface LayoutState {
   draggingResize: boolean;
   glanceView: WebContentsView | null;
   htmlFullScreenView: WebContentsView | null;
+  apiInspectorView?: WebContentsView | null;
+  apiInspectorDockSide?: ApiInspectorDockSide;
+  apiInspectorSizeRatio?: number;
 }
 
 type LayerZMode = 'none' | 'overlay' | 'glance-under' | 'glance-over' | 'glance-fs-only' | 'glance-fs-over';
@@ -41,6 +45,7 @@ export class LayoutManager {
   private rightView: WebContentsView | null = null;
   private mountedViews = new Set<WebContentsView>();
   private mountedGlanceView: WebContentsView | null = null;
+  private mountedApiInspectorView: WebContentsView | null = null;
   private lastWindowButtonsVisible: boolean | null = null;
   private lastBounds = new WeakMap<WebContentsView, Rectangle>();
   private lastRadius = new WeakMap<WebContentsView, number>();
@@ -130,9 +135,38 @@ export class LayoutManager {
     }
   }
 
+  mountApiInspector(view: WebContentsView): void {
+    if (this.win.isDestroyed()) return;
+    if (this.mountedApiInspectorView === view) return;
+    if (this.mountedApiInspectorView) {
+      this.unmountApiInspector(this.mountedApiInspectorView);
+    }
+    this.mountedApiInspectorView = view;
+    this.setViewVisible(view, false);
+    this.win.contentView.addChildView(view);
+    this.lastZMode = 'none';
+    if (!this.mountedGlanceView) {
+      this.win.contentView.addChildView(this.overlayView);
+    }
+  }
+
+  unmountApiInspector(view: WebContentsView): void {
+    if (this.mountedApiInspectorView === view) {
+      this.mountedApiInspectorView = null;
+      this.lastZMode = 'none';
+    }
+    if (this.win.isDestroyed()) return;
+    try {
+      this.win.contentView.removeChildView(view);
+    } catch {
+      // view may already be removed
+    }
+  }
+
   clearAll(): void {
     this.mountedViews.clear();
     this.mountedGlanceView = null;
+    this.mountedApiInspectorView = null;
     this.leftView = null;
     this.rightView = null;
     this.lastZMode = 'none';
@@ -216,35 +250,61 @@ export class LayoutManager {
     // Layer 1: Shell fills full window
     this.setViewBounds(this.shellView, fullRect);
 
-    // Layer 2: Active Content View(s) (or single true fullscreen HTML5 video/element)
+    // Layer 2: Active Content View(s) + optional docked Inspect API panel (or single true fullscreen HTML5 element)
+    const dockedInspector =
+      !state.htmlFullScreenView &&
+      state.apiInspectorView &&
+      state.apiInspectorDockSide &&
+      state.apiInspectorDockSide !== 'detached'
+        ? state.apiInspectorView
+        : null;
+
+    let pageArea: Rectangle = content;
+    if (dockedInspector && state.apiInspectorDockSide && state.apiInspectorDockSide !== 'detached') {
+      if (this.mountedApiInspectorView !== dockedInspector) {
+        this.mountApiInspector(dockedInspector);
+      }
+      const split = computeDockedApiInspectorLayout(
+        content,
+        state.apiInspectorDockSide,
+        state.apiInspectorSizeRatio ?? 0.42
+      );
+      pageArea = split.pageRect;
+      this.setViewRadius(dockedInspector, insets.borderRadius);
+      this.setViewBounds(dockedInspector, split.inspectorRect);
+      this.setViewVisible(dockedInspector, true);
+    } else if (this.mountedApiInspectorView) {
+      this.setViewVisible(this.mountedApiInspectorView, false);
+    }
+
     if (state.htmlFullScreenView && state.htmlFullScreenView !== state.glanceView) {
       this.setViewRadius(state.htmlFullScreenView, 0);
       this.setViewBounds(state.htmlFullScreenView, fullRect);
     } else if (this.leftView && this.rightView && this.leftView !== this.rightView) {
       const clampedRatio = Math.max(0.2, Math.min(0.8, state.splitRatio));
-      const leftWidth = Math.max(120, Math.round((content.width - SPLIT_GAP) * clampedRatio));
-      const rightWidth = Math.max(120, content.width - SPLIT_GAP - leftWidth);
+      const leftWidth = Math.max(120, Math.round((pageArea.width - SPLIT_GAP) * clampedRatio));
+      const rightWidth = Math.max(120, pageArea.width - SPLIT_GAP - leftWidth);
 
       this.setViewRadius(this.leftView, insets.borderRadius);
       this.setViewBounds(this.leftView, {
-        x: content.x,
-        y: content.y,
+        x: pageArea.x,
+        y: pageArea.y,
         width: leftWidth,
-        height: content.height
+        height: pageArea.height
       });
       this.setViewRadius(this.rightView, insets.borderRadius);
       this.setViewBounds(this.rightView, {
-        x: content.x + leftWidth + SPLIT_GAP,
-        y: content.y,
+        x: pageArea.x + leftWidth + SPLIT_GAP,
+        y: pageArea.y,
         width: rightWidth,
-        height: content.height
+        height: pageArea.height
       });
     } else if (this.leftView) {
       this.setViewRadius(this.leftView, insets.borderRadius);
-      this.setViewBounds(this.leftView, content);
+      this.setViewBounds(this.leftView, pageArea);
     } else if (this.rightView) {
       this.setViewRadius(this.rightView, insets.borderRadius);
-      this.setViewBounds(this.rightView, content);
+      this.setViewBounds(this.rightView, pageArea);
     }
 
     // Layer 3 & 4: Overlay view + optional floating Glance WebContentsView

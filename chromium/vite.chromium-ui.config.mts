@@ -9,6 +9,7 @@ const ROOT_DIR = resolve(CONFIG_DIR, '..');
 const CHROMIUM_BRIDGE_ENTRY = resolve(CONFIG_DIR, 'bridge/velvy-chromium-bridge.ts');
 const SHELL_MAIN = resolve(ROOT_DIR, 'src/renderer/shell/main.tsx');
 const OVERLAY_MAIN = resolve(ROOT_DIR, 'src/renderer/overlay/main.tsx');
+const API_INSPECTOR_MAIN = resolve(ROOT_DIR, 'src/renderer/api-inspector/main.tsx');
 
 const CHROMIUM_WEBUI_CSP = [
   "default-src 'self'",
@@ -34,7 +35,7 @@ function injectChromiumBridgePlugin(): Plugin {
     enforce: 'pre',
     transform(code, id) {
       const cleanId = id.split('?')[0];
-      if (cleanId === SHELL_MAIN || cleanId === OVERLAY_MAIN) {
+      if (cleanId === SHELL_MAIN || cleanId === OVERLAY_MAIN || cleanId === API_INSPECTOR_MAIN) {
         return {
           code: `import '@chromium-bridge';\n${code}`,
           map: null
@@ -67,7 +68,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         shell: resolve(ROOT_DIR, 'src/renderer/shell/index.html'),
-        overlay: resolve(ROOT_DIR, 'src/renderer/overlay/index.html')
+        overlay: resolve(ROOT_DIR, 'src/renderer/overlay/index.html'),
+        'api-inspector': resolve(ROOT_DIR, 'src/renderer/api-inspector/index.html')
       }
     }
   }

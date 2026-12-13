@@ -757,4 +757,38 @@ export function registerIpcHandlers(windowManager: WindowManager): void {
   handleUi(IPC.CLEAR_PAGE_MODIFICATIONS, (controller, _e, host: string) =>
     isNonEmptyString(host) ? controller.clearPageModifications(host) : Promise.resolve()
   );
+
+  // Inspect API (HTTP Fetch/XHR, WebSocket & Server-Sent Events)
+  handleUi(IPC.OPEN_API_INSPECTOR, (controller, _e, tabId?: string) =>
+    controller.openApiInspector(typeof tabId === 'string' ? tabId : undefined)
+  );
+  handleUi(IPC.CLOSE_API_INSPECTOR, (controller) => controller.closeApiInspector());
+  handleUi(IPC.GET_API_INSPECTOR_STATE, (controller) => controller.getApiInspectorState());
+  handleUi(IPC.SET_API_INSPECTOR_DOCK, (controller, _e, dockSide: string) => {
+    if (
+      dockSide === 'right' ||
+      dockSide === 'bottom' ||
+      dockSide === 'left' ||
+      dockSide === 'detached'
+    ) {
+      controller.setApiInspectorDock(dockSide);
+    }
+  });
+  handleUi(IPC.SET_API_INSPECTOR_SIZE_RATIO, (controller, _e, ratio: number) => {
+    if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+      controller.setApiInspectorSizeRatio(ratio);
+    }
+  });
+  handleUi(IPC.SET_API_INSPECTOR_PAUSED, (controller, _e, paused: boolean) =>
+    controller.setApiInspectorPaused(Boolean(paused))
+  );
+  handleUi(IPC.SET_API_INSPECTOR_PRESERVE_LOG, (controller, _e, preserveLog: boolean) =>
+    controller.setApiInspectorPreserveLog(Boolean(preserveLog))
+  );
+  handleUi(IPC.CLEAR_API_INSPECTOR, (controller) => controller.clearApiInspector());
+  handleUi(IPC.GET_API_INSPECTOR_RESPONSE_BODY, (controller, _e, requestId: string) =>
+    isNonEmptyString(requestId)
+      ? controller.getApiInspectorResponseBody(requestId)
+      : Promise.resolve({ body: '', base64Encoded: false, error: 'Invalid requestId' })
+  );
 }

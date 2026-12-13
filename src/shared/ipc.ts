@@ -184,5 +184,17 @@ export const IPC = {
   // Page element removal rules (zapper)
   START_ELEMENT_PICKER: 'velvy:start-element-picker',
   REMOVE_PAGE_SELECTOR: 'velvy:remove-page-selector',
-  CLEAR_PAGE_MODIFICATIONS: 'velvy:clear-page-modifications'
+  CLEAR_PAGE_MODIFICATIONS: 'velvy:clear-page-modifications',
+
+  // Inspect API (HTTP Fetch/XHR, WebSocket & Server-Sent Events)
+  OPEN_API_INSPECTOR: 'velvy:open-api-inspector',
+  CLOSE_API_INSPECTOR: 'velvy:close-api-inspector',
+  GET_API_INSPECTOR_STATE: 'velvy:get-api-inspector-state',
+  API_INSPECTOR_UPDATED: 'velvy:api-inspector-updated',
+  SET_API_INSPECTOR_DOCK: 'velvy:set-api-inspector-dock',
+  SET_API_INSPECTOR_SIZE_RATIO: 'velvy:set-api-inspector-size-ratio',
+  SET_API_INSPECTOR_PAUSED: 'velvy:set-api-inspector-paused',
+  SET_API_INSPECTOR_PRESERVE_LOG: 'velvy:set-api-inspector-preserve-log',
+  CLEAR_API_INSPECTOR: 'velvy:clear-api-inspector',
+  GET_API_INSPECTOR_RESPONSE_BODY: 'velvy:get-api-inspector-response-body'
 } as const;

@@ -141,7 +141,7 @@ index 6ab8934048..96ed7c1cfb 100644
  
      if (enable_printing) {
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index 153960cb89..411f687ef5 100644
+index 153960cb89..e1e2904169 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 @@ -59,6 +59,7 @@
@@ -171,7 +171,7 @@ index 153960cb89..411f687ef5 100644
      return;
    }
  
-@@ -1968,6 +1972,10 @@ void RenderViewContextMenu::AppendDeveloperItems() {
+@@ -1968,8 +1972,16 @@ void RenderViewContextMenu::AppendDeveloperItems() {
      }
    }
  
@@ -181,8 +181,14 @@ index 153960cb89..411f687ef5 100644
 +  }
    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_INSPECTELEMENT,
                                    IDS_CONTENT_CONTEXT_INSPECTELEMENT);
++  for (const auto& item :
++       velvy::VelvyHooks::GetPostInspectContextMenuItems(source_web_contents_)) {
++    menu_model_.AddItem(item.command_id, item.label);
++  }
  }
-@@ -3603,6 +3611,10 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+ 
+ void RenderViewContextMenu::AppendDevtoolsForUnpackedExtensions() {
+@@ -3603,6 +3615,10 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
    }
  #endif
  
@@ -193,7 +199,7 @@ index 153960cb89..411f687ef5 100644
    bool enabled = false;
    if (RenderViewContextMenuBase::IsCommandIdKnown(id, &enabled)) {
      return enabled;
-@@ -4000,6 +4012,11 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+@@ -4000,6 +4016,11 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
  }
  
  void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {

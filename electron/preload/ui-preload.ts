@@ -4,6 +4,9 @@ import { IPC } from '@shared/ipc';
 import type { VelvyApi } from '@shared/velvy-api';
 import type {
   AdBlockerConfig,
+  ApiInspectorDockSide,
+  ApiInspectorResponseBody,
+  ApiInspectorState,
   AppIconId,
   AppUpdateState,
   BookmarksTransferResult,
@@ -392,7 +395,32 @@ const api: VelvyApi = {
   removePageSelector: (host: string, selector: string): Promise<void> =>
     ipcRenderer.invoke(IPC.REMOVE_PAGE_SELECTOR, host, selector),
   clearPageModifications: (host: string): Promise<void> =>
-    ipcRenderer.invoke(IPC.CLEAR_PAGE_MODIFICATIONS, host)
+    ipcRenderer.invoke(IPC.CLEAR_PAGE_MODIFICATIONS, host),
+
+  // Inspect API (HTTP Fetch/XHR, WebSocket & Server-Sent Events)
+  openApiInspector: (tabId?: string): Promise<void> =>
+    ipcRenderer.invoke(IPC.OPEN_API_INSPECTOR, tabId),
+  closeApiInspector: (): Promise<void> => ipcRenderer.invoke(IPC.CLOSE_API_INSPECTOR),
+  getApiInspectorState: (): Promise<ApiInspectorState> =>
+    ipcRenderer.invoke(IPC.GET_API_INSPECTOR_STATE),
+  onApiInspectorUpdated: (cb: (state: ApiInspectorState) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: ApiInspectorState): void => {
+      cb(state);
+    };
+    ipcRenderer.on(IPC.API_INSPECTOR_UPDATED, listener);
+    return () => ipcRenderer.removeListener(IPC.API_INSPECTOR_UPDATED, listener);
+  },
+  setApiInspectorDock: (dockSide: ApiInspectorDockSide): Promise<void> =>
+    ipcRenderer.invoke(IPC.SET_API_INSPECTOR_DOCK, dockSide),
+  setApiInspectorSizeRatio: (ratio: number): Promise<void> =>
+    ipcRenderer.invoke(IPC.SET_API_INSPECTOR_SIZE_RATIO, ratio),
+  setApiInspectorPaused: (paused: boolean): Promise<void> =>
+    ipcRenderer.invoke(IPC.SET_API_INSPECTOR_PAUSED, paused),
+  setApiInspectorPreserveLog: (preserveLog: boolean): Promise<void> =>
+    ipcRenderer.invoke(IPC.SET_API_INSPECTOR_PRESERVE_LOG, preserveLog),
+  clearApiInspector: (): Promise<void> => ipcRenderer.invoke(IPC.CLEAR_API_INSPECTOR),
+  getApiInspectorResponseBody: (requestId: string): Promise<ApiInspectorResponseBody> =>
+    ipcRenderer.invoke(IPC.GET_API_INSPECTOR_RESPONSE_BODY, requestId)
 };
 
 export type { VelvyApi };

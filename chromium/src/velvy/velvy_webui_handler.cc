@@ -28,6 +28,10 @@ void VelvyWebUIHandler::OnJavascriptDisallowed() {
   DetachFromHost();
 }
 
+content::WebContents* VelvyWebUIHandler::GetWebContents() {
+  return web_ui() ? web_ui()->GetWebContents() : nullptr;
+}
+
 VelvyBrowserHost* VelvyWebUIHandler::EnsureHostRegistered() {
   if (host_) {
     return host_;
@@ -66,6 +70,15 @@ void VelvyWebUIHandler::EmitStartInlineRename(const base::DictValue& payload) {
   }
   CallJavascriptFunction("window.__velvyEmit",
                          base::Value("velvy:start-inline-rename"),
+                         base::Value(payload.Clone()));
+}
+
+void VelvyWebUIHandler::EmitApiInspectorState(const base::DictValue& payload) {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__velvyEmit",
+                         base::Value("velvy:api-inspector-updated"),
                          base::Value(payload.Clone()));
 }
 

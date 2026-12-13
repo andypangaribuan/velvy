@@ -26,6 +26,9 @@ import {
 import {
   THEME_MODES,
   type AdBlockerConfig,
+  type ApiInspectorDockSide,
+  type ApiInspectorResponseBody,
+  type ApiInspectorState,
   type AppIconId,
   type BookmarkEntry,
   type BookmarkNode,
@@ -115,6 +118,7 @@ import {
   serializePasswordsCsv
 } from './data-transfer';
 import { DownloadManager } from './download-manager';
+import { ApiInspectorManager } from './api-inspector';
 import {
   buildElementPickerScript,
   buildFrameHideElementsScript,
@@ -309,6 +313,10 @@ export class BrowserController {
   private shellView: WebContentsView;
   private overlayView: WebContentsView;
   private layoutManager: LayoutManager;
+  private apiInspector: ApiInspectorManager;
+  private apiInspectorView: WebContentsView | null = null;
+  private apiInspectorWindow: BaseWindow | null = null;
+  private apiInspectorDetaching = false;
 
   private tabs = new Map<string, RuntimeTab>();
   private closedTabsBySpace = new Map<string, ClosedTabEntry[]>();
@@ -457,6 +465,16 @@ export class BrowserController {
 
     this.layoutManager = new LayoutManager(this.win, this.shellView, this.overlayView);
 
+    this.apiInspector = new ApiInspectorManager((state) => {
+      if (this.apiInspectorView && !this.apiInspectorView.webContents.isDestroyed()) {
+        this.apiInspectorView.webContents.send(IPC.API_INSPECTOR_UPDATED, state);
+      }
+      if (this.apiInspectorWindow && !this.apiInspectorWindow.isDestroyed()) {
+        const suffix = state.tabTitle ? ` — ${state.tabTitle}` : '';
+        this.apiInspectorWindow.setTitle(`Inspect API${suffix}`);
+      }
+    });
+
     this.certManager = new CertAndAuthManager(
       this.configStore,
       (state) => this.setOverlay(state),
@@ -471,7 +489,11 @@ export class BrowserController {
   }
 
   isTrustedUiWebContents(wc: WebContents): boolean {
-    return wc === this.shellView.webContents || wc === this.overlayView.webContents;
+    return (
+      wc === this.shellView.webContents ||
+      wc === this.overlayView.webContents ||
+      (this.apiInspectorView !== null && wc === this.apiInspectorView.webContents)
+    );
   }
 
   ownsWebContents(wc: WebContents): boolean {
@@ -729,6 +751,8 @@ export class BrowserController {
       nativeTheme.removeListener('updated', this.onNativeThemeUpdated);
       this.onNativeThemeUpdated = null;
     }
+
+    this.destroyApiInspectorResources();
     if (this.suggestAbortController) {
       this.suggestAbortController.abort();
       this.suggestAbortController = null;
@@ -1658,6 +1682,11 @@ export class BrowserController {
   private getLayoutState(): LayoutState {
     const rt = this.getSpaceRuntime(this.activeSpaceId);
     const cfg = this.configStore.get();
+    const inspectedTabId = this.apiInspector.getInspectedTabId();
+    const inspectedTabVisible =
+      this.apiInspector.isOpen() &&
+      inspectedTabId !== null &&
+      (rt.activeTabId === inspectedTabId || rt.splitRightTabId === inspectedTabId);
     return {
       windowBezel: cfg.windowBezel,
       windowBezelWidth: cfg.windowBezelWidth,
@@ -1672,7 +1701,10 @@ export class BrowserController {
       overlayType: this.overlay?.type ?? null,
       draggingResize: this.draggingResize !== null,
       glanceView: this.glance?.view ?? null,
-      htmlFullScreenView: this.htmlFullScreenView
+      htmlFullScreenView: this.htmlFullScreenView,
+      apiInspectorView: inspectedTabVisible ? this.apiInspectorView : null,
+      apiInspectorDockSide: this.apiInspector.getDockSide(),
+      apiInspectorSizeRatio: this.apiInspector.getSizeRatio()
     };
   }
 
@@ -2132,6 +2164,7 @@ export class BrowserController {
       tab.navigationEpoch += 1;
       tab.faviconSeq += 1;
       tab.passwordWatcherUrl = undefined;
+      this.apiInspector.onTabNavigated(tab.info.id, wc.getURL());
       tab.autofillPopoverKey = undefined;
       if (tab.latePasswordCheckTimer) {
         clearTimeout(tab.latePasswordCheckTimer);
@@ -2527,6 +2560,12 @@ export class BrowserController {
             wc.inspectElement(params.x, params.y);
           }
         }
+      },
+      {
+        label: 'Inspect API',
+        click: () => {
+          void this.openApiInspector(tab.info.id);
+        }
       }
     );
 
@@ -2729,6 +2768,9 @@ export class BrowserController {
   closeTab(tabId: string, opts?: { recordHistory?: boolean }): void {
     const tab = this.tabs.get(tabId);
     if (!tab) return;
+    if (this.apiInspector.getInspectedTabId() === tabId) {
+      this.closeApiInspector();
+    }
 
     const spaceId = tab.info.spaceId;
     const rt = this.getSpaceRuntime(spaceId);
@@ -3226,6 +3268,9 @@ export class BrowserController {
   sleepTab(tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.info.isSleeping || !tab.view) return;
+    if (this.apiInspector.getInspectedTabId() === tabId) {
+      this.closeApiInspector();
+    }
 
     const spaceId = tab.info.spaceId;
     const rt = this.getSpaceRuntime(spaceId);
@@ -3462,6 +3507,198 @@ export class BrowserController {
     } else {
       wc.openDevTools({ mode: 'detach' });
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Inspect API (Dockable Right / Bottom / Left + Detachable Native Window)
+  // ---------------------------------------------------------------------------
+
+  private async ensureApiInspectorView(): Promise<WebContentsView> {
+    if (this.apiInspectorView && !this.apiInspectorView.webContents.isDestroyed()) {
+      return this.apiInspectorView;
+    }
+    const preloadPath = path.join(__dirname, '../preload/ui.js');
+    const view = new WebContentsView({
+      webPreferences: {
+        preload: preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    });
+    view.setBackgroundColor('#00000000');
+    view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    view.webContents.on('will-navigate', (event, targetUrl) => {
+      const devUrl = this.getTrustedDevServerUrl();
+      const allowed =
+        (devUrl && targetUrl.startsWith(devUrl)) || targetUrl.startsWith('file://');
+      if (!allowed) event.preventDefault();
+    });
+    this.apiInspectorView = view;
+
+    const devServerUrl = this.getTrustedDevServerUrl();
+    if (devServerUrl) {
+      await view.webContents.loadURL(`${devServerUrl}/api-inspector/index.html`);
+    } else {
+      await view.webContents.loadFile(
+        path.join(__dirname, '../renderer/api-inspector/index.html')
+      );
+    }
+    return view;
+  }
+
+  private mountApiInspectorDetachedWindow(view: WebContentsView): void {
+    if (this.apiInspectorWindow && !this.apiInspectorWindow.isDestroyed()) {
+      this.apiInspectorWindow.show();
+      this.apiInspectorWindow.focus();
+      return;
+    }
+    this.layoutManager.unmountApiInspector(view);
+    const state = this.apiInspector.getState();
+    const suffix = state.tabTitle ? ` — ${state.tabTitle}` : '';
+    const isLight = this.getResolvedTheme() === 'light';
+    const detached = new BaseWindow({
+      width: 960,
+      height: 660,
+      minWidth: 520,
+      minHeight: 360,
+      title: `Inspect API${suffix}`,
+      backgroundColor: isLight ? '#f3f5fa' : '#0b0c10',
+      show: false
+    });
+    detached.contentView.addChildView(view);
+    const syncBounds = (): void => {
+      if (detached.isDestroyed() || view.webContents.isDestroyed()) return;
+      const [w, h] = detached.getContentSize();
+      view.setBorderRadius(0);
+      view.setBounds({ x: 0, y: 0, width: Math.max(100, w), height: Math.max(100, h) });
+      view.setVisible(true);
+    };
+    detached.on('resize', syncBounds);
+    detached.on('closed', () => {
+      this.apiInspectorWindow = null;
+      if (!this.apiInspectorDetaching) {
+        this.closeApiInspector();
+      }
+    });
+    this.apiInspectorWindow = detached;
+    syncBounds();
+    detached.show();
+    detached.focus();
+  }
+
+  private closeDetachedApiInspectorWindow(keepOpen: boolean): void {
+    const win = this.apiInspectorWindow;
+    if (!win) return;
+    this.apiInspectorWindow = null;
+    this.apiInspectorDetaching = keepOpen;
+    try {
+      if (!win.isDestroyed()) {
+        if (this.apiInspectorView) {
+          try {
+            win.contentView.removeChildView(this.apiInspectorView);
+          } catch {
+            // ignore
+          }
+        }
+        win.close();
+      }
+    } finally {
+      this.apiInspectorDetaching = false;
+    }
+  }
+
+  private destroyApiInspectorResources(): void {
+    this.apiInspector.close();
+    this.closeDetachedApiInspectorWindow(false);
+    if (this.apiInspectorView) {
+      this.layoutManager.unmountApiInspector(this.apiInspectorView);
+      if (!this.apiInspectorView.webContents.isDestroyed()) {
+        try {
+          this.apiInspectorView.webContents.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.apiInspectorView = null;
+    }
+  }
+
+  async openApiInspector(tabId?: string): Promise<void> {
+    const tab = tabId ? this.tabs.get(tabId) : this.getFocusedTab();
+    const wc = tab?.view?.webContents;
+    if (!tab || !wc || wc.isDestroyed()) return;
+
+    const view = await this.ensureApiInspectorView();
+    await this.apiInspector.attachToTab(tab.info.id, wc, {
+      title: tab.info.customTitle || tab.info.title || tab.info.url,
+      url: tab.info.url
+    });
+
+    if (this.apiInspector.getDockSide() === 'detached') {
+      this.mountApiInspectorDetachedWindow(view);
+      this.relayout();
+    } else {
+      this.closeDetachedApiInspectorWindow(true);
+      this.layoutManager.mountApiInspector(view);
+      this.relayout();
+    }
+
+    if (!view.webContents.isDestroyed()) {
+      view.webContents.send(
+        IPC.SNAPSHOT_UPDATED,
+        this.getSnapshot({ includeExtensions: false, includeTechStack: false })
+      );
+      view.webContents.send(IPC.API_INSPECTOR_UPDATED, this.apiInspector.getState());
+    }
+  }
+
+  closeApiInspector(): void {
+    this.apiInspector.close();
+    this.closeDetachedApiInspectorWindow(false);
+    if (this.apiInspectorView) {
+      this.layoutManager.unmountApiInspector(this.apiInspectorView);
+    }
+    this.relayout();
+  }
+
+  getApiInspectorState(): ApiInspectorState {
+    return this.apiInspector.getState();
+  }
+
+  setApiInspectorDock(dockSide: ApiInspectorDockSide): void {
+    this.apiInspector.setDockSide(dockSide);
+    if (!this.apiInspector.isOpen() || !this.apiInspectorView) return;
+    if (dockSide === 'detached') {
+      this.mountApiInspectorDetachedWindow(this.apiInspectorView);
+    } else {
+      this.closeDetachedApiInspectorWindow(true);
+      this.layoutManager.mountApiInspector(this.apiInspectorView);
+    }
+    this.relayout();
+  }
+
+  setApiInspectorSizeRatio(ratio: number): void {
+    this.apiInspector.setSizeRatio(ratio);
+    if (this.apiInspector.isOpen() && this.apiInspector.getDockSide() !== 'detached') {
+      this.relayout();
+    }
+  }
+
+  setApiInspectorPaused(paused: boolean): void {
+    this.apiInspector.setPaused(paused);
+  }
+
+  setApiInspectorPreserveLog(preserveLog: boolean): void {
+    this.apiInspector.setPreserveLog(preserveLog);
+  }
+
+  clearApiInspector(): void {
+    this.apiInspector.clear();
+  }
+
+  getApiInspectorResponseBody(requestId: string): Promise<ApiInspectorResponseBody> {
+    return this.apiInspector.getResponseBody(requestId);
   }
 
   setZoom(factor: number, tabId?: string): void {
@@ -8504,6 +8741,26 @@ export class BrowserController {
     const shellSnap = this.getSnapshot({ includeExtensions: false, includeTechStack: false });
     if (!this.shellView.webContents.isDestroyed()) {
       this.shellView.webContents.send(IPC.SNAPSHOT_UPDATED, shellSnap);
+    }
+
+    if (
+      this.apiInspector.isOpen() &&
+      this.apiInspectorView &&
+      !this.apiInspectorView.webContents.isDestroyed() &&
+      themeChanged
+    ) {
+      this.apiInspectorView.webContents.send(IPC.SNAPSHOT_UPDATED, shellSnap);
+    }
+    const inspectedId = this.apiInspector.getInspectedTabId();
+    if (inspectedId) {
+      const inspectedTab = this.tabs.get(inspectedId);
+      if (inspectedTab) {
+        this.apiInspector.updateTabMetadata(
+          inspectedId,
+          inspectedTab.info.customTitle || inspectedTab.info.title || inspectedTab.info.url,
+          inspectedTab.info.url
+        );
+      }
     }
 
     // Keep hidden overlayView completely asleep unless it has active content, just closed, or theme changed

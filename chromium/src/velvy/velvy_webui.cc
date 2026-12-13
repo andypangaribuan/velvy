@@ -86,6 +86,9 @@ std::string NormalizeRequestPath(const std::string& raw_path) {
   if (clean == "overlay" || clean == "overlay/") {
     return "overlay/index.html";
   }
+  if (clean == "api-inspector" || clean == "api-inspector/") {
+    return "api-inspector/index.html";
+  }
   return clean;
 }
 

@@ -177,3 +177,50 @@ export function computePeekSidebarBounds(
     cardRadius
   };
 }
+
+export interface RectBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Splits `content` between the inspected web page(s) and a docked Inspect API panel
+ * on the right, bottom, or left with a clean `gap` divider.
+ */
+export function computeDockedApiInspectorLayout(
+  content: RectBounds,
+  dockSide: 'right' | 'bottom' | 'left',
+  sizeRatio: number,
+  gap = SPLIT_GAP
+): { pageRect: RectBounds; inspectorRect: RectBounds } {
+  const clamped = Math.max(0.2, Math.min(0.78, Number.isFinite(sizeRatio) ? sizeRatio : 0.42));
+  if (dockSide === 'bottom') {
+    const availH = Math.max(240, content.height - gap);
+    const minInsp = Math.min(180, Math.floor(availH / 2));
+    const minPage = Math.min(160, Math.floor(availH / 2));
+    const inspH = Math.max(minInsp, Math.min(availH - minPage, Math.round(availH * clamped)));
+    const pageH = Math.max(100, content.height - gap - inspH);
+    return {
+      pageRect: { x: content.x, y: content.y, width: content.width, height: pageH },
+      inspectorRect: { x: content.x, y: content.y + pageH + gap, width: content.width, height: inspH }
+    };
+  }
+
+  const availW = Math.max(280, content.width - gap);
+  const minInsp = Math.min(280, Math.floor(availW / 2));
+  const minPage = Math.min(220, Math.floor(availW / 2));
+  const inspW = Math.max(minInsp, Math.min(availW - minPage, Math.round(availW * clamped)));
+  const pageW = Math.max(120, content.width - gap - inspW);
+  if (dockSide === 'left') {
+    return {
+      inspectorRect: { x: content.x, y: content.y, width: inspW, height: content.height },
+      pageRect: { x: content.x + inspW + gap, y: content.y, width: pageW, height: content.height }
+    };
+  }
+  return {
+    pageRect: { x: content.x, y: content.y, width: pageW, height: content.height },
+    inspectorRect: { x: content.x + pageW + gap, y: content.y, width: inspW, height: content.height }
+  };
+}

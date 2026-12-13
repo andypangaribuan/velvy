@@ -114,7 +114,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           shell: resolve(ROOT_DIR, 'src/renderer/shell/index.html'),
-          overlay: resolve(ROOT_DIR, 'src/renderer/overlay/index.html')
+          overlay: resolve(ROOT_DIR, 'src/renderer/overlay/index.html'),
+          'api-inspector': resolve(ROOT_DIR, 'src/renderer/api-inspector/index.html')
         }
       }
     }

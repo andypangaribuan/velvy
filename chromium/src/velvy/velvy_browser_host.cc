@@ -6735,9 +6735,8 @@ base::ListValue VelvyBrowserHost::BuildDownloadsList() const {
 base::DictValue VelvyBrowserHost::BuildRuntimeVersions() const {
   base::DictValue v;
   v.Set("app", GetAppBundleVersion());
-  v.Set("electron", "native-chromium");
   v.Set("chrome", std::string(version_info::GetVersionNumber()));
-  v.Set("node", "native");
+  v.Set("engine", "native-chromium");
   v.Set("v8", "native");
   return v;
 }
@@ -8086,7 +8085,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
                           : (GetFocusedTab() ? GetFocusedTab()->id : "");
     if (auto* t = FindTabById(tid)) {
       t->app_mode = !t->app_mode;
-      // Persist appMode on the matching Favorite (matching Electron behavior)
+      // Persist appMode on the matching Favorite
       if (!t->favorite_id.empty()) {
         if (auto* sp = FindSpaceDict(store->mutable_config(), t->space_id)) {
           if (auto* favs = sp->FindList("favorites")) {
@@ -10135,7 +10134,7 @@ bool FrameHostMatchesRule(const std::string& rule_frame_host,
 }
 
 std::string BuildElementPickerScript(bool show_hud) {
-  // Full Electron-parity closed-Shadow-DOM Element Picker:
+  // Closed-Shadow-DOM Element Picker:
   // - Zero innerHTML / zero style.cssText (100% Trusted-Types & strict-CSP safe)
   // - Closed Shadow DOM HUD guard via light-DOM `host` + geometric rect check
   //   so clicking Cancel NEVER falls through to confirm removal

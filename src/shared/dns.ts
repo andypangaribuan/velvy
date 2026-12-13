@@ -237,7 +237,7 @@ export interface ResolvedHostResolverConfig {
 }
 
 /**
- * Converts persisted `SecureDnsConfig` into safe Electron `app.configureHostResolver` options.
+ * Converts persisted `SecureDnsConfig` into safe Chromium host-resolver DoH options.
  * Never passes `secureDnsMode: 'secure'` with an empty server list (which would break all DNS).
  */
 export function resolveHostResolverConfig(config: SecureDnsConfig): ResolvedHostResolverConfig {

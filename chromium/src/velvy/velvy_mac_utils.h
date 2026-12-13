@@ -45,7 +45,7 @@ struct NativeMenuItem {
 void ApplyVelvyWindowAppearance(gfx::NativeWindow window, bool dark_theme);
 
 // Shows or hides the macOS red/yellow/green traffic lights (hidden when the
-// Arc sidebar collapses, matching Velvy Electron behavior).
+// Arc sidebar collapses).
 void SetTrafficLightsVisible(gfx::NativeWindow window, bool visible);
 
 // Returns Apple's window outer corner radius (16pt on macOS 26+, 12pt on <=15)
@@ -99,7 +99,7 @@ bool StageLocalUpdatePackage(const base::FilePath& source_path,
 bool IsSystemDarkMode();
 
 // Returns physical memory footprint in KiB for the given PID via proc_pid_rusage
-// (matches Activity Monitor / Electron getProcessMemoryInfo).
+// (matches macOS Activity Monitor).
 int64_t GetProcessPhysicalFootprintKb(base::ProcessId pid);
 
 // Copies text to the macOS pasteboard. When `concealed` is true, attaches

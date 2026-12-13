@@ -595,10 +595,9 @@ export type OverlayState =
 
 export interface RuntimeVersions {
   app: string;
-  electron: string;
   chrome: string;
-  node: string;
-  v8: string;
+  engine?: string;
+  v8?: string;
 }
 
 export type TechCategory = 'runtime' | 'extensions' | 'ui' | 'toolchain';

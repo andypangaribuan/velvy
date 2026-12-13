@@ -361,7 +361,7 @@ export const AuthPromptModal: React.FC<{
                 onChange={(e) => setRemember(e.target.checked)}
                 className="accent-indigo-500"
               />
-              Remember in macOS Keychain (encrypted via Electron safeStorage)
+              Remember in macOS Keychain (AES-256-GCM encrypted)
             </label>
           )}
 

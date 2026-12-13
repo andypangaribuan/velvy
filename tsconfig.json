@@ -20,7 +20,6 @@
   },
   "include": [
     "src/**/*",
-    "electron/**/*",
     "chromium/bridge/**/*",
     "chromium/vite.chromium-ui.config.mts"
   ]

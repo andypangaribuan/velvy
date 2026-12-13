@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
-# Builds the shared React UI bundle + compiles Velvy Chromium (macOS arm64)
-# and emits release artifacts (.dmg, .zip, latest.json, SHA256SUMS.txt) into release/.
+# Builds the Velvy React UI bundle + compiles Velvy Chromium (macOS arm64).
+# Default: emits branded Velvy.app + .dmg + .zip + latest.json + SHA256SUMS.txt into release/.
+# Pass `--compile-only` to stop after branding release/mac-arm64/Velvy.app (skips .dmg/.zip packaging).
 
 set -euo pipefail
+
+COMPILE_ONLY=0
+for arg in "$@"; do
+  if [[ "$arg" == "--compile-only" ]]; then
+    COMPILE_ONLY=1
+  fi
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./env.sh
@@ -12,8 +20,8 @@ cd "$VELVY_REPO_ROOT"
 
 APP_VERSION="$(node -p "require('./package.json').version")"
 
-echo "[1/5] Building shared Velvy UI bundle for Chromium WebUI -> out/chromium-ui/..."
-npm run build:ui:chromium
+echo "[1/5] Building Velvy UI bundle for Chromium WebUI -> out/chromium-ui/..."
+npm run build
 
 echo "[2/5] Checking Chromium toolchain & upstream checkout..."
 velvy_require_chromium_toolchain
@@ -23,8 +31,6 @@ if [[ ! -d "$VELVY_CHROMIUM_SRC/.git" ]]; then
   echo "Chromium source checkout not found at: ${VELVY_CHROMIUM_SRC}" >&2
   echo "Fetch the pinned Chromium ${VELVY_CHROMIUM_VERSION} source once (outside velvy/):" >&2
   echo "  npm run chromium:fetch" >&2
-  echo "" >&2
-  echo "(Need an Electron build right now instead? Run: ./.taskfile build-electron)" >&2
   exit 1
 fi
 
@@ -71,7 +77,7 @@ if [[ -z "$BUILT_APP" ]]; then
   exit 1
 fi
 
-echo "[5/5] Branding & packaging Velvy v${APP_VERSION} (arm64) into release/..."
+echo "[5/5] Branding Velvy v${APP_VERSION} (arm64) -> release/mac-arm64/Velvy.app..."
 cd "$VELVY_REPO_ROOT"
 mkdir -p release/mac-arm64
 rm -rf release/mac-arm64/Velvy.app
@@ -118,6 +124,15 @@ codesign --force --deep --sign - release/mac-arm64/Velvy.app
 # the updated Velvy icon immediately (never serving a cached Chromium icon).
 touch release/mac-arm64/Velvy.app
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f release/mac-arm64/Velvy.app >/dev/null 2>&1 || true
+
+if [[ "$COMPILE_ONLY" == "1" ]]; then
+  echo "Incremental Chromium compile + Velvy.app ready: release/mac-arm64/Velvy.app"
+  echo "Launch fast dev session with: ./.taskfile run"
+  echo "Run automated tests with:     ./.taskfile test"
+  exit 0
+fi
+
+echo "Packaging release .zip, .dmg, and manifest..."
 
 ZIP_PATH="release/Velvy-${APP_VERSION}-arm64.zip"
 DMG_PATH="release/Velvy-${APP_VERSION}-arm64.dmg"

@@ -12,8 +12,7 @@
 namespace velvy {
 
 // Singleton store managing `~/.config/velvy/config.json` and
-// `~/.config/velvy/history.json` with atomic 0o600 writes, 100% schema-compatible
-// with Velvy Electron (`electron/main/config-store.ts`).
+// `~/.config/velvy/history.json` with atomic 0o600 writes.
 class VelvyConfigStore {
  public:
   static VelvyConfigStore* GetInstance();

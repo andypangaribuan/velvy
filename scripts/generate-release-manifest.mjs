@@ -25,7 +25,7 @@ const zipPath = path.join(releaseDir, zipName);
 const dmgPath = path.join(releaseDir, dmgName);
 
 if (!fs.existsSync(zipPath)) {
-  console.error(`Expected ${zipPath} — run "npm run package:mac" first.`);
+  console.error(`Expected ${zipPath} — run "npm run chromium:build" first.`);
   process.exit(1);
 }
 

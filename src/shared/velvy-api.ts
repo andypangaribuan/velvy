@@ -65,12 +65,8 @@ export interface VelvySettingsPatch {
 /**
  * Canonical UI-to-Browser Engine bridge contract (`window.velvy`).
  *
- * Implemented identically by BOTH hosts:
- * - Electron host : `electron/preload/ui-preload.ts` (via `ipcRenderer.invoke`)
- * - Chromium host : `chromium/bridge/velvy-chromium-bridge.ts` (via Chromium WebUI Mojo/`chrome.send`)
- *
- * Because `src/renderer/` ONLY calls `window.velvy`, 100% of UI changes are shared automatically
- * across Electron and Chromium with zero UI code duplication.
+ * Implemented by `chromium/bridge/velvy-chromium-bridge.ts` over Chromium WebUI
+ * (`chrome.send('velvy.invoke')` -> `VelvyWebUIHandler` -> `VelvyBrowserHost`).
  */
 export interface VelvyApi {
   getSnapshot: () => Promise<BrowserSnapshot>;

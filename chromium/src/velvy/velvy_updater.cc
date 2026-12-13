@@ -847,7 +847,7 @@ base::ListValue VelvyUpdater::BuildTechStackItems() const {
       latest_chromium_version_.empty() ? chrome_ver : latest_chromium_version_,
       tech_chromium_status_);
   add("velvy", "Velvy Browser", "runtime",
-      "Dual-Host Shared UI macOS Apple Silicon Browser", GetAppBundleVersion(),
+      "Native Chromium macOS Apple Silicon Browser", GetAppBundleVersion(),
       available_.has_value() ? available_->version : GetAppBundleVersion(),
       available_.has_value() ? "update-available" : "latest");
   add("react", "React", "ui", "Shared Velvy Shell & Overlay UI", "19.3.1",

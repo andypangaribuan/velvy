@@ -4,8 +4,10 @@
 
 ## 1. Prerequisites (Build Machine Only)
 
-- **macOS Apple Silicon (`arm64`)**
-- **Node.js `>= 22.12.0`** and **npm** (used only during development & packaging — NOT required at runtime once `Velvy.app` is built).
+- **macOS Apple Silicon (`arm64`)** with Xcode Command Line Tools
+- **Node.js `>= 22.12.0`** and **npm** (used only to build the React/Tailwind WebUI and run tests — **not** required at runtime)
+- **`depot_tools`** installed at `~/depot_tools` (`VELVY_DEPOT_TOOLS`)
+- **Upstream Chromium checkout** at `~/ark/velvy-chromium` (`VELVY_CHROMIUM_ROOT`, fetched once via `npm run chromium:fetch`)
 
 ```bash
 npm install
@@ -18,79 +20,79 @@ npm install
 
 | Command | Description |
 | :--- | :--- |
-| `npm run dev` | Launches Velvy in Electron development mode with Vite 8 HMR for Shell & Overlay views. |
-| `npm run typecheck` | Runs TypeScript 7 (`tsc --noEmit`) strict typechecking across Shared, Renderers, Electron, and Chromium bridge. |
-| `npm run build` | Builds Electron production bundles into `out/main/`, `out/preload/`, and `out/renderer/`. |
-| `npm run build:ui:chromium` | Builds the shared React UI + Chromium `VelvyApi` bridge into `out/chromium-ui/`. |
-| `npm run chromium:status` | Checks Electron ↔ Chromium `VelvyApi` bridge parity and lists pending items in `md/chromium-sync.md`. |
-| `npm run chromium:fetch` | Fetches the pinned upstream Chromium checkout once into `~/ark/velvy-chromium` (outside `velvy/`). |
-| `npm run chromium:build` | Compiles Velvy Chromium (`arm64`) and packages `.dmg`, `.zip`, `latest.json`, and `SHA256SUMS.txt`. |
-| `npm run chromium:test` | Runs the automated isolated Chromium regression suite (`chromium/tests/`) against `release/mac-arm64/Velvy.app` (supports `--offline` / `VELVY_OFFLINE=1`). |
-| `npm run package:dir` | Builds standalone Electron macOS arm64 app bundle at `release/mac-arm64/Velvy.app`. |
-| `npm run package:mac` | Builds Electron `release/mac-arm64/Velvy.app`, `release/Velvy-<ver>-arm64.dmg`, and `release/Velvy-<ver>-arm64.zip`. |
-| `npm run release:manifest` | Generates `release/latest.json` and `release/SHA256SUMS.txt` with SHA-256 digests for GitHub Releases. |
-| `npm run package:release` | Runs Electron `package:mac` + `release:manifest` (full set of GitHub Release assets). |
-| `npm run tech` | Alias for `./tech-stack.sh`. |
-| `./.taskfile check \| run \| test-chromium \| build \| build-electron` | Interactive/CLI task wrapper (sync check + Chromium build + automated test gate on `build`, Electron fallback on `build-electron`). |
+| `./.taskfile run` (`npm run dev`) | **Fast Chromium dev loop**: builds `out/chromium-ui/`, starts `vite build --watch` (~200ms UI rebuilds), and launches the compiled Chromium binary with `VELVY_UI_DIR=$PWD/out/chromium-ui` (no C++ recompile or `.dmg`/`.zip` repackaging). Pass `--compile` to run an incremental C++ compile first. |
+| `./.taskfile check` | Runs `npm run typecheck && npm run build && npm run check:bridge` (TS 7 check, Vite 8 WebUI build, and 100% `IPC.*` bridge coverage audit). |
+| `./.taskfile compile` (`npm run chromium:compile`) | Fast incremental C++ Ninja compile + bundles `out/chromium-ui/` into `release/mac-arm64/Velvy.app` (skips `.dmg`/`.zip` packaging). |
+| `./.taskfile test` (`npm run chromium:test`) | Runs the full automated isolated Chromium regression suite (`chromium/tests/`, 3 suites / 50 checks) against `release/mac-arm64/Velvy.app` (supports `--offline` / `VELVY_OFFLINE=1`). |
+| `./.taskfile build` | Interactive release pipeline: checks latest GitHub release, prompts for next version, runs `check` → `chromium:build` (`.app` + `.dmg` + `.zip` + `latest.json` + `SHA256SUMS.txt`) → automated `chromium:test` gate → stages all 4 upload-ready files into `.github-release/`. |
+| `npm run chromium:fetch` | Fetches or updates the pinned upstream Chromium checkout (`chromium/CHROMIUM_VERSION`) in `~/ark/velvy-chromium` and applies `chromium/patches/`. |
+| `npm run chromium:build` | Full non-interactive Chromium compile + `.dmg`/`.zip` packaging + release manifest generation into `release/`. |
+| `npm run tech` (`./tech-stack.sh`) | Prints exact pinned & packaged Chromium engine versions and UI toolchain versions. |
+
+### UI-Only vs. C++ Iteration Loop
+- **Editing React / Tailwind UI (`src/renderer/`, `src/shared/`, `chromium/bridge/`)**: Run `./.taskfile run`. Save any file → Vite rebuilds `out/chromium-ui/` in ~200ms → reload the UI (`VelvyWebUI` reads directly from `VELVY_UI_DIR`).
+- **Editing Native C++ (`chromium/src/velvy/`)**: Run `./.taskfile compile` (usually 5–20 seconds incremental Ninja rebuild) or `./.taskfile run --compile` to recompile and launch immediately.
 
 ---
 
 ## 3. Installing Standalone `Velvy.app` on macOS
 
 ```bash
-npm run package:dir
+npm run chromium:compile   # or npm run chromium:build
 cp -R release/mac-arm64/Velvy.app /Applications/
 ```
 
 You can then launch **Velvy** from Spotlight or `/Applications/Velvy.app` with zero Node.js or terminal dependencies.
 
-> **Personal Ad-Hoc Signing Note:** `electron/electron-builder.yml` sets `identity: null` (`CFBundleIdentifier: studio.supervise.velvy`) for local personal builds without a paid Apple Developer certificate. If macOS Gatekeeper warns after copying or downloading a build, strip the quarantine attribute once:
+> **Personal Ad-Hoc Signing Note:** Local builds are ad-hoc signed with `CFBundleIdentifier: studio.supervise.velvy`. If macOS Gatekeeper warns after copying or downloading a build onto another Mac, strip the quarantine attribute once:
 > ```bash
 > xattr -cr /Applications/Velvy.app
 > ```
 
-### Publishing a GitHub Release (In-App Updates)
+### Publishing a GitHub Release & Local Updates
 
-Velvy checks `https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json` for updates (and falls back cleanly to the GitHub Releases API if `latest.json` is absent). To build and publish a new version locally:
+Velvy checks `https://github.com/andypangaribuan/velvy/releases/latest/download/latest.json` for updates (and falls back cleanly to the GitHub Releases API if `latest.json` is absent). You can also install local test builds without publishing to GitHub via **Settings (`⌘,`) → About & Engine → triple-click the Settings gear → Local Update** (accepts `.zip`, `.dmg`, or `.app`).
 
-1. Run `./.taskfile build` (Chromium release with interactive sync prompt + automatic `npm run chromium:test` pre-release gate, bypassable only with `VELVY_SKIP_TESTS=1`) or `./.taskfile build-electron` (Electron fallback) — it displays the latest GitHub release, suggests the next version, prompts for your target version and optional release notes, syncs `package.json` / `package-lock.json`, runs typecheck + full macOS `arm64` packaging, runs the automated Chromium regression suite, verifies SHA-256 checksums, and stages all 4 upload-ready files into `.github-release/` (gitignored):
+To build and stage a new release:
+1. Run `./.taskfile build` — it displays the latest GitHub release, suggests the next version, prompts for your target version and optional release notes, updates `package.json` / `package-lock.json`, runs `./.taskfile check`, compiles & packages macOS `arm64` artifacts, runs the full `npm run chromium:test` pre-release gate (bypassable only with `VELVY_SKIP_TESTS=1`), verifies SHA-256 checksums, and stages all 4 upload-ready files into `.github-release/` (gitignored):
    - `Velvy-<ver>-arm64.dmg`
    - `Velvy-<ver>-arm64.zip`
    - `latest.json`
    - `SHA256SUMS.txt`
 2. Upload all 4 files from `.github-release/` to a GitHub Release with tag `v<ver>` (via the GitHub web UI or `gh release create v<ver> .github-release/*`), then commit the updated `package.json` and `package-lock.json`.
 
-In-app updates verify SHA-256 (`timingSafeEqual`), extract via `/usr/bin/ditto`, verify `Info.plist` (`studio.supervise.velvy` + expected version), and atomically replace & relaunch `Velvy.app` (with automatic backup rollback on failure, or DMG fallback when running from a read-only/translocated location).
+In-app updates verify SHA-256, validate `Info.plist` (`studio.supervise.velvy` + expected version), extract via `/usr/bin/ditto`, and atomically replace & relaunch `Velvy.app` (with automatic backup rollback on failure, or DMG fallback when running from a read-only/translocated location).
 
 ---
 
-## 4. Build System Notes (TypeScript 7 + Vite 8 + electron-vite 6)
+## 4. Build System Notes (TypeScript 7 + Vite 8 + Chromium GN)
 
 - **TypeScript 7**: `baseUrl` is removed in TS 7; path aliases in [`tsconfig.json`](../tsconfig.json) use relative targets (`"@shared/*": ["./src/shared/*"]`).
-- **Sandboxed Preload Bundling**: [`electron/electron.vite.config.ts`](../electron/electron.vite.config.ts) sets `preload.build.externalizeDeps = false` and `isolatedEntries = true` so `out/preload/ui.js` emits as a single self-contained CommonJS bundle compatible with Electron `sandbox: true`.
-- **Main Process Externals & ASAR Unpack**: `electron-chrome-extensions` and `electron-chrome-web-store` stay externalized in `main` and unpacked via `asarUnpack` in [`electron/electron-builder.yml`](../electron/electron-builder.yml) so their runtime preload paths resolve inside packaged `Velvy.app`. `resources/icons/**/*` must remain in `electron/electron-builder.yml` `files` so all 3 selectable Dock icons work in production.
-- **Production UI CSP**: `productionUiCspPlugin()` in `electron/electron.vite.config.ts` (and `chromium/vite.chromium-ui.config.mts`) injects a strict CSP `<meta>` tag during production builds (disabled during `npm run dev` for Vite HMR).
+- **Chromium WebUI Bundling**: [`chromium/vite.chromium-ui.config.mts`](../chromium/vite.chromium-ui.config.mts) bundles `shell.html`, `overlay.html`, and `api-inspector.html` alongside `chromium/bridge/velvy-chromium-bridge.ts` into `out/chromium-ui/`, injecting a strict CSP `<meta>` tag on every build.
+- **Bridge Parity Gate**: `npm run check:bridge` ([`chromium/scripts/check-bridge.mjs`](../chromium/scripts/check-bridge.mjs)) asserts that 100% of `IPC.*` channels declared in `src/shared/ipc.ts` are wired in `chromium/bridge/velvy-chromium-bridge.ts`.
+- **Clean Go Env in Chromium Builds**: `chromium/scripts/env.sh` unsets host `GOROOT`/`GOPATH`/`GOTOOLCHAIN` so Chromium's hermetic toolchain builds cleanly. Always compile via `npm run chromium:compile` or `npm run chromium:build`.
 
 ---
 
 ## 5. Testing & Verification Guidelines
 
-When verifying changes (or running automated Electron smoke/E2E tests):
+Run `npm run chromium:test` (or `./.taskfile test`) after every change. The test harness (`chromium/tests/`) enforces:
 
-1. **Always Isolate User Data**: Pass a temporary `HOME=$(mktemp -d)` and `--user-data-dir="$TMP_HOME/userData"` so tests never mutate the real `~/.config/velvy/config.json` or active profile sessions.
-2. **macOS Headless/Background Focus Caveat**: When Electron is launched from a CLI runner without becoming macOS's key window, `webContents.isFocused()` can return `false` even though focus switched properly inside the window. Track focus transitions via `app.on('web-contents-created', (_, wc) => wc.on('focus', ...))` instead of polling `isFocused()`.
-3. **E2E Window-Close Test**: If testing `win.close()` + `sessionRestore` persistence in an Electron script, attach `app.on('window-all-closed', (e) => e.preventDefault())` so the harness stays alive long enough to inspect `~/.config/velvy/config.json` and exit cleanly.
-4. **Dark & Light Visual QA**: Verify both `theme: 'dark'` and `theme: 'light'` via `shellView.webContents.capturePage()` and `overlayView.webContents.capturePage()` across Home/Sidebar, Settings, Command Bar, and Permission/Security modals to confirm crisp Retina text and WCAG contrast.
-5. **Packaged Bundle Checks**: After `npm run package:dir`, verify `CFBundleIdentifier === studio.supervise.velvy`, `CFBundleName === Velvy`, unpacked extension `dist/` directories under `Contents/Resources/app.asar.unpacked/`, fresh-install `config.json` (`0o600`, `theme: "dark"`, `appIcon: "warm-sunset"`, `windowBezel: true`, empty `pinned: []`), and zero stderr JS errors.
-6. **Automated Chromium Regression Suite (`chromium/tests/`)**: Run `npm run chromium:test` (or `./.taskfile test-chromium`) against `release/mac-arm64/Velvy.app` (override binary path via `VELVY_APP_BIN=...`; pass `--offline` or `VELVY_OFFLINE=1` when offline). Every suite boots into an isolated temp `HOME`, `--user-data-dir`, and `--use-mock-keychain`, never touching `~/.config/velvy/` or macOS Keychain, and covers macOS shortcuts, Hover-to-Peek, live Find counts, IDE Mode, Password Vault & Autofill, Split View, Ad Blocker, TLS/Basic Auth, Space Routing, Element Picker, Link Preview, `Ctrl+Tab` Switcher, Favorites/Pinned collapse, and Session Restore. `./.taskfile build` runs this suite automatically before staging `.github-release/`.
+1. **Full Isolation**: Every test suite launches `release/mac-arm64/Velvy.app` with an isolated temporary `HOME`, `--user-data-dir`, and `--use-mock-keychain`, so tests never touch your real `~/.config/velvy/` profile or macOS Keychain.
+2. **Comprehensive Coverage (3 Suites / 50 Checks)**:
+   - `test-shortcuts-and-peek.mjs`: Native macOS shortcuts (`⌘T`, `⌘L`, `⌘F`, `⌘.`, `⌃Tab`), Hover-to-Peek Sidebar, live Find counts & scrolling, IDE Mode full passthrough (including `⌃Tab`), Inspect API (HTTP Fetch/XHR, WebSocket frames, SSE, docking/detach, sticky detail tabs, draggable splitter), and graceful `chrome::AttemptExit()` shutdown (zero crash on teardown).
+   - `test-core-e2e.mjs`: Clean boot, web tab security isolation, AES-256-GCM Password Vault + Autofill + disabled Chromium built-in password manager, Split View + swap panes, Per-site Prevent New Tabs, Scrollbar CSS toggle, TLS Pinning, HTTP Basic Auth, Space Auto-Routing, Visual Element Picker on strict CSP/Trusted Types pages, Link Hover Preview, Built-in Ad Blocker, Search Suggestions, Local Update & Updater checks, Session Restore, and Google Sign-In readiness.
+   - `test-ui-behaviors.mjs`: Sidebar resize drag, Favorites/Pinned collapse/expand, Bookmark folders & expand/collapse all, `⌃Tab` regex search, Dark/Light theme rendering, and UI regressions.
+3. **Offline Mode**: Pass `--offline` or `VELVY_OFFLINE=1` to skip live internet checks when running offline.
+4. **Custom Binary Override**: Set `VELVY_APP_BIN=/path/to/Chromium` to test against a custom build directory (e.g. `~/ark/velvy-chromium/src/out/Velvy/Velvy.app/Contents/MacOS/Chromium`).
 
 ---
 
 ## 6. Resetting Local State
 
 - **Browser Config**: Edit or remove `~/.config/velvy/config.json` (Velvy regenerates clean defaults automatically on next launch).
-- **Downloaded Extensions**: Located in `~/.config/velvy/extensions/`.
-- **Chromium Session Storage (Cookies/Cache)**: Stored per partition inside `~/Library/Application Support/Velvy/Partitions/`.
-- **Encrypted Basic Auth Credentials**: Stored in `~/.config/velvy/credentials.enc.json` (`0o600`, macOS Keychain via `safeStorage`).
-- **Encrypted Local Password Vault**: Stored in `~/.config/velvy/passwords.enc.json` (`0o600`, macOS Keychain via `safeStorage`).
-- **Ad Blocker Filter Cache**: Stored in `~/.config/velvy/adblocker-engine-*.bin` and `adblocker-meta-*.json` (`0o600`).
+- **Browsing History**: Stored at `~/.config/velvy/history.json` (`0o600`).
+- **Chromium Profile, Extensions & Session Storage**: Stored in `~/Library/Application Support/Velvy/` (or Chromium profile directories per Space).
+- **Encrypted Basic Auth Credentials**: Stored in `~/.config/velvy/credentials.enc.json` (`0o600`, AES-256-GCM wrapped in macOS Keychain).
+- **Encrypted Local Password Vault**: Stored in `~/.config/velvy/passwords.enc.json` (`0o600`, AES-256-GCM wrapped in macOS Keychain + Touch ID).
+- **Ad Blocker Filter Cache**: Stored in `~/.config/velvy/adblocker-*.bin` / `adblocker-meta-*.json` (`0o600`).

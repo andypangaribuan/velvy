@@ -452,7 +452,7 @@ export const chromiumVelvyApi: VelvyApi = {
     invokeNative<ApiInspectorResponseBody>(IPC.GET_API_INSPECTOR_RESPONSE_BODY, requestId)
 };
 
-// Expose globally on `window.velvy` inside Chromium WebUI contexts (never overwrites Electron preload)
+// Expose globally on `window.velvy` inside Chromium WebUI contexts
 if (typeof window !== 'undefined' && !window.velvy) {
   window.velvy = chromiumVelvyApi;
 }

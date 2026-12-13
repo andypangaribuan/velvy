@@ -39,7 +39,7 @@ function _check {
 }
 
 function _run {
-  npm run dev -- "$@"
+  exec bash chromium/scripts/run-dev.sh "$@"
 }
 
 function _compile {

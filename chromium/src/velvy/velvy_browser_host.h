@@ -209,6 +209,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   };
 
   // Layout & appearance helpers
+  bool IsWindowFullscreen() const;
   void ApplyThemeAndWindowAppearance();
   void ApplyScrollbarsToWebContents(content::WebContents* wc) const;
   void ApplyScrollbarsToAllTabs();
@@ -440,6 +441,7 @@ class VelvyBrowserHost : public TabStripModelObserver,
   void ToggleHostBlockNewTabs(const std::string& host);
 
   raw_ptr<BrowserView> browser_view_;
+  bool is_destroying_ = false;
   std::string window_id_;
   bool is_private_window_ = false;
   std::string active_space_id_;

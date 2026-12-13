@@ -1902,6 +1902,7 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
 }
 
 VelvyBrowserHost::~VelvyBrowserHost() {
+  is_destroying_ = true;
   RemoveWindowKeyMonitor(native_key_monitor_id_);
   native_key_monitor_id_ = 0;
   hover_peek_timer_.Stop();
@@ -1993,10 +1994,16 @@ VelvyBrowserHost::~VelvyBrowserHost() {
 // 3+1 Layer Layout & Concentric Window Bezel (+ 2-Pane Split View)
 // ---------------------------------------------------------------------------
 
+bool VelvyBrowserHost::IsWindowFullscreen() const {
+  return !is_destroying_ && browser_view_ && browser_view_->GetWidget() &&
+         !browser_view_->GetWidget()->IsClosed() &&
+         browser_view_->IsFullscreen();
+}
+
 gfx::Rect VelvyBrowserHost::ComputeContentAreaBounds(
     const gfx::Rect& total_bounds) const {
   const auto& cfg = VelvyConfigStore::GetInstance()->config();
-  const bool fullscreen = browser_view_->IsFullscreen();
+  const bool fullscreen = IsWindowFullscreen();
   const bool window_bezel = cfg.FindBool("windowBezel").value_or(true);
   const int bezel_w = (window_bezel && !fullscreen)
                           ? std::clamp(cfg.FindInt("windowBezelWidth").value_or(6),
@@ -2016,7 +2023,7 @@ gfx::Rect VelvyBrowserHost::ComputeContentAreaBounds(
 }
 
 void VelvyBrowserHost::LayoutBrowserView() {
-  if (!browser_view_) return;
+  if (is_destroying_ || !browser_view_ || !browser_view_->GetWidget()) return;
   const gfx::Rect bounds = browser_view_->GetLocalBounds();
   if (bounds.IsEmpty()) return;
 
@@ -2034,7 +2041,7 @@ void VelvyBrowserHost::LayoutBrowserView() {
   }
 
   const auto& cfg = VelvyConfigStore::GetInstance()->config();
-  const bool fullscreen = browser_view_->IsFullscreen();
+  const bool fullscreen = IsWindowFullscreen();
   const bool collapsed = cfg.FindBool("sidebarCollapsed").value_or(false);
   const bool window_bezel = cfg.FindBool("windowBezel").value_or(true);
   const int bezel_w = (window_bezel && !fullscreen)
@@ -2811,7 +2818,7 @@ void VelvyBrowserHost::CheckHoverPeek() {
     SyncHoverPeekWatcher();
     return;
   }
-  if (browser_view_->IsFullscreen() || overlay_state_.has_value() ||
+  if (IsWindowFullscreen() || overlay_state_.has_value() ||
       glance_active_ || !dragging_resize_.empty()) {
     return;
   }
@@ -3382,7 +3389,7 @@ std::optional<bool> VelvyBrowserHost::OverrideReservedCommand(
   }
   // Ensure macOS Fullscreen never disables Velvy's core browser shortcuts
   // (Chrome disables reserved commands when toolbar is hidden in fullscreen).
-  if (browser_view_ && browser_view_->IsFullscreen() &&
+  if (IsWindowFullscreen() &&
       CanHandleChromeCommand(command_id)) {
     return true;
   }
@@ -6494,8 +6501,10 @@ void VelvyBrowserHost::CloseGlance() {
   glance_title_.clear();
   glance_favicon_.clear();
   glance_loading_ = false;
-  LayoutBrowserView();
-  ScheduleSnapshotBroadcast();
+  if (!is_destroying_) {
+    LayoutBrowserView();
+    ScheduleSnapshotBroadcast();
+  }
 }
 
 base::DictValue VelvyBrowserHost::BuildGlanceInfo() const {
@@ -6942,7 +6951,7 @@ void VelvyBrowserHost::UnregisterUIHandler(VelvyWebUIHandler* handler) {
 }
 
 void VelvyBrowserHost::ScheduleSnapshotBroadcast() {
-  if (snapshot_broadcast_scheduled_) return;
+  if (is_destroying_ || snapshot_broadcast_scheduled_) return;
   snapshot_broadcast_scheduled_ = true;
   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
       FROM_HERE,
@@ -10830,11 +10839,17 @@ void VelvyBrowserHost::OpenApiInspectorForTabId(const std::string& tab_id) {
 }
 
 void VelvyBrowserHost::CloseApiInspector() {
+  const bool had_open =
+      (api_inspector_ && api_inspector_->is_open()) ||
+      api_inspector_detached_widget_ != nullptr ||
+      api_inspector_detached_widget_delegate_ != nullptr;
   if (api_inspector_) {
     api_inspector_->Close();
   }
   DestroyDetachedApiInspectorWindow();
-  LayoutBrowserView();
+  if (!is_destroying_ && had_open) {
+    LayoutBrowserView();
+  }
 }
 
 void VelvyBrowserHost::SetApiInspectorDock(const std::string& side) {

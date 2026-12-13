@@ -1379,13 +1379,47 @@ try {
     `menuBelow=${placedBelowInspect}, right=${rightDockedOk}, http=${httpBodyOk}, ws=${wsFramesOk}, sse=${sseEventsOk}, tabs=${stickyTabsOk}, listResize=${listResizeOk}, noStatic=${staticIgnored}, bottom=${bottomDockOk}, left=${leftDockOk}, detach=${detachedOk && detachedPreservedOk}, redock=${redockedOk && redockPreservedOk}, close=${closedApiOk}`
   );
 
-  // 16. Clean shutdown
+  // 16. Clean graceful GUI shutdown (Browser.close -> chrome::AttemptExit -> ~VelvyBrowserHost)
+  // Exercises the exact window-close / updater-restart teardown path while Inspect API is open!
+  await shell.eval(`window.velvy.openApiInspector()`);
+  await sleep(250);
   for (const c of webClients) c.close();
   shell.close();
   overlay.close();
-  const exitCode = await terminateProcess(child);
+  let exitCode = null;
+  let exitSignal = null;
+  const exitPromise = new Promise((resolve) => {
+    child.once('exit', (code, sig) => {
+      exitCode = code;
+      exitSignal = sig;
+      resolve();
+    });
+  });
+  const verRes = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
+  const verJson = await verRes.json();
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(verJson.webSocketDebuggerUrl);
+    ws.addEventListener('open', () => {
+      ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+      setTimeout(() => {
+        try {
+          ws.close();
+        } catch {}
+        resolve();
+      }, 150);
+    });
+    ws.addEventListener('error', (err) => reject(err));
+  });
+  await Promise.race([exitPromise, sleep(8000)]);
+  if (child.exitCode === null && child.signalCode === null) {
+    exitCode = await terminateProcess(child);
+  }
   child = null;
-  record('16. Clean shutdown with monitor & timer teardown (exit=0)', exitCode === 0);
+  record(
+    '16. Clean graceful AttemptExit shutdown with live Inspect API teardown (exit=0, no SIGSEGV)',
+    exitCode === 0 && exitSignal === null,
+    `exitCode=${exitCode}, signal=${exitSignal}`
+  );
 
   console.log(`  Passed ${results.length}/${results.length} checks in test-shortcuts-and-peek.mjs`);
 } finally {

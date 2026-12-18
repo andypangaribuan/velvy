@@ -31,11 +31,15 @@ const server = http.createServer((req, res) => {
       <style nonce="velvy-test">
         body { min-height: 2400px; margin: 0; padding: 20px; }
         #zap-banner { width: 320px; height: 80px; background: #ef4444; color: #fff; }
+        #zero-spacer { width: 0; height: 0; padding: 0; margin: 0; overflow: hidden; }
+        #pad-spacer { width: 0; height: 0; padding-top: 24px; }
         #app-frame { width: 320px; height: 90px; border: 1px solid #334155; display: block; margin-top: 12px; }
       </style>
     </head><body>
       <h1>Velvy Find Test</h1>
       <div id="zap-banner">Removable Banner</div>
+      <div id="zero-spacer" aria-hidden="true"></div>
+      <div id="pad-spacer" aria-hidden="true" class="shrink-0"></div>
       <iframe id="app-frame" src="/iframe-app"></iframe>
       <div id="shadow-host"></div>
       <p>Velvy is fast. Velvy is native. Velvy is private.</p>
@@ -1031,8 +1035,56 @@ try {
     `getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-brand')).display !== 'none'`
   );
 
+  // 15d. Visual Picker ArrowRight sibling stepping onto a 0x0 element (#zero-spacer) + Enter hides it!
+  await shell.eval('window.velvy.startElementPicker()');
+  await sleep(300);
+  await pageACdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: bannerRect.x,
+    y: bannerRect.y
+  });
+  await sleep(120);
+  await pageACdp.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    windowsVirtualKeyCode: 39
+  });
+  await pageACdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'ArrowRight',
+    code: 'ArrowRight',
+    windowsVirtualKeyCode: 39
+  });
+  await sleep(120);
+  await pageACdp.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13
+  });
+  await pageACdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key: 'Enter',
+    code: 'Enter',
+    windowsVirtualKeyCode: 13
+  });
+  let zeroSpacerHiddenByPicker = false;
+  for (let i = 0; i < 15; i++) {
+    await sleep(120);
+    zeroSpacerHiddenByPicker = await pageACdp.eval(
+      `getComputedStyle(document.getElementById('zero-spacer')).display === 'none'`
+    );
+    if (zeroSpacerHiddenByPicker) break;
+  }
+  await shell.eval(`window.velvy.clearPageModifications('127.0.0.1')`);
+  await sleep(250);
+  const zeroSpacerRestored = await pageACdp.eval(
+    `getComputedStyle(document.getElementById('zero-spacer')).display !== 'none'`
+  );
+
   record(
-    '15. Page right-click "Remove an Element…" (CSP/Trusted-Types, Cancel HUD & iframe inner pick) + Restore',
+    '15. Page right-click "Remove an Element…" (CSP/Trusted-Types, Cancel HUD, iframe & 0x0 sibling pick) + Restore',
     ctx1.titles.some((t) => t.includes('Remove an Element')) &&
       ctx1.clicked &&
       pickerMounted &&
@@ -1048,32 +1100,94 @@ try {
       iframeBrandHidden &&
       iframeStillVisible &&
       iframeBodyStillVisible &&
-      iframeBrandRestored,
-    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, restored=${bannerRestoredViaMenu}, cancelOk=${pickerClosedOnCancel && bannerStillVisibleAfterCancel && noRuleSavedOnCancel}, iframePick=${iframeBrandHidden && iframeStillVisible && iframeBodyStillVisible && iframeBrandRestored}`
+      iframeBrandRestored &&
+      zeroSpacerHiddenByPicker &&
+      zeroSpacerRestored,
+    `m1=${ctx1.titles.some((t) => t.includes('Remove an Element'))}, zapped=${bannerZapped}, noLeak=${mousedownBlocked}, restored=${bannerRestoredViaMenu}, cancelOk=${pickerClosedOnCancel && bannerStillVisibleAfterCancel && noRuleSavedOnCancel}, iframePick=${iframeBrandHidden && iframeStillVisible && iframeBodyStillVisible && iframeBrandRestored}, zeroSibling=${zeroSpacerHiddenByPicker && zeroSpacerRestored}`
   );
 
-  // 15b. Page right-click "Inspect" opens visible docked Chrome DevTools & closing restores full page bounds
+  // 15b. Page right-click "Inspect" opens docked Chrome DevTools, supports "Remove Element (Velvy)" & restores bounds
   const pageDimsBeforeDt = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
   const ctxInspect = await openAndClickPageMenuItem('Inspect');
-  let dtTargetFound = false;
+  let dtTarget = null;
   let pageDimsDuringDt = pageDimsBeforeDt;
   for (let i = 0; i < 25; i++) {
     await sleep(150);
     const curTargets = await fetchTargets(CDP_PORT);
-    dtTargetFound = curTargets.some((t) => t.url.startsWith('devtools://'));
+    dtTarget = curTargets.find((t) => t.url.startsWith('devtools://')) || null;
     pageDimsDuringDt = await pageACdp.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
     if (
-      dtTargetFound &&
+      dtTarget &&
       (pageDimsDuringDt.w < pageDimsBeforeDt.w - 100 ||
         pageDimsDuringDt.h < pageDimsBeforeDt.h - 100)
     ) {
       break;
     }
   }
+  const dtTargetFound = Boolean(dtTarget);
   const dockedVisible =
     dtTargetFound &&
     (pageDimsDuringDt.w < pageDimsBeforeDt.w - 100 ||
       pageDimsDuringDt.h < pageDimsBeforeDt.h - 100);
+
+  // Verify Inspect DevTools frontend includes "Remove Element (Velvy)" menu item & embedder bridge hides
+  // both a padding-only main-frame spacer (#pad-spacer) and a same-origin iframe node (#iframe-brand)!
+  let dtMenuPresent = false;
+  let padSpacerHiddenFromInspect = false;
+  let padSpacerSavedInConfig = false;
+  let iframeHiddenFromInspect = false;
+  let padSpacerRestored = false;
+  if (dtTarget) {
+    const dtCdp = new CdpClient(dtTarget.webSocketDebuggerUrl);
+    try {
+      await dtCdp.connect();
+      await sleep(300);
+      dtMenuPresent = await dtCdp.eval(`(async () => {
+        try {
+          const resp = await fetch(new URL('./panels/elements/elements.js', window.location.href));
+          const txt = await resp.text();
+          return txt.includes('Remove Element (Velvy)') && txt.includes('velvyRemoveElement');
+        } catch {
+          return false;
+        }
+      })()`);
+      await dtCdp.eval(
+        `window.DevToolsAPI.sendMessageToEmbedder('velvyRemoveElement', ['#pad-spacer', ''], null)`
+      );
+      for (let i = 0; i < 15; i++) {
+        await sleep(120);
+        padSpacerHiddenFromInspect = await pageACdp.eval(
+          `getComputedStyle(document.getElementById('pad-spacer')).display === 'none'`
+        );
+        if (padSpacerHiddenFromInspect) break;
+      }
+      await dtCdp.eval(
+        `window.DevToolsAPI.sendMessageToEmbedder('velvyRemoveElement', ['#iframe-brand', ${JSON.stringify(baseUrl + '/iframe-content')}], null)`
+      );
+      for (let i = 0; i < 15; i++) {
+        await sleep(120);
+        iframeHiddenFromInspect = await pageACdp.eval(
+          `getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-brand')).display === 'none'`
+        );
+        if (iframeHiddenFromInspect) break;
+      }
+      const snapAfterDtRemove = await shell.eval('window.velvy.getSnapshot()');
+      padSpacerSavedInConfig = (snapAfterDtRemove.config.pageModifications || []).some(
+        (m) =>
+          m.host === '127.0.0.1' &&
+          (m.selectors || []).includes('#pad-spacer') &&
+          (m.selectors || []).includes('frame[127.0.0.1]::#iframe-brand')
+      );
+      await shell.eval(`window.velvy.clearPageModifications('127.0.0.1')`);
+      await sleep(250);
+      padSpacerRestored = await pageACdp.eval(
+        `getComputedStyle(document.getElementById('pad-spacer')).display !== 'none' && getComputedStyle(document.getElementById('app-frame').contentDocument.getElementById('iframe-brand')).display !== 'none'`
+      );
+    } finally {
+      dtCdp.close();
+    }
+  }
+
   await shell.eval('window.velvy.openDevTools()');
   let pageDimsAfterDt = pageDimsDuringDt;
   for (let i = 0; i < 15; i++) {
@@ -1086,9 +1200,16 @@ try {
   const restoredAfterDtClose =
     pageDimsAfterDt.w === pageDimsBeforeDt.w && pageDimsAfterDt.h === pageDimsBeforeDt.h;
   record(
-    '15b. Page right-click "Inspect" opens visible docked DevTools & close restores page bounds',
-    ctxInspect.clicked && dockedVisible && restoredAfterDtClose,
-    `clicked=${ctxInspect.clicked}, dt=${dtTargetFound}, dims=${pageDimsBeforeDt.w}x${pageDimsBeforeDt.h}->${pageDimsDuringDt.w}x${pageDimsDuringDt.h}->${pageDimsAfterDt.w}x${pageDimsAfterDt.h}`
+    '15b. Page right-click "Inspect" opens docked DevTools, supports "Remove Element (Velvy)" & restores bounds',
+    ctxInspect.clicked &&
+      dockedVisible &&
+      dtMenuPresent &&
+      padSpacerHiddenFromInspect &&
+      iframeHiddenFromInspect &&
+      padSpacerSavedInConfig &&
+      padSpacerRestored &&
+      restoredAfterDtClose,
+    `clicked=${ctxInspect.clicked}, dt=${dtTargetFound}, dtMenu=${dtMenuPresent}, padHidden=${padSpacerHiddenFromInspect}, iframeHidden=${iframeHiddenFromInspect}, saved=${padSpacerSavedInConfig}, dims=${pageDimsBeforeDt.w}x${pageDimsBeforeDt.h}->${pageDimsDuringDt.w}x${pageDimsDuringDt.h}->${pageDimsAfterDt.w}x${pageDimsAfterDt.h}`
   );
 
   // 15c. Right-click "Inspect API" (below "Inspect"): HTTP JSON + WS frames + SSE + Dock Right/Bottom/Left + Detach/Re-dock

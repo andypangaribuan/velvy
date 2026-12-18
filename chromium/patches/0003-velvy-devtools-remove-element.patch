@@ -1,0 +1,47 @@
+diff --git a/chrome/browser/devtools/BUILD.gn b/chrome/browser/devtools/BUILD.gn
+--- a/chrome/browser/devtools/BUILD.gn
++++ b/chrome/browser/devtools/BUILD.gn
+@@ -265,6 +265,7 @@ static_library("devtools") {
+       "//ui/base/interaction",
+       "//ui/base/mojom:ui_base_types",
+       "//ui/shell_dialogs",
++      "//velvy/host:velvy_hooks",
+     ]
+     public_deps += [
+       "//chrome/browser/themes",
+diff --git a/chrome/browser/devtools/devtools_ui_bindings.cc b/chrome/browser/devtools/devtools_ui_bindings.cc
+--- a/chrome/browser/devtools/devtools_ui_bindings.cc
++++ b/chrome/browser/devtools/devtools_ui_bindings.cc
+@@ -87,6 +87,7 @@
+ #include "components/zoom/page_zoom.h"
+ #include "content/common/features.h"
+ #include "content/public/browser/browser_task_traits.h"
++#include "velvy/host/velvy_hooks.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/child_process_security_policy.h"
+ #include "content/public/browser/devtools_external_agent_proxy.h"
+@@ -997,6 +998,24 @@ void DevToolsUIBindings::HandleMessageFromDevToolsFrontend(
+   if (params) {
+     params_list = std::move(*params).TakeList();
+   }
++  if (*method == "velvyRemoveElement") {
++    content::WebContents* inspected_wc =
++        agent_host_ ? agent_host_->GetWebContents() : nullptr;
++    std::string selector =
++        (!params_list.empty() && params_list[0].is_string())
++            ? params_list[0].GetString()
++            : "";
++    std::string frame_url =
++        (params_list.size() >= 2 && params_list[1].is_string())
++            ? params_list[1].GetString()
++            : "";
++    if (inspected_wc && !selector.empty()) {
++      velvy::VelvyHooks::RemoveElementFromDevTools(inspected_wc, selector,
++                                                   frame_url);
++    }
++    SendMessageAck(id, nullptr);
++    return;
++  }
+   embedder_message_dispatcher_->Dispatch(
+       base::BindOnce(&DevToolsUIBindings::SendMessageAck,
+                      weak_factory_.GetWeakPtr(), id),

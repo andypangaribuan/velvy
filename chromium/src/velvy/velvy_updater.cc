@@ -3,11 +3,14 @@
 #include "velvy/host/velvy_updater.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <unordered_map>
 #include <utility>
 
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
+#include "base/path_service.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
@@ -21,6 +24,7 @@
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "url/gurl.h"
+#include "v8/include/v8-version-string.h"
 #include "velvy/host/velvy_config_store.h"
 #include "velvy/host/velvy_mac_utils.h"
 
@@ -36,6 +40,89 @@ constexpr char kGitHubApiLatestUrl[] =
     "https://api.github.com/repos/andypangaribuan/velvy/releases/latest";
 constexpr char kChromiumVersionApiUrl[] =
     "https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64/channels/stable/versions?pageSize=1";
+constexpr char kChromiumDashVersionApiPrefix[] =
+    "https://chromiumdash.appspot.com/fetch_version?version=";
+constexpr char kNpmRegistryPrefix[] = "https://registry.npmjs.org/";
+constexpr char kNodeJsLatestShasumsUrl[] =
+    "https://nodejs.org/dist/latest/SHASUMS256.txt";
+
+std::string CleanVersionString(std::string raw) {
+  base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &raw);
+  if (!raw.empty() && (raw[0] == 'v' || raw[0] == 'V')) {
+    raw.erase(0, 1);
+  }
+  size_t sp = raw.find(' ');
+  if (sp != std::string::npos) raw = raw.substr(0, sp);
+  return raw;
+}
+
+bool IsSafeNpmPackageName(const std::string& pkg) {
+  if (pkg.empty() || pkg.size() > 160 || pkg.find("..") != std::string::npos) {
+    return false;
+  }
+  for (char c : pkg) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '@' || c == '/' ||
+                    c == '-' || c == '_' || c == '.';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+std::string ParseNodeVersionFromShasums(const std::string& body) {
+  const std::string needle = "node-v";
+  size_t pos = body.find(needle);
+  while (pos != std::string::npos) {
+    size_t start = pos + needle.size();
+    size_t end = start;
+    while (end < body.size() &&
+           ((body[end] >= '0' && body[end] <= '9') || body[end] == '.')) {
+      ++end;
+    }
+    if (end > start && end < body.size() && body[end] == '-') {
+      std::string ver = body.substr(start, end - start);
+      if (ver.find('.') != std::string::npos) {
+        return ver;
+      }
+    }
+    pos = body.find(needle, start);
+  }
+  return "";
+}
+
+base::FilePath ResolveTechStackManifestPath() {
+  if (const char* env_dir = std::getenv("VELVY_UI_DIR");
+      env_dir && env_dir[0] != '\0') {
+    base::FilePath candidate =
+        base::FilePath(env_dir).Append("tech-stack.json");
+    if (base::PathExists(candidate)) {
+      return candidate;
+    }
+  }
+  base::FilePath resources_dir = GetBundleResourcesDir();
+  if (!resources_dir.empty()) {
+    base::FilePath bundled =
+        resources_dir.Append("velvy-ui").Append("tech-stack.json");
+    if (base::PathExists(bundled)) {
+      return bundled;
+    }
+  }
+  base::FilePath exe_dir;
+  if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
+    base::FilePath cur = exe_dir;
+    for (int i = 0; i < 8; ++i) {
+      base::FilePath candidate =
+          cur.Append("velvy").Append("ui").Append("tech-stack.json");
+      if (base::PathExists(candidate)) {
+        return candidate;
+      }
+      base::FilePath parent = cur.DirName();
+      if (parent == cur) break;
+      cur = parent;
+    }
+  }
+  return base::FilePath();
+}
 
 bool IsValidSha256Hex(const std::string& raw) {
   if (raw.size() != 64) return false;
@@ -64,7 +151,9 @@ VelvyUpdater* VelvyUpdater::GetInstance() {
   return instance.get();
 }
 
-VelvyUpdater::VelvyUpdater() = default;
+VelvyUpdater::VelvyUpdater() {
+  LoadTechLibrariesFromDisk();
+}
 VelvyUpdater::~VelvyUpdater() {
   if (!installing_update_) {
     CleanupStagedDir();
@@ -91,22 +180,28 @@ void VelvyUpdater::NotifyChanged() {
 int VelvyUpdater::CompareSemVer(const std::string& raw_a,
                                 const std::string& raw_b) {
   auto parse = [](std::string s) {
+    base::TrimWhitespaceASCII(s, base::TRIM_ALL, &s);
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
-    size_t dash = s.find('-');
-    if (dash != std::string::npos) s = s.substr(0, dash);
+    size_t cut = s.find_first_of("-+ ");
+    if (cut != std::string::npos) s = s.substr(0, cut);
     auto parts = base::SplitString(s, ".", base::TRIM_WHITESPACE,
                                    base::SPLIT_WANT_NONEMPTY);
-    std::vector<int> nums = {0, 0, 0};
-    for (size_t i = 0; i < std::min<size_t>(parts.size(), 3); ++i) {
+    std::vector<int> nums;
+    nums.reserve(std::max<size_t>(parts.size(), 3));
+    for (const auto& part : parts) {
       int v = 0;
-      if (base::StringToInt(parts[i], &v)) nums[i] = v;
+      base::StringToInt(part, &v);
+      nums.push_back(v);
     }
     return nums;
   };
   auto a = parse(raw_a);
   auto b = parse(raw_b);
-  for (size_t i = 0; i < 3; ++i) {
-    if (a[i] != b[i]) return a[i] > b[i] ? 1 : -1;
+  const size_t n = std::max(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    const int ai = i < a.size() ? a[i] : 0;
+    const int bi = i < b.size() ? b[i] : 0;
+    if (ai != bi) return ai > bi ? 1 : -1;
   }
   return 0;
 }
@@ -826,104 +921,514 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
   return res;
 }
 
+void VelvyUpdater::LoadTechLibrariesFromDisk() {
+  std::unordered_map<std::string, TechLibraryEntry> prev_by_id;
+  for (const auto& item : tech_libraries_) {
+    prev_by_id[item.id] = item;
+  }
+
+  std::vector<TechLibraryEntry> loaded;
+  base::FilePath manifest_path = ResolveTechStackManifestPath();
+  if (!manifest_path.empty()) {
+    std::string raw;
+    if (base::ReadFileToStringWithMaxSize(manifest_path, &raw, 256 * 1024)) {
+      if (auto parsed = base::JSONReader::ReadDict(
+              raw, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+          parsed.has_value()) {
+        if (const auto* items = parsed->FindList("items")) {
+          for (const auto& val : *items) {
+            if (!val.is_dict()) continue;
+            const auto& d = val.GetDict();
+            const std::string* id = d.FindString("id");
+            const std::string* name = d.FindString("name");
+            const std::string* cat = d.FindString("category");
+            const std::string* cur = d.FindString("currentVersion");
+            if (!id || !name || !cat || !cur || id->empty() || cur->empty()) {
+              continue;
+            }
+            TechLibraryEntry entry;
+            entry.id = *id;
+            entry.name = *name;
+            if (const std::string* pkg = d.FindString("packageName")) {
+              entry.package_name = *pkg;
+            }
+            entry.category = *cat;
+            if (const std::string* desc = d.FindString("description")) {
+              entry.description = *desc;
+            }
+            entry.current_version = CleanVersionString(*cur);
+            if (const std::string* ct = d.FindString("checkType")) {
+              entry.check_type = *ct;
+            } else {
+              entry.check_type = entry.package_name.empty() ? "" : "npm";
+            }
+            if (auto it = prev_by_id.find(entry.id); it != prev_by_id.end()) {
+              entry.latest_version = it->second.latest_version;
+              entry.status = it->second.status;
+              entry.error = it->second.error;
+            }
+            loaded.push_back(std::move(entry));
+          }
+        }
+      }
+    }
+  }
+
+  if (loaded.empty()) {
+    // Fallback list if tech-stack.json is unavailable.
+    auto fallback = [&](const char* id, const char* name, const char* pkg,
+                        const char* cat, const char* desc, const char* ver,
+                        const char* check_type) {
+      TechLibraryEntry entry;
+      entry.id = id;
+      entry.name = name;
+      entry.package_name = pkg;
+      entry.category = cat;
+      entry.description = desc;
+      entry.current_version = ver;
+      entry.check_type = check_type;
+      if (auto it = prev_by_id.find(entry.id); it != prev_by_id.end()) {
+        entry.latest_version = it->second.latest_version;
+        entry.status = it->second.status;
+        entry.error = it->second.error;
+      }
+      loaded.push_back(std::move(entry));
+    };
+    fallback("react", "React", "react", "ui",
+             "Shared Velvy Shell, Overlay & Inspect API UI", "19.3.1", "npm");
+    fallback("react-dom", "React DOM", "react-dom", "ui",
+             "WebUI DOM renderer", "19.3.1", "npm");
+    fallback("tailwindcss", "Tailwind CSS", "tailwindcss", "ui",
+             "Design tokens & Dark/Light macOS theme", "4.3.5", "npm");
+    fallback("tailwindcss-vite", "@tailwindcss/vite", "@tailwindcss/vite", "ui",
+             "Native Vite Tailwind v4 integration", "4.3.5", "npm");
+    fallback("lucide-react", "Lucide React", "lucide-react", "ui",
+             "Vector icons for Sidebar, Modals & Controls", "1.89.0", "npm");
+    fallback("typescript", "TypeScript", "typescript", "toolchain",
+             "Strict static typing (TS 7 native compiler)", "7.0.2", "npm");
+    fallback("vite", "Vite", "vite", "toolchain",
+             "Shared WebUI bundler (Rolldown + Lightning CSS)", "8.4.2", "npm");
+    fallback("vite-plugin-react", "@vitejs/plugin-react",
+             "@vitejs/plugin-react", "toolchain",
+             "React JSX & Fast Refresh transform", "6.3.1", "npm");
+    fallback("types-react", "@types/react", "@types/react", "toolchain",
+             "TypeScript type definitions for React", "19.3.3", "npm");
+    fallback("types-react-dom", "@types/react-dom", "@types/react-dom",
+             "toolchain", "TypeScript type definitions for React DOM", "19.3.0",
+             "npm");
+    fallback("types-node", "@types/node", "@types/node", "toolchain",
+             "TypeScript type definitions for build & test scripts", "24.19.4",
+             "npm");
+  }
+
+  tech_libraries_ = std::move(loaded);
+}
+
 base::ListValue VelvyUpdater::BuildTechStackItems() const {
   base::ListValue items;
   const std::string chrome_ver(version_info::GetVersionNumber());
-  auto add = [&](const char* id, const char* name, const char* cat,
-                 const char* desc, const std::string& cur,
-                 const std::string& latest, const std::string& st) {
+  const std::string v8_ver = CleanVersionString(V8_VERSION_STRING);
+  const std::string velvy_ver = GetAppBundleVersion();
+
+  auto add = [&](const std::string& id, const std::string& name,
+                 const std::string& pkg_name, const std::string& cat,
+                 const std::string& desc, const std::string& cur,
+                 const std::string& latest, const std::string& st,
+                 const std::string& err) {
     base::DictValue d;
     d.Set("id", id);
     d.Set("name", name);
+    if (!pkg_name.empty()) d.Set("packageName", pkg_name);
     d.Set("category", cat);
     d.Set("description", desc);
     d.Set("currentVersion", cur);
     if (!latest.empty()) d.Set("latestVersion", latest);
     d.Set("status", st);
+    if (!err.empty()) d.Set("error", err);
     items.Append(std::move(d));
   };
-  add("chromium", "Chromium Engine", "runtime",
+
+  // Runtime Engines (4 cards in a 2x2 grid — all bundled inside Velvy.app)
+  add("chromium", "Chromium Engine", "", "runtime",
       "Native Apple Silicon arm64 Chromium browser host", chrome_ver,
-      latest_chromium_version_.empty() ? chrome_ver : latest_chromium_version_,
-      tech_chromium_status_);
-  add("velvy", "Velvy Browser", "runtime",
-      "Native Chromium macOS Apple Silicon Browser", GetAppBundleVersion(),
-      available_.has_value() ? available_->version : GetAppBundleVersion(),
-      available_.has_value() ? "update-available" : "latest");
-  add("react", "React", "ui", "Shared Velvy Shell & Overlay UI", "19.3.1",
-      "19.3.1", "latest");
-  add("tailwind", "Tailwind CSS", "ui", "Design tokens & Dark/Light theme",
-      "4.3.5", "4.3.5", "latest");
-  add("vite", "Vite", "toolchain", "Shared WebUI bundler", "8.4.2", "8.4.2",
-      "latest");
+      latest_chromium_version_, tech_chromium_status_, tech_chromium_error_);
+  add("v8", "V8 JavaScript Engine", "", "runtime",
+      "High-performance JS & WebAssembly engine bundled in Chromium", v8_ver,
+      latest_v8_version_, tech_v8_status_, tech_v8_error_);
+  add("blink", "Blink Rendering Engine", "", "runtime",
+      "HTML/CSS layout & compositor engine bundled in Chromium", chrome_ver,
+      latest_chromium_version_, tech_chromium_status_, tech_chromium_error_);
+
+  std::string velvy_latest = latest_velvy_version_;
+  std::string velvy_status = tech_velvy_status_;
+  if (velvy_status == "idle" && available_.has_value()) {
+    velvy_latest = available_->version;
+    velvy_status = "update-available";
+  }
+  add("velvy", "Velvy Browser", "", "runtime",
+      "Native Chromium macOS Apple Silicon Browser", velvy_ver, velvy_latest,
+      velvy_status, tech_velvy_error_);
+
+  // All Technologies, Frameworks & Build Toolchain libraries from tech-stack.json
+  for (const auto& lib : tech_libraries_) {
+    add(lib.id, lib.name, lib.package_name, lib.category, lib.description,
+        lib.current_version, lib.latest_version, lib.status, lib.error);
+  }
   return items;
+}
+
+void VelvyUpdater::OnOneTechCheckDone(uint64_t generation) {
+  if (generation != tech_check_generation_) return;
+  if (pending_tech_checks_ > 0) {
+    --pending_tech_checks_;
+  }
+  if (pending_tech_checks_ > 0) return;
+
+  auto finished_loaders = std::move(tech_loaders_);
+  tech_loaders_.clear();
+
+  tech_stack_checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
+  auto items = BuildTechStackItems();
+  int updates = 0;
+  int errors = 0;
+  for (const auto& it : items) {
+    if (!it.is_dict()) continue;
+    const std::string* st = it.GetDict().FindString("status");
+    if (!st) continue;
+    if (*st == "update-available") ++updates;
+    else if (*st == "error") ++errors;
+  }
+
+  base::DictValue res;
+  res.Set("checkedAt", tech_stack_checked_at_);
+  res.Set("items", std::move(items));
+  res.Set("updatesCount", updates);
+  res.Set("errorsCount", errors);
+
+  NotifyChanged();
+  if (tech_check_callback_) {
+    std::move(tech_check_callback_).Run(std::move(res));
+  }
 }
 
 void VelvyUpdater::CheckTechStackUpdates(
     scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     base::OnceCallback<void(base::DictValue)> callback) {
-  base::OnceClosure reply = base::BindOnce(
-      [](VelvyUpdater* self, base::OnceCallback<void(base::DictValue)> cb) {
-        self->tech_stack_checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
-        base::DictValue res;
-        res.Set("checkedAt", self->tech_stack_checked_at_);
-        auto items = self->BuildTechStackItems();
-        int updates = 0;
-        for (const auto& it : items) {
-          if (it.is_dict() && it.GetDict().FindString("status") &&
-              *it.GetDict().FindString("status") == "update-available") {
-            ++updates;
-          }
-        }
-        res.Set("items", std::move(items));
-        res.Set("updatesCount", updates);
-        res.Set("errorsCount", 0);
-        self->NotifyChanged();
-        if (cb) std::move(cb).Run(std::move(res));
-      },
-      base::Unretained(this), std::move(callback));
+  ++tech_check_generation_;
+  const uint64_t gen = tech_check_generation_;
+  tech_loaders_.clear();
+  pending_tech_checks_ = 0;
+  tech_check_callback_ = std::move(callback);
+
+  LoadTechLibrariesFromDisk();
 
   if (!loader_factory) {
-    tech_chromium_status_ = "latest";
-    std::move(reply).Run();
+    tech_chromium_status_ = "error";
+    tech_chromium_error_ = "Network unavailable";
+    tech_v8_status_ = "error";
+    tech_v8_error_ = "Network unavailable";
+    tech_velvy_status_ = "error";
+    tech_velvy_error_ = "Network unavailable";
+    for (auto& lib : tech_libraries_) {
+      lib.status = "error";
+      lib.error = "Network unavailable";
+    }
+    pending_tech_checks_ = 1;
+    OnOneTechCheckDone(gen);
     return;
   }
 
-  auto req = std::make_unique<network::ResourceRequest>();
-  req->url = GURL(kChromiumVersionApiUrl);
-  req->method = "GET";
-  req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+  auto start_get = [&](const GURL& url, size_t max_bytes,
+                       const std::string& user_agent,
+                       base::OnceCallback<void(std::optional<std::string>)> cb) {
+    auto req = std::make_unique<network::ResourceRequest>();
+    req->url = url;
+    req->method = "GET";
+    req->load_flags = net::LOAD_BYPASS_CACHE;
+    req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+    if (!user_agent.empty()) {
+      req->headers.SetHeader("User-Agent", user_agent);
+      req->headers.SetHeader("Accept", "application/vnd.github+json");
+    }
+    auto loader = network::SimpleURLLoader::Create(std::move(req),
+                                                   MISSING_TRAFFIC_ANNOTATION);
+    loader->SetTimeoutDuration(base::Seconds(8));
+    network::SimpleURLLoader* raw_loader = loader.get();
+    tech_loaders_.push_back(std::move(loader));
+    raw_loader->DownloadToString(loader_factory.get(), std::move(cb),
+                                 max_bytes);
+  };
 
-  tech_loader_ = network::SimpleURLLoader::Create(
-      std::move(req), MISSING_TRAFFIC_ANNOTATION);
-  tech_loader_->SetTimeoutDuration(base::Seconds(8));
-  tech_loader_->DownloadToString(
-      loader_factory.get(),
+  // Hold a guard count so synchronous callbacks cannot finalize before all
+  // requests are enqueued.
+  pending_tech_checks_ = 1;
+
+  // 1. Chromium Engine (+ Blink + chained V8 lookup via ChromiumDash)
+  ++pending_tech_checks_;
+  start_get(
+      GURL(kChromiumVersionApiUrl), 128 * 1024, "",
       base::BindOnce(
-          [](VelvyUpdater* self, base::OnceClosure done,
+          [](VelvyUpdater* self, uint64_t gen,
+             scoped_refptr<network::SharedURLLoaderFactory> lf,
              std::optional<std::string> body) {
-            self->tech_loader_.reset();
-            self->tech_chromium_status_ = "latest";
+            if (gen != self->tech_check_generation_) return;
+            std::string found_chrome_ver;
             if (body.has_value()) {
               if (auto parsed = base::JSONReader::ReadDict(
                       *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
                   parsed.has_value()) {
                 if (const auto* vers = parsed->FindList("versions");
                     vers && !vers->empty() && (*vers)[0].is_dict()) {
-                  if (const auto* v = (*vers)[0].GetDict().FindString("version")) {
-                    self->latest_chromium_version_ = *v;
-                    std::string cur(version_info::GetVersionNumber());
-                    if (CompareSemVer(*v, cur) > 0) {
-                      self->tech_chromium_status_ = "update-available";
-                    }
+                  if (const auto* v =
+                          (*vers)[0].GetDict().FindString("version")) {
+                    found_chrome_ver = CleanVersionString(*v);
                   }
                 }
               }
             }
-            std::move(done).Run();
+            if (found_chrome_ver.empty()) {
+              self->tech_chromium_status_ = "error";
+              self->tech_chromium_error_ = "Chromium version API unreachable";
+              self->tech_v8_status_ = "error";
+              self->tech_v8_error_ = "Chromium version API unreachable";
+              self->OnOneTechCheckDone(gen);
+              return;
+            }
+
+            const std::string cur_chrome(version_info::GetVersionNumber());
+            self->latest_chromium_version_ = found_chrome_ver;
+            self->tech_chromium_status_ =
+                CompareSemVer(found_chrome_ver, cur_chrome) > 0
+                    ? "update-available"
+                    : "latest";
+            self->tech_chromium_error_.clear();
+
+            // Chain exact V8 version lookup for the latest mac_arm64 Chromium
+            ++self->pending_tech_checks_;
+            auto v8_req = std::make_unique<network::ResourceRequest>();
+            v8_req->url =
+                GURL(std::string(kChromiumDashVersionApiPrefix) + found_chrome_ver);
+            v8_req->method = "GET";
+            v8_req->load_flags = net::LOAD_BYPASS_CACHE;
+            v8_req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+            auto v8_loader = network::SimpleURLLoader::Create(
+                std::move(v8_req), MISSING_TRAFFIC_ANNOTATION);
+            v8_loader->SetTimeoutDuration(base::Seconds(8));
+            network::SimpleURLLoader* raw_v8 = v8_loader.get();
+            self->tech_loaders_.push_back(std::move(v8_loader));
+            raw_v8->DownloadToString(
+                lf.get(),
+                base::BindOnce(
+                    [](VelvyUpdater* self, uint64_t gen,
+                       std::optional<std::string> v8_body) {
+                      if (gen != self->tech_check_generation_) return;
+                      std::string found_v8;
+                      if (v8_body.has_value()) {
+                        if (auto parsed = base::JSONReader::ReadDict(
+                                *v8_body,
+                                base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+                            parsed.has_value()) {
+                          if (const auto* v = parsed->FindString("v8_version")) {
+                            found_v8 = CleanVersionString(*v);
+                          }
+                        }
+                      }
+                      const std::string cur_v8 =
+                          CleanVersionString(V8_VERSION_STRING);
+                      if (!found_v8.empty()) {
+                        self->latest_v8_version_ = found_v8;
+                        self->tech_v8_status_ =
+                            CompareSemVer(found_v8, cur_v8) > 0
+                                ? "update-available"
+                                : "latest";
+                        self->tech_v8_error_.clear();
+                      } else {
+                        // Graceful fallback if ChromiumDash hasn't indexed the
+                        // newest release yet: reflect Chromium status cleanly.
+                        self->latest_v8_version_ =
+                            self->tech_chromium_status_ == "update-available"
+                                ? ("via Chromium " +
+                                   self->latest_chromium_version_)
+                                : cur_v8;
+                        self->tech_v8_status_ = self->tech_chromium_status_;
+                        self->tech_v8_error_.clear();
+                      }
+                      self->OnOneTechCheckDone(gen);
+                    },
+                    base::Unretained(self), gen),
+                128 * 1024);
+
+            self->OnOneTechCheckDone(gen);
           },
-          base::Unretained(this), std::move(reply)),
-      128 * 1024);
+          base::Unretained(this), gen, loader_factory));
+
+  // 2. Velvy Browser (GitHub Releases latest.json -> GitHub API fallback)
+  ++pending_tech_checks_;
+  start_get(
+      GURL(kLatestManifestUrl), 256 * 1024, "",
+      base::BindOnce(
+          [](VelvyUpdater* self, uint64_t gen,
+             scoped_refptr<network::SharedURLLoaderFactory> lf,
+             std::optional<std::string> body) {
+            if (gen != self->tech_check_generation_) return;
+            const std::string cur_velvy = GetAppBundleVersion();
+            std::string found_ver;
+            if (body.has_value()) {
+              if (auto parsed = base::JSONReader::ReadDict(
+                      *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+                  parsed.has_value()) {
+                if (const auto* v = parsed->FindString("version")) {
+                  found_ver = CleanVersionString(*v);
+                } else if (const auto* t = parsed->FindString("tag")) {
+                  found_ver = CleanVersionString(*t);
+                }
+              }
+            }
+            if (!found_ver.empty()) {
+              self->latest_velvy_version_ = found_ver;
+              self->tech_velvy_status_ =
+                  CompareSemVer(found_ver, cur_velvy) > 0 ? "update-available"
+                                                          : "latest";
+              self->tech_velvy_error_.clear();
+              self->OnOneTechCheckDone(gen);
+              return;
+            }
+
+            // Fallback to GitHub Releases API
+            ++self->pending_tech_checks_;
+            auto api_req = std::make_unique<network::ResourceRequest>();
+            api_req->url = GURL(kGitHubApiLatestUrl);
+            api_req->method = "GET";
+            api_req->load_flags = net::LOAD_BYPASS_CACHE;
+            api_req->credentials_mode = network::mojom::CredentialsMode::kOmit;
+            api_req->headers.SetHeader("User-Agent",
+                                       "VelvyBrowser/" + cur_velvy);
+            api_req->headers.SetHeader("Accept",
+                                       "application/vnd.github+json");
+            auto api_loader = network::SimpleURLLoader::Create(
+                std::move(api_req), MISSING_TRAFFIC_ANNOTATION);
+            api_loader->SetTimeoutDuration(base::Seconds(8));
+            network::SimpleURLLoader* raw_api = api_loader.get();
+            self->tech_loaders_.push_back(std::move(api_loader));
+            raw_api->DownloadToString(
+                lf.get(),
+                base::BindOnce(
+                    [](VelvyUpdater* self, uint64_t gen,
+                       std::optional<std::string> api_body) {
+                      if (gen != self->tech_check_generation_) return;
+                      const std::string cur = GetAppBundleVersion();
+                      std::string ver;
+                      if (api_body.has_value()) {
+                        if (auto parsed = base::JSONReader::ReadDict(
+                                *api_body,
+                                base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+                            parsed.has_value()) {
+                          if (const auto* tag = parsed->FindString("tag_name")) {
+                            ver = CleanVersionString(*tag);
+                          }
+                        }
+                      }
+                      if (!ver.empty()) {
+                        self->latest_velvy_version_ = ver;
+                        self->tech_velvy_status_ =
+                            CompareSemVer(ver, cur) > 0 ? "update-available"
+                                                        : "latest";
+                        self->tech_velvy_error_.clear();
+                      } else if (self->available_.has_value()) {
+                        self->latest_velvy_version_ = self->available_->version;
+                        self->tech_velvy_status_ = "update-available";
+                        self->tech_velvy_error_.clear();
+                      } else if (self->status_ == "up-to-date") {
+                        self->latest_velvy_version_ = cur;
+                        self->tech_velvy_status_ = "latest";
+                        self->tech_velvy_error_.clear();
+                      } else {
+                        self->tech_velvy_status_ = "error";
+                        self->tech_velvy_error_ =
+                            "GitHub Releases unreachable";
+                      }
+                      self->OnOneTechCheckDone(gen);
+                    },
+                    base::Unretained(self), gen),
+                256 * 1024);
+
+            self->OnOneTechCheckDone(gen);
+          },
+          base::Unretained(this), gen, loader_factory));
+
+  // 3. Every npm library & build-host Node.js from tech-stack.json in parallel
+  for (size_t idx = 0; idx < tech_libraries_.size(); ++idx) {
+    const auto& lib = tech_libraries_[idx];
+    if (lib.check_type == "npm" && IsSafeNpmPackageName(lib.package_name)) {
+      ++pending_tech_checks_;
+      const GURL npm_url(std::string(kNpmRegistryPrefix) + lib.package_name +
+                         "/latest");
+      start_get(
+          npm_url, 256 * 1024, "",
+          base::BindOnce(
+              [](VelvyUpdater* self, uint64_t gen, size_t i,
+                 std::optional<std::string> body) {
+                if (gen != self->tech_check_generation_) return;
+                if (i < self->tech_libraries_.size()) {
+                  auto& entry = self->tech_libraries_[i];
+                  std::string found_ver;
+                  if (body.has_value()) {
+                    if (auto parsed = base::JSONReader::ReadDict(
+                            *body, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+                        parsed.has_value()) {
+                      if (const auto* v = parsed->FindString("version")) {
+                        found_ver = CleanVersionString(*v);
+                      }
+                    }
+                  }
+                  if (!found_ver.empty()) {
+                    entry.latest_version = found_ver;
+                    entry.status =
+                        CompareSemVer(found_ver, entry.current_version) > 0
+                            ? "update-available"
+                            : "latest";
+                    entry.error.clear();
+                  } else {
+                    entry.status = "error";
+                    entry.error = "npm registry unreachable";
+                  }
+                }
+                self->OnOneTechCheckDone(gen);
+              },
+              base::Unretained(this), gen, idx));
+    } else if (lib.check_type == "nodejs") {
+      ++pending_tech_checks_;
+      start_get(
+          GURL(kNodeJsLatestShasumsUrl), 64 * 1024, "",
+          base::BindOnce(
+              [](VelvyUpdater* self, uint64_t gen, size_t i,
+                 std::optional<std::string> body) {
+                if (gen != self->tech_check_generation_) return;
+                if (i < self->tech_libraries_.size()) {
+                  auto& entry = self->tech_libraries_[i];
+                  std::string found_ver =
+                      body.has_value() ? ParseNodeVersionFromShasums(*body)
+                                       : "";
+                  if (!found_ver.empty()) {
+                    entry.latest_version = found_ver;
+                    entry.status =
+                        CompareSemVer(found_ver, entry.current_version) > 0
+                            ? "update-available"
+                            : "latest";
+                    entry.error.clear();
+                  } else {
+                    entry.status = "error";
+                    entry.error = "nodejs.org unreachable";
+                  }
+                }
+                self->OnOneTechCheckDone(gen);
+              },
+              base::Unretained(this), gen, idx));
+    }
+  }
+
+  // Release guard count
+  OnOneTechCheckDone(gen);
 }
 
 }  // namespace velvy

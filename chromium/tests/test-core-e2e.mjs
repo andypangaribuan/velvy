@@ -95,6 +95,30 @@ const server = http.createServer((req, res) => {
       <body style="background:#111;color:#fff;padding:40px"><h1>Routed OK</h1></body></html>`);
     return;
   }
+  if (req.url && req.url.startsWith('/session-check')) {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    const setVal = parsed.searchParams.get('set') || '';
+    const tag = parsed.searchParams.get('tag') || 'default';
+    if (setVal) {
+      res.setHeader('Set-Cookie', `velvy_acct=${encodeURIComponent(setVal)}; Path=/; Max-Age=86400`);
+    }
+    const serverCookie = String(req.headers.cookie || '');
+    res.end(`<!doctype html><html><head><title>Session ${tag}</title></head>
+      <body style="background:#111;color:#fff;padding:24px;font-family:monospace">
+        <div id="server-cookie">${serverCookie.replace(/</g, '&lt;')}</div>
+        <a id="noopener-link" href="/session-check?tag=noopener" target="_blank" rel="noopener" style="display:inline-block;padding:8px 14px;background:#4f46e5;color:#fff">Open Noopener</a>
+        <script>
+          const setVal = ${JSON.stringify(setVal)};
+          if (setVal) localStorage.setItem('velvy_ls', setVal);
+          window.__velvySession = {
+            serverCookie: ${JSON.stringify(serverCookie)},
+            docCookie: document.cookie,
+            ls: localStorage.getItem('velvy_ls')
+          };
+        </script>
+      </body></html>`);
+    return;
+  }
   const title = req.url === '/page-a' ? 'Page Alpha' : req.url === '/page-b' ? 'Page Beta' : 'Page Gamma';
   res.end(`<!doctype html><html><head><title>${title}</title></head>
     <body style="background:#0f172a;color:#f8fafc;font-family:system-ui;padding:0;margin:0;height:2000px">
@@ -778,8 +802,29 @@ try {
     const localSug = await shell.eval(`window.velvy.fetchSearchSuggestions('http://localhost:8080')`);
     const liveSug = await shell.eval(`window.velvy.fetchSearchSuggestions('chromium browser')`, false, 20000);
     const updateState = await shell.eval('window.velvy.checkAppUpdate()', false, 25000);
-    const techStack = await shell.eval('window.velvy.checkTechStackUpdates()', false, 20000);
-    const chromiumTech = techStack?.items?.find((x) => x.id === 'chromium');
+    const techStack = await shell.eval('window.velvy.checkTechStackUpdates()', false, 25000);
+    const techItems = Array.isArray(techStack?.items) ? techStack.items : [];
+    const byId = (id) => techItems.find((x) => x.id === id);
+    const chromiumTech = byId('chromium');
+    const v8Tech = byId('v8');
+    const blinkTech = byId('blink');
+    const velvyTech = byId('velvy');
+    const tsTech = byId('typescript');
+    const viteTech = byId('vite');
+    const reactTech = byId('react');
+    const nodeTech = byId('nodejs');
+    const allCheckedLive =
+      techItems.length >= 16 &&
+      techItems.every((x) => x.status === 'latest' || x.status === 'update-available' || x.status === 'error');
+    const coreTechOk =
+      Boolean(chromiumTech?.latestVersion && (chromiumTech.status === 'latest' || chromiumTech.status === 'update-available')) &&
+      Boolean(v8Tech?.currentVersion && v8Tech?.latestVersion) &&
+      Boolean(blinkTech?.currentVersion && blinkTech?.latestVersion) &&
+      Boolean(velvyTech?.currentVersion) &&
+      Boolean(tsTech?.latestVersion && (tsTech.status === 'latest' || tsTech.status === 'update-available')) &&
+      Boolean(viteTech?.latestVersion && (viteTech.status === 'latest' || viteTech.status === 'update-available')) &&
+      Boolean(reactTech?.latestVersion && (reactTech.status === 'latest' || reactTech.status === 'update-available')) &&
+      Boolean(nodeTech?.latestVersion && (nodeTech.status === 'latest' || nodeTech.status === 'update-available'));
     const updateStatusOk =
       updateState?.status === 'up-to-date' ||
       (updateState?.status === 'available' &&
@@ -788,15 +833,16 @@ try {
         Number(updateState.available?.size || 0) > 0 &&
         updateState.available?.canAutoInstall === true);
     record(
-      '18. Search Suggestions privacy guard + live GitHub Updater + Tech Stack Checker',
+      '18. Search Suggestions privacy guard + live GitHub Updater + Full Live Tech Stack Checker',
       Array.isArray(localSug) &&
         localSug.length === 0 &&
         Array.isArray(liveSug) &&
         liveSug.length >= 1 &&
         updateState?.currentVersion === PKG_VERSION &&
         updateStatusOk &&
-        Boolean(chromiumTech && (chromiumTech.status === 'latest' || chromiumTech.status === 'update-available')),
-      `liveSug=${liveSug.length}, update=${updateState?.status}`
+        allCheckedLive &&
+        coreTechOk,
+      `liveSug=${liveSug.length}, update=${updateState?.status}, techCount=${techItems.length}, updates=${techStack?.updatesCount ?? -1}, errors=${techStack?.errorsCount ?? -1}, chromium=${chromiumTech?.currentVersion}->${chromiumTech?.latestVersion}, v8=${v8Tech?.currentVersion}->${v8Tech?.latestVersion}`
     );
   }
 
@@ -1014,6 +1060,156 @@ try {
     `ext=${extId.slice(0, 8)}, badge=${extInfo?.badgeText}, popupTab=${popupState?.tabUrl || 'none'}, closed=${popupClosed}, pin=${hiddenAfterUnpin}/${shownAfterRepin}`
   );
 
+  // 18d. Per-Space Persistent Isolated StoragePartitions (Work vs Personal vs Client + rel="noopener" + Clear Space Data)
+  const openAndReadSession = async (shellClient, pathAndQuery) => {
+    const targetUrl = `${baseUrl}${pathAndQuery}`;
+    await shellClient.eval(`window.velvy.openUrl(${JSON.stringify(targetUrl)}, 'new-tab')`);
+    let target = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(120);
+      const list = await fetchTargets(CDP_PORT);
+      target = list.find((t) => t.url === targetUrl);
+      if (target) break;
+    }
+    if (!target) return null;
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    try {
+      await cdp.connect();
+      for (let i = 0; i < 25; i++) {
+        const res = await cdp.eval('window.__velvySession || null');
+        if (res) return { ...res, wsUrl: target.webSocketDebuggerUrl };
+        await sleep(100);
+      }
+      return null;
+    } finally {
+      cdp.close();
+    }
+  };
+
+  // (a) Set account in default Work Space (`space-work`)
+  await shell.eval(`window.velvy.switchSpace('space-work')`);
+  await sleep(150);
+  const workSet = await openAndReadSession(shell, '/session-check?set=work-acct&tag=work-set');
+
+  // (b) Switch to Personal Space (`space-personal`): must have ZERO cookies/localStorage from Work
+  await shell.eval(`window.velvy.switchSpace('space-personal')`);
+  await sleep(150);
+  const personalBefore = await openAndReadSession(shell, '/session-check?tag=personal-before');
+  const personalSet = await openAndReadSession(shell, '/session-check?set=personal-acct&tag=personal-set');
+
+  // (c) Click <a target="_blank" rel="noopener"> inside Personal Space -> must inherit Personal's StoragePartition
+  // First clear the 127.0.0.1 Prevent-Auto-New-Tabs rule left over from Check #10!
+  await shell.eval('window.velvy.clearBlockNewTabsHosts()');
+  await sleep(100);
+  let noopenerSession = null;
+  let noopenerSpaceId = '';
+  if (personalSet?.wsUrl) {
+    const pCdp = new CdpClient(personalSet.wsUrl);
+    try {
+      await pCdp.connect();
+      const rect = await pCdp.eval(`(() => {
+        const r = document.getElementById('noopener-link').getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      await pCdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: rect.x,
+        y: rect.y,
+        button: 'left',
+        clickCount: 1
+      });
+      await pCdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: rect.x,
+        y: rect.y,
+        button: 'left',
+        clickCount: 1
+      });
+    } finally {
+      pCdp.close();
+    }
+    let noTarget = null;
+    for (let i = 0; i < 35; i++) {
+      await sleep(120);
+      const list = await fetchTargets(CDP_PORT);
+      noTarget = list.find((t) => t.url === `${baseUrl}/session-check?tag=noopener`);
+      if (noTarget) break;
+    }
+    if (noTarget) {
+      const nCdp = new CdpClient(noTarget.webSocketDebuggerUrl);
+      try {
+        await nCdp.connect();
+        for (let i = 0; i < 20; i++) {
+          noopenerSession = await nCdp.eval('window.__velvySession || null');
+          if (noopenerSession) break;
+          await sleep(100);
+        }
+      } finally {
+        nCdp.close();
+      }
+    }
+    const snapAfterNo = await shell.eval('window.velvy.getSnapshot()');
+    const noTab = snapAfterNo.tabs.find((t) => t.url === `${baseUrl}/session-check?tag=noopener`);
+    noopenerSpaceId = noTab?.spaceId || '';
+  }
+
+  // (d) Create a 3rd Space (even passing isolatedSession:false must force isolatedSession:true)
+  await shell.eval(
+    `window.velvy.createSpace({ name: 'Client', icon: '🧪', accentColor: '#f59e0b', isolatedSession: false })`
+  );
+  await sleep(200);
+  const snapClient = await shell.eval('window.velvy.getSnapshot()');
+  const clientSpace = snapClient.config.spaces.find((s) => s.name === 'Client');
+  const clientSpaceId = clientSpace?.id || '';
+  const clientBefore = await openAndReadSession(shell, '/session-check?tag=client-before');
+  const clientSet = await openAndReadSession(shell, '/session-check?set=client-acct&tag=client-set');
+
+  // (e) Clear ONLY Client Space's cookies/storage -> Client clears while Work & Personal stay logged in!
+  await shell.eval(`window.velvy.clearSpaceData(${JSON.stringify(clientSpaceId)}, 'all')`);
+  await sleep(500);
+  const clientAfterClear = await openAndReadSession(shell, '/session-check?tag=client-after-clear');
+
+  await shell.eval(`window.velvy.switchSpace('space-work')`);
+  await sleep(150);
+  const workStillIntact = await openAndReadSession(shell, '/session-check?tag=work-verify');
+
+  await shell.eval(`window.velvy.switchSpace('space-personal')`);
+  await sleep(150);
+  const personalStillIntact = await openAndReadSession(shell, '/session-check?tag=personal-verify');
+
+  // Clean up temporary Client Space
+  await shell.eval(`window.velvy.deleteSpace(${JSON.stringify(clientSpaceId)})`);
+  await sleep(200);
+
+  record(
+    '18d. Per-Space isolated StoragePartitions (Work/Personal/Client, rel="noopener" & scoped clearSpaceData)',
+    Boolean(
+      workSet?.docCookie?.includes('velvy_acct=work-acct') &&
+        workSet?.ls === 'work-acct' &&
+        personalBefore &&
+        !personalBefore.serverCookie.includes('work-acct') &&
+        !personalBefore.docCookie.includes('work-acct') &&
+        personalBefore.ls === null &&
+        personalSet?.docCookie?.includes('velvy_acct=personal-acct') &&
+        noopenerSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        noopenerSession?.ls === 'personal-acct' &&
+        noopenerSpaceId === 'space-personal' &&
+        clientSpace?.isolatedSession === true &&
+        clientBefore &&
+        !clientBefore.serverCookie.includes('acct') &&
+        clientBefore.ls === null &&
+        clientSet?.ls === 'client-acct' &&
+        clientAfterClear &&
+        !clientAfterClear.serverCookie.includes('client-acct') &&
+        clientAfterClear.ls === null &&
+        workStillIntact?.serverCookie?.includes('velvy_acct=work-acct') &&
+        workStillIntact?.ls === 'work-acct' &&
+        personalStillIntact?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        personalStillIntact?.ls === 'personal-acct'
+    ),
+    `work=${workStillIntact?.ls}, personal=${personalStillIntact?.ls}, noopener=${noopenerSession?.ls}@${noopenerSpaceId}, clientCleared=${clientAfterClear?.ls === null}`
+  );
+
   // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
   loginCdp.close();
   shell.close();
@@ -1055,7 +1251,27 @@ try {
     `persisted=${persistedCount}, restoredSleeping=${sleepingRestored}`
   );
 
+  // 20b. Persistent per-Space StoragePartitions survive full restart & stay isolated
+  await shell2.eval(`window.velvy.switchSpace('space-work')`);
+  await sleep(150);
+  const workAfterRestart = await openAndReadSession(shell2, '/session-check?tag=work-restart');
+  await shell2.eval(`window.velvy.switchSpace('space-personal')`);
+  await sleep(150);
+  const personalAfterRestart = await openAndReadSession(shell2, '/session-check?tag=personal-restart');
+  record(
+    '20b. Persistent per-Space StoragePartitions survive restart cleanly (Work & Personal isolated)',
+    Boolean(
+      workAfterRestart?.serverCookie?.includes('velvy_acct=work-acct') &&
+        workAfterRestart?.ls === 'work-acct' &&
+        personalAfterRestart?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        personalAfterRestart?.ls === 'personal-acct'
+    ),
+    `work=${workAfterRestart?.ls}, personal=${personalAfterRestart?.ls}`
+  );
+
   if (!OFFLINE) {
+    // Runs while active Space is `space-personal` (non-default fixed StoragePartition) to verify
+    // Google Sign-In works natively inside isolated Spaces too!
     await shell2.eval(`window.velvy.openUrl('https://accounts.google.com/', 'new-tab')`);
     let gOk = false;
     let gDetail = 'no target';

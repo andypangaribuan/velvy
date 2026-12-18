@@ -205,6 +205,10 @@ void VelvyConfigStore::EnsureConfigDefaults(base::DictValue& cfg) {
       continue;
     }
     base::DictValue& s = item.GetDict();
+    if (const std::string* sid = s.FindString("id"); sid && !sid->empty()) {
+      s.Set("isolatedSession", true);
+      s.Set("partition", "persist:" + *sid);
+    }
     if (!s.FindList("favorites")) s.Set("favorites", base::ListValue());
     if (!s.FindBool("favoritesCollapsed")) s.Set("favoritesCollapsed", false);
     if (!s.FindList("pinned")) s.Set("pinned", base::ListValue());

@@ -21,6 +21,7 @@ struct HookStorage {
   VelvyHooks::ContextMenuProvider context_menu_provider;
   VelvyHooks::ContextMenuProvider post_inspect_context_menu_provider;
   VelvyHooks::ContextMenuExecutor context_menu_executor;
+  VelvyHooks::DevToolsRemoveElementHandler devtools_remove_element_handler;
 };
 
 HookStorage& Storage() {
@@ -184,6 +185,23 @@ void VelvyHooks::ExecuteContextMenuCommand(content::WebContents* web_contents,
                                            int command_id) {
   if (Storage().context_menu_executor) {
     Storage().context_menu_executor.Run(web_contents, command_id);
+  }
+}
+
+// static
+void VelvyHooks::SetDevToolsRemoveElementHandler(
+    DevToolsRemoveElementHandler handler) {
+  Storage().devtools_remove_element_handler = std::move(handler);
+}
+
+// static
+void VelvyHooks::RemoveElementFromDevTools(
+    content::WebContents* inspected_web_contents,
+    const std::string& selector,
+    const std::string& frame_url) {
+  if (Storage().devtools_remove_element_handler) {
+    Storage().devtools_remove_element_handler.Run(inspected_web_contents,
+                                                  selector, frame_url);
   }
 }
 

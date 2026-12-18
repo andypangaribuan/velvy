@@ -66,6 +66,7 @@ source_set("velvy_host") {
     "//chrome/browser/profiles:profile",
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/navigator",
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tabs_public",
     "//chrome/browser/ui/views/bookmarks",
@@ -108,5 +109,6 @@ source_set("velvy_host") {
     "//ui/views",
     "//ui/views/controls/webview",
     "//url",
+    "//v8:v8_version",
   ]
 }

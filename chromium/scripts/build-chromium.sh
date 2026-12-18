@@ -55,6 +55,22 @@ if [[ ${#PATCHES[@]} -gt 0 ]]; then
   done
 fi
 
+DEVTOOLS_SRC="$VELVY_CHROMIUM_SRC/third_party/devtools-frontend/src"
+shopt -s nullglob
+DEVTOOLS_PATCHES=("$VELVY_CHROMIUM_DIR/patches/devtools/"*.patch)
+shopt -u nullglob
+if [[ -d "$DEVTOOLS_SRC/.git" && ${#DEVTOOLS_PATCHES[@]} -gt 0 ]]; then
+  echo "Applying ${#DEVTOOLS_PATCHES[@]} DevTools Frontend patch(es)..."
+  for patch_file in "${DEVTOOLS_PATCHES[@]}"; do
+    if git -C "$DEVTOOLS_SRC" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
+      echo "  [already applied] devtools/$(basename "$patch_file")"
+    else
+      echo "  [applying]        devtools/$(basename "$patch_file")"
+      git -C "$DEVTOOLS_SRC" apply "$patch_file"
+    fi
+  done
+fi
+
 echo "[4/5] Generating GN build config & compiling Velvy Chromium (arm64)..."
 cd "$VELVY_CHROMIUM_SRC"
 mkdir -p "$VELVY_CHROMIUM_OUT_DIR"

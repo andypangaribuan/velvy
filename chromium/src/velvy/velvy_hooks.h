@@ -93,6 +93,11 @@ class VelvyHooks {
       base::RepeatingCallback<void(content::WebContents* web_contents,
                                    int command_id)>;
 
+  using DevToolsRemoveElementHandler =
+      base::RepeatingCallback<void(content::WebContents* inspected_web_contents,
+                                   const std::string& selector,
+                                   const std::string& frame_url)>;
+
   using PermissionPromptFactory =
       base::RepeatingCallback<std::unique_ptr<permissions::PermissionPrompt>(
           content::WebContents* web_contents,
@@ -151,6 +156,13 @@ class VelvyHooks {
   static void SetContextMenuExecutor(ContextMenuExecutor executor);
   static void ExecuteContextMenuCommand(content::WebContents* web_contents,
                                         int command_id);
+
+  static void SetDevToolsRemoveElementHandler(
+      DevToolsRemoveElementHandler handler);
+  static void RemoveElementFromDevTools(
+      content::WebContents* inspected_web_contents,
+      const std::string& selector,
+      const std::string& frame_url);
 };
 
 }  // namespace velvy

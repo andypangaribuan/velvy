@@ -38,6 +38,8 @@
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/extensions/extension_popup_types.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
@@ -76,7 +78,10 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/security_principal.h"
+#include "content/public/browser/site_instance.h"
 #include "content/public/browser/storage_partition.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/disable_reason.h"
@@ -4031,9 +4036,10 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
 
   // Skip stock Chrome NTP and the empty initial startup tab (when no opener
   // exists and no tabs exist yet), but ALWAYS adopt web-initiated `target="_blank"`
-  // / `window.open()` tabs even while their initial URL is briefly empty!
-  const bool is_startup_blank =
-      IsPlaceholderNewTabUrl(url) && !wc->HasOpener() && tabs_.empty();
+  // / `window.open()` tabs and explicitly created isolated-Space tabs!
+  const bool is_startup_blank = pending_space_tab_id_.empty() &&
+                                IsPlaceholderNewTabUrl(url) &&
+                                !wc->HasOpener() && tabs_.empty();
   if (is_ntp || is_startup_blank) {
     placeholder_tabs_.insert(wc);
     if (GetActiveTabWebContents() != nullptr) {
@@ -4051,9 +4057,22 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
     return;
   }
 
+  std::string target_space = active_space_id_;
+  if (!pending_space_tab_id_.empty()) {
+    target_space = pending_space_tab_id_;
+  } else if (!is_private_window_ && wc->GetSiteInstance()) {
+    const auto& sp_cfg = wc->GetSiteInstance()
+                             ->GetSecurityPrincipal()
+                             .GetStoragePartitionConfig();
+    if (!sp_cfg.is_default() && sp_cfg.partition_domain() == "velvy-space" &&
+        !sp_cfg.partition_name().empty()) {
+      target_space = sp_cfg.partition_name();
+    }
+  }
+
   auto rec = std::make_unique<TabRecord>();
   rec->id = VelvyConfigStore::GenerateId("tab");
-  rec->space_id = active_space_id_;
+  rec->space_id = target_space;
   rec->kind = "today";
   rec->url = url;
   rec->title = base::UTF16ToUTF8(wc->GetTitle());
@@ -4066,9 +4085,9 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
   tabs_.push_back(std::move(rec));
 
   if (activate) {
-    ParkActiveSplitPairIfNeeded(active_space_id_, new_id);
-    space_active_tab_id_[active_space_id_] = new_id;
-    space_focused_pane_[active_space_id_] = "left";
+    ParkActiveSplitPairIfNeeded(target_space, new_id);
+    space_active_tab_id_[target_space] = new_id;
+    space_focused_pane_[target_space] = "left";
   }
   if (!VelvyConfigStore::GetInstance()
            ->config()
@@ -4371,6 +4390,80 @@ std::string VelvyBrowserHost::FindClosestAwakeTabId(
   return "";
 }
 
+namespace {
+
+bool IsInternalBrowserScheme(const GURL& url) {
+  return url.SchemeIs("chrome") || url.SchemeIs("chrome-extension") ||
+         url.SchemeIs("devtools") || url.SchemeIs("chrome-untrusted") ||
+         url.SchemeIs("view-source") || url.SchemeIs("about");
+}
+
+}  // namespace
+
+content::StoragePartitionConfig
+VelvyBrowserHost::GetStoragePartitionConfigForSpace(
+    const std::string& space_id) const {
+  Profile* profile = browser_view_->GetProfile();
+  // Default "space-work" uses Chromium's default StoragePartition (preserving
+  // existing Work logins & Chrome Web Store state). Private windows already use
+  // an ephemeral OTR Profile. Every other Space gets its own persistent on-disk
+  // fixed StoragePartition ("velvy-space" / <space_id>) isolating cookies,
+  // cache, localStorage, IndexedDB, Service Workers, and Google/web logins.
+  if (is_private_window_ || space_id.empty() || space_id == "space-work") {
+    return content::StoragePartitionConfig::CreateDefault(profile);
+  }
+  return content::StoragePartitionConfig::Create(
+      profile, "velvy-space", space_id, /*in_memory=*/false);
+}
+
+content::WebContents* VelvyBrowserHost::AddTabInSpace(
+    const GURL& url,
+    const std::string& space_id,
+    bool activate) {
+  Profile* profile = browser_view_->GetProfile();
+  if (!profile) return nullptr;
+
+  if (is_private_window_ || space_id.empty() || space_id == "space-work" ||
+      IsInternalBrowserScheme(url)) {
+    return chrome::AddAndReturnTabAt(browser_view_->browser(), url, -1,
+                                     activate);
+  }
+
+  const content::StoragePartitionConfig sp_cfg =
+      GetStoragePartitionConfigForSpace(space_id);
+  scoped_refptr<content::SiteInstance> site_instance =
+      content::SiteInstance::CreateForFixedStoragePartition(profile, url,
+                                                            sp_cfg);
+  content::WebContents::CreateParams create_params(profile, site_instance);
+  if (!activate) {
+    create_params.initially_hidden = true;
+  }
+  std::unique_ptr<content::WebContents> new_contents =
+      content::WebContents::Create(create_params);
+  content::WebContents* raw_wc = new_contents.get();
+
+  pending_space_tab_id_ = space_id;
+  NavigateParams params(browser_view_->browser(), std::move(new_contents));
+  params.url = url;
+  params.disposition =
+      activate ? ui::mojom::WindowOpenDisposition::kNewForegroundTab
+               : ui::mojom::WindowOpenDisposition::kNewBackgroundTab;
+  params.tabstrip_index = -1;
+  params.web_app_navigation_data.emplace();
+  params.web_app_navigation_data->SetNavigationCapturingForceOff(true);
+  Navigate(&params);
+  pending_space_tab_id_.clear();
+
+  // Navigate() assumes pre-supplied contents_to_insert was already navigated,
+  // so kick off the initial URL load right after TabHelpers have attached.
+  if (raw_wc && !url.is_empty()) {
+    content::NavigationController::LoadURLParams load_params(url);
+    load_params.transition_type = ui::PAGE_TRANSITION_TYPED;
+    raw_wc->GetController().LoadURLWithParams(load_params);
+  }
+  return raw_wc;
+}
+
 std::string VelvyBrowserHost::CreateOrNavigateTab(
     const std::string& raw_url,
     const std::string& kind,
@@ -4401,8 +4494,7 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     }
   }
 
-  content::WebContents* wc = chrome::AddAndReturnTabAt(
-      browser_view_->browser(), GURL(url), -1, activate);
+  content::WebContents* wc = AddTabInSpace(GURL(url), target_space_id, activate);
   if (!wc) return "";
 
   TabRecord* rec = FindTabByWebContents(wc);
@@ -4485,8 +4577,7 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
     }
     return;
   }
-  content::WebContents* wc = chrome::AddAndReturnTabAt(
-      browser_view_->browser(), GURL(tab.url), -1, activate);
+  content::WebContents* wc = AddTabInSpace(GURL(tab.url), sp, activate);
   if (!wc) return;
   tabs_.erase(std::remove_if(tabs_.begin(), tabs_.end(),
                              [wc, &tab_id](const std::unique_ptr<TabRecord>& t) {
@@ -6511,7 +6602,15 @@ void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
     hover_leave_since_.reset();
   }
   CloseGlance();
-  content::WebContents::CreateParams params(browser_view_->GetProfile());
+  Profile* profile = browser_view_->GetProfile();
+  const GURL gurl(url);
+  scoped_refptr<content::SiteInstance> glance_si;
+  if (profile && !is_private_window_ && !active_space_id_.empty() &&
+      active_space_id_ != "space-work" && !IsInternalBrowserScheme(gurl)) {
+    glance_si = content::SiteInstance::CreateForFixedStoragePartition(
+        profile, gurl, GetStoragePartitionConfigForSpace(active_space_id_));
+  }
+  content::WebContents::CreateParams params(profile, glance_si);
   glance_contents_ = content::WebContents::Create(params);
   glance_delegate_ =
       std::make_unique<GlanceWebContentsDelegate>(this, glance_contents_.get());
@@ -7652,9 +7751,8 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     s.Set("accentColor", in.FindString("accentColor")
                              ? *in.FindString("accentColor")
                              : "#6366f1");
-    bool iso = in.FindBool("isolatedSession").value_or(true);
-    s.Set("isolatedSession", iso);
-    s.Set("partition", iso ? ("persist:" + id) : "persist:velvy-shared");
+    s.Set("isolatedSession", true);
+    s.Set("partition", "persist:" + id);
     s.Set("favorites", base::ListValue());
     s.Set("favoritesCollapsed", false);
     s.Set("pinned", base::ListValue());
@@ -7690,7 +7788,17 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   if (channel == "velvy:delete-space" && !args.empty() && args[0].is_string()) {
     const std::string id = args[0].GetString();
     auto* spaces = store->mutable_config().FindList("spaces");
-    if (spaces && spaces->size() > 1) {
+    if (spaces && spaces->size() > 1 && id != "space-work") {
+      std::vector<std::string> doomed_tabs;
+      for (const auto& t : tabs_) {
+        if (t->space_id == id) doomed_tabs.push_back(t->id);
+      }
+      for (const auto& tid : doomed_tabs) {
+        CloseTabById(tid);
+      }
+      if (id != "space-work") {
+        ClearStoragePartitionForSpace(id, "all");
+      }
       spaces->EraseIf([&id](const base::Value& v) {
         return v.is_dict() && v.GetDict().FindString("id") &&
                *v.GetDict().FindString("id") == id;
@@ -8562,9 +8670,34 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         OpenSplitView(resolved);
       } else if (target == "current-tab") {
         if (auto* wc = GetFocusedTabWebContents()) {
-          content::NavigationController::LoadURLParams params{GURL(resolved)};
-          params.transition_type = ui::PAGE_TRANSITION_TYPED;
-          wc->GetController().LoadURLWithParams(params);
+          const GURL dest_gurl(resolved);
+          const content::StoragePartitionConfig expected_sp =
+              IsInternalBrowserScheme(dest_gurl)
+                  ? content::StoragePartitionConfig::CreateDefault(
+                        browser_view_->GetProfile())
+                  : GetStoragePartitionConfigForSpace(active_space_id_);
+          const bool partition_matches =
+              !wc->GetSiteInstance() ||
+              wc->GetSiteInstance()
+                      ->GetSecurityPrincipal()
+                      .GetStoragePartitionConfig() == expected_sp;
+          if (partition_matches) {
+            content::NavigationController::LoadURLParams params{dest_gurl};
+            params.transition_type = ui::PAGE_TRANSITION_TYPED;
+            wc->GetController().LoadURLWithParams(params);
+          } else {
+            // Never load chrome:// inside a fixed Space partition or load a
+            // web URL on the default partition inside an isolated Space.
+            const bool old_was_internal =
+                IsInternalBrowserScheme(wc->GetVisibleURL());
+            std::string old_tab_id;
+            if (auto* old_t = FindTabByWebContents(wc)) old_tab_id = old_t->id;
+            CreateOrNavigateTab(resolved, "today", "", "", "", false, false,
+                                true);
+            if (old_was_internal && !old_tab_id.empty()) {
+              CloseTabById(old_tab_id);
+            }
+          }
         } else {
           CreateOrNavigateTab(resolved, "today", "", "", "", false, false, true);
         }
@@ -8638,19 +8771,33 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:move-tab-to-space" && args.size() >= 2 &&
       args[0].is_string() && args[1].is_string()) {
-    if (auto* t = FindTabById(args[0].GetString())) {
-      std::string old_sp = t->space_id;
-      t->space_id = args[1].GetString();
-      ClearSavedSplitPairIfContains(old_sp, t->id);
-      if (space_split_right_tab_id_[old_sp] == t->id) {
-        CloseSplitView("right");
+    const std::string tab_id = args[0].GetString();
+    const std::string dest_sp = args[1].GetString();
+    if (auto* t = FindTabById(tab_id)) {
+      const std::string old_sp = t->space_id;
+      if (dest_sp != old_sp) {
+        const bool was_awake = !t->is_sleeping && t->web_contents != nullptr;
+        ClearSavedSplitPairIfContains(old_sp, tab_id);
+        if (space_split_right_tab_id_[old_sp] == tab_id) {
+          CloseSplitView("right");
+        }
+        if (was_awake && !is_private_window_) {
+          // Tear down the WebContents bound to old_sp's StoragePartition and
+          // re-open cleanly in dest_sp's isolated StoragePartition.
+          SleepTab(tab_id);
+        } else if (space_active_tab_id_[old_sp] == tab_id) {
+          space_active_tab_id_[old_sp] = FindClosestAwakeTabId(old_sp, tab_id);
+        }
+        if (auto* moved = FindTabById(tab_id)) {
+          moved->space_id = dest_sp;
+          if (was_awake && !is_private_window_ && !moved->url.empty()) {
+            WakeTab(*moved, /*activate=*/false);
+          }
+        }
+        SyncActiveWebContentsToTabStrip();
+        SchedulePersistSession();
+        ScheduleSnapshotBroadcast();
       }
-      if (space_active_tab_id_[old_sp] == t->id) {
-        space_active_tab_id_[old_sp] = FindClosestAwakeTabId(old_sp, t->id);
-      }
-      SyncActiveWebContentsToTabStrip();
-      SchedulePersistSession();
-      ScheduleSnapshotBroadcast();
     }
     reply_ok();
     return;
@@ -9643,7 +9790,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:clear-space-data" && args.size() >= 2 &&
       args[1].is_string()) {
-    ClearSpaceBrowsingData(args[1].GetString());
+    const std::string sp_id =
+        args[0].is_string() && !args[0].GetString().empty()
+            ? args[0].GetString()
+            : active_space_id_;
+    ClearStoragePartitionForSpace(sp_id, args[1].GetString());
     reply_ok();
     return;
   }
@@ -10157,6 +10308,26 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
       [](content::WebContents* wc, int command_id) {
         if (auto* host = VelvyBrowserHost::FindHostForWebContents(wc)) {
           host->ExecutePageContextMenuCommand(wc, command_id);
+        }
+      }));
+
+  VelvyHooks::SetDevToolsRemoveElementHandler(base::BindRepeating(
+      [](content::WebContents* inspected_wc, const std::string& selector,
+         const std::string& frame_url) {
+        if (!inspected_wc || selector.empty()) return;
+        const std::string top_url = inspected_wc->GetVisibleURL().spec();
+        GURL top_gurl(top_url);
+        if (!top_gurl.is_valid() ||
+            (!top_gurl.SchemeIs("http") && !top_gurl.SchemeIs("https"))) {
+          return;
+        }
+        if (auto* host =
+                VelvyBrowserHost::FindHostForWebContents(inspected_wc)) {
+          // DevTools passes empty frame_url for main-frame nodes and non-empty
+          // frame_url for same-origin or cross-origin subframes.
+          const bool is_main_frame = frame_url.empty();
+          host->AddPageModificationSelector(top_url, is_main_frame, frame_url,
+                                            selector);
         }
       }));
 }
@@ -10916,6 +11087,7 @@ std::string BuildElementPickerScript(bool show_hud) {
       "  const cssText = `"
       "    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; }"
       "    .box { position: fixed; pointer-events: none; background: rgba(244, 63, 94, 0.18); border: 2px solid #f43f5e; border-radius: 4px; transition: all 45ms ease-out; box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 4px 20px rgba(244,63,94,0.25); display: none; }"
+      "    .box.zero { border-style: dashed; background: rgba(244, 63, 94, 0.28); border-radius: 9999px; }"
       "    .tag { position: fixed; pointer-events: none; background: #0a0b0f; color: #f8fafc; border: 1px solid rgba(244,63,94,0.55); border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 8px 24px rgba(0,0,0,0.65); display: none; }"
       "    .tag .dim { color: #94a3b8; margin-left: 6px; }"
       "    .hud { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 9999px; background: rgba(10,11,15,0.96); border: 1px solid rgba(255,255,255,0.14); color: #f1f5f9; font-size: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.75); backdrop-filter: blur(8px); }"
@@ -10947,7 +11119,7 @@ std::string BuildElementPickerScript(bool show_hud) {
       "    hud = document.createElement('div'); hud.className = 'hud';"
       "    const dot = document.createElement('span'); dot.className = 'dot';"
       "    const titleEl = document.createElement('strong'); titleEl.textContent = 'Remove an Element';"
-      "    const hintEl = document.createElement('span'); hintEl.className = 'hint'; hintEl.textContent = 'Click to hide \\u2022 \\u2191/\\u2193 parent/child \\u2022 Esc cancel';"
+      "    const hintEl = document.createElement('span'); hintEl.className = 'hint'; hintEl.textContent = 'Click/Enter \\u2022 \\u2191\\u2193 parent/child \\u2022 \\u2190\\u2192 sibling \\u2022 Esc';"
       "    cancelBtn = document.createElement('button'); cancelBtn.className = 'cancel'; cancelBtn.type = 'button'; cancelBtn.textContent = 'Cancel';"
       "    hud.appendChild(dot); hud.appendChild(titleEl); hud.appendChild(hintEl); hud.appendChild(cancelBtn);"
       "    shadow.appendChild(hud);"
@@ -11068,18 +11240,37 @@ std::string BuildElementPickerScript(bool show_hud) {
       "    else if (el.classList && el.classList.length) lbl += '.' + Array.from(el.classList).slice(0, 2).join('.');"
       "    return lbl;"
       "  };"
+      "  const formatSpacing = (el) => {"
+      "    try {"
+      "      const cs = window.getComputedStyle(el);"
+      "      const p = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map((v) => Math.round(parseFloat(v) || 0));"
+      "      const m = [cs.marginTop, cs.marginRight, cs.marginBottom, cs.marginLeft].map((v) => Math.round(parseFloat(v) || 0));"
+      "      const pMax = Math.max(...p), mMax = Math.max(...m);"
+      "      const bits = [];"
+      "      if (pMax > 0) bits.push('p:' + (p.every((v) => v === p[0]) ? p[0] : p.join('/')));"
+      "      if (mMax > 0) bits.push('m:' + (m.every((v) => v === m[0]) ? m[0] : m.join('/')));"
+      "      return bits.join(' ');"
+      "    } catch { return ''; }"
+      "  };"
       "  const updateHighlight = (el) => {"
       "    if (!isUsable(el)) { hideHighlight(); return; }"
       "    currentEl = el;"
       "    const r = el.getBoundingClientRect();"
-      "    if (r.width <= 0 && r.height <= 0) { hideHighlight(); return; }"
-      "    box.style.display = 'block'; box.style.left = r.left + 'px'; box.style.top = r.top + 'px'; box.style.width = r.width + 'px'; box.style.height = r.height + 'px';"
+      "    const isZero = (r.width <= 0 && r.height <= 0);"
+      "    const bw = isZero ? 14 : Math.max(4, r.width);"
+      "    const bh = isZero ? 14 : Math.max(4, r.height);"
+      "    const bl = isZero ? Math.max(4, Math.min(window.innerWidth - 18, r.left - 7)) : r.left;"
+      "    const bt = isZero ? Math.max(4, Math.min(window.innerHeight - 18, r.top - 7)) : r.top;"
+      "    box.className = isZero ? 'box zero' : 'box';"
+      "    box.style.display = 'block'; box.style.left = bl + 'px'; box.style.top = bt + 'px'; box.style.width = bw + 'px'; box.style.height = bh + 'px';"
       "    tag.style.display = 'block';"
       "    const ns = document.createElement('span'); ns.textContent = describe(el);"
-      "    const ds = document.createElement('span'); ds.className = 'dim'; ds.textContent = Math.round(r.width) + ' \\u00d7 ' + Math.round(r.height);"
+      "    const sp = formatSpacing(el);"
+      "    const dimTxt = Math.round(r.width) + ' \\u00d7 ' + Math.round(r.height) + (isZero ? ' (empty)' : '') + (sp ? ' ' + sp : '');"
+      "    const ds = document.createElement('span'); ds.className = 'dim'; ds.textContent = dimTxt;"
       "    tag.replaceChildren(ns, ds);"
-      "    tag.style.top = (r.top >= 32 ? r.top - 28 : Math.min(window.innerHeight - 28, r.bottom + 6)) + 'px';"
-      "    tag.style.left = Math.max(8, Math.min(window.innerWidth - 260, r.left)) + 'px';"
+      "    tag.style.top = (bt >= 32 ? bt - 28 : Math.min(window.innerHeight - 28, bt + bh + 6)) + 'px';"
+      "    tag.style.left = Math.max(8, Math.min(window.innerWidth - 320, bl)) + 'px';"
       "  };"
       "  const cleanup = (sel, suppressClick, emitResult = true) => {"
       "    if (finished) return;"
@@ -11134,10 +11325,26 @@ std::string BuildElementPickerScript(bool show_hud) {
       "  const onMouseUp = (e) => { if (isEventOnHud(e)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
       "  const onClick = (e) => { if (isEventOnHud(e)) return; e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };"
       "  const onContextMenu = (e) => { e.preventDefault(); e.stopPropagation(); cleanup('', false, true); };"
+      "  const nextUsableSibling = (el, dir) => {"
+      "    let cur = el;"
+      "    while (cur) {"
+      "      cur = dir < 0 ? cur.previousElementSibling : cur.nextElementSibling;"
+      "      if (isUsable(cur)) return cur;"
+      "    }"
+      "    return null;"
+      "  };"
+      "  const firstUsableChild = (el) => {"
+      "    if (!el) return null;"
+      "    for (const c of Array.from(el.children || [])) { if (isUsable(c)) return c; }"
+      "    if (el.shadowRoot) { for (const c of Array.from(el.shadowRoot.children || [])) { if (isUsable(c)) return c; } }"
+      "    return null;"
+      "  };"
       "  const onKey = (e) => {"
       "    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cleanup('', false, true); }"
       "    else if (e.key === 'ArrowUp' && currentEl) { const up = getParentAcrossShadow(currentEl); if (isUsable(up)) { e.preventDefault(); e.stopPropagation(); childHistory.push(currentEl); updateHighlight(up); } }"
-      "    else if (e.key === 'ArrowDown' && childHistory.length) { e.preventDefault(); e.stopPropagation(); updateHighlight(childHistory.pop()); }"
+      "    else if (e.key === 'ArrowDown' && currentEl) { const down = childHistory.length ? childHistory.pop() : firstUsableChild(currentEl); if (isUsable(down)) { e.preventDefault(); e.stopPropagation(); updateHighlight(down); } }"
+      "    else if (e.key === 'ArrowLeft' && currentEl) { const prev = nextUsableSibling(currentEl, -1); if (prev) { e.preventDefault(); e.stopPropagation(); childHistory.length = 0; updateHighlight(prev); } }"
+      "    else if (e.key === 'ArrowRight' && currentEl) { const next = nextUsableSibling(currentEl, 1); if (next) { e.preventDefault(); e.stopPropagation(); childHistory.length = 0; updateHighlight(next); } }"
       "    else if (e.key === 'Enter' && currentEl) { e.preventDefault(); e.stopPropagation(); cleanup(buildSel(currentEl), false, true); }"
       "  };"
       "  window.__velvyPickerCleanup = () => cleanup('', false, false);"
@@ -11715,24 +11922,41 @@ void VelvyBrowserHost::OnElementPickerFrameResult(uint64_t generation,
   element_picker_wc_.reset();
 
   const std::string* raw_sel = result.GetDict().FindString("selector");
-  if (!raw_sel || raw_sel->empty() || raw_sel->size() > 512 ||
-      is_private_window_) {
+  if (!raw_sel || raw_sel->empty()) {
     return;
   }
-  if (raw_sel->find_first_of("{};@") != std::string::npos ||
-      raw_sel->find("/*") != std::string::npos ||
-      raw_sel->find("*/") != std::string::npos ||
-      raw_sel->find("</") != std::string::npos) {
-    return;
+  AddPageModificationSelector(top_url, is_main_frame, frame_url, *raw_sel);
+}
+
+bool VelvyBrowserHost::AddPageModificationSelector(
+    const std::string& top_url,
+    bool is_main_frame,
+    const std::string& frame_url,
+    const std::string& raw_selector) {
+  std::string trimmed =
+      std::string(base::TrimWhitespaceASCII(raw_selector, base::TRIM_ALL));
+  if (trimmed.empty() || trimmed.size() > 4096 || is_private_window_) {
+    return false;
+  }
+  if (trimmed.find_first_of("{};") != std::string::npos ||
+      trimmed.find("/*") != std::string::npos ||
+      trimmed.find("*/") != std::string::npos ||
+      trimmed.find("</") != std::string::npos) {
+    return false;
+  }
+  for (size_t i = 0; i < trimmed.size(); ++i) {
+    if (trimmed[i] == '@' && (i == 0 || trimmed[i - 1] != '\\')) {
+      return false;
+    }
   }
   const std::string top_host = NormalizeHost(top_url);
-  if (top_host.empty()) return;
+  if (top_host.empty()) return false;
 
-  std::string stored_sel = *raw_sel;
+  std::string stored_sel = trimmed;
   if (!is_main_frame) {
     std::string frame_host = NormalizeHost(frame_url);
     if (frame_host.empty()) frame_host = "*";
-    stored_sel = "frame[" + frame_host + "]::" + *raw_sel;
+    stored_sel = "frame[" + frame_host + "]::" + trimmed;
   }
 
   auto* store = VelvyConfigStore::GetInstance();
@@ -11758,6 +11982,7 @@ void VelvyBrowserHost::OnElementPickerFrameResult(uint64_t generation,
   store->Save();
   ApplyPageModificationsToAllTabs();
   VelvyBrowserHost::BroadcastAllHosts();
+  return true;
 }
 
 void VelvyBrowserHost::PollElementPickerResult() {
@@ -12124,6 +12349,8 @@ void VelvyBrowserHost::ClearSiteBrowsingData(const std::string& url_or_host) {
   auto filter = content::BrowsingDataFilterBuilder::Create(
       content::BrowsingDataFilterBuilder::Mode::kDelete);
   filter->AddRegisterableDomain(host);
+  filter->SetStoragePartitionConfig(
+      GetStoragePartitionConfigForSpace(active_space_id_));
   profile->GetBrowsingDataRemover()->RemoveWithFilter(
       base::Time(), base::Time::Max(),
       content::BrowsingDataRemover::DATA_TYPE_CACHE |
@@ -12134,6 +12361,12 @@ void VelvyBrowserHost::ClearSiteBrowsingData(const std::string& url_or_host) {
 }
 
 void VelvyBrowserHost::ClearSpaceBrowsingData(const std::string& scope) {
+  ClearStoragePartitionForSpace(active_space_id_, scope);
+}
+
+void VelvyBrowserHost::ClearStoragePartitionForSpace(
+    const std::string& space_id,
+    const std::string& scope) {
   Profile* profile = browser_view_->GetProfile();
   if (!profile || !profile->GetBrowsingDataRemover()) return;
   uint64_t mask = content::BrowsingDataRemover::DATA_TYPE_CACHE;
@@ -12141,9 +12374,16 @@ void VelvyBrowserHost::ClearSpaceBrowsingData(const std::string& scope) {
     mask |= content::BrowsingDataRemover::DATA_TYPE_COOKIES |
             content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE;
   }
-  profile->GetBrowsingDataRemover()->Remove(
+  // Mode::kPreserve with no preserved origins deletes ALL data strictly within
+  // this Space's StoragePartition, leaving every other Space untouched.
+  auto filter = content::BrowsingDataFilterBuilder::Create(
+      content::BrowsingDataFilterBuilder::Mode::kPreserve);
+  filter->SetStoragePartitionConfig(
+      GetStoragePartitionConfigForSpace(space_id));
+  profile->GetBrowsingDataRemover()->RemoveWithFilter(
       base::Time(), base::Time::Max(), mask,
-      content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB);
+      content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB,
+      std::move(filter));
 }
 
 void VelvyBrowserHost::RefreshTabFaviconDataUrl(TabRecord* tab,

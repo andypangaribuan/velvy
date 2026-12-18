@@ -1,6 +1,6 @@
 {
   "name": "velvy",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "Personal native Chromium-based, Arc-inspired macOS Apple Silicon browser for internal applications",
   "author": "apangaribuan",
   "license": "MIT",

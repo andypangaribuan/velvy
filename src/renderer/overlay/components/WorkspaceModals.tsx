@@ -465,7 +465,6 @@ export const SpaceEditorModal: React.FC<{
   const [name, setName] = useState(existing?.name || '');
   const [icon, setIcon] = useState(existing?.icon || '⚡');
   const [accentColor, setAccentColor] = useState(existing?.accentColor || ACCENT_SWATCHES[0].hex);
-  const [isolatedSession, setIsolatedSession] = useState(existing?.isolatedSession ?? true);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
@@ -489,14 +488,14 @@ export const SpaceEditorModal: React.FC<{
         name: name.trim() || existing.name,
         icon: icon.trim() || '⚡',
         accentColor,
-        isolatedSession
+        isolatedSession: true
       });
     } else {
       void window.velvy.createSpace({
         name: name.trim() || 'New Space',
         icon: icon.trim() || '⚡',
         accentColor,
-        isolatedSession
+        isolatedSession: true
       });
     }
   };
@@ -573,22 +572,23 @@ export const SpaceEditorModal: React.FC<{
             </div>
           </div>
 
-          <label className="flex items-center gap-2 text-white/80 cursor-pointer pt-1">
-            <input
-              type="checkbox"
-              checked={isolatedSession}
-              onChange={(e) => setIsolatedSession(e.target.checked)}
-              className="accent-indigo-500"
-            />
-            <span>
-              <strong>Isolated Cookie/Login Session</strong> (separate accounts per Space)
-            </span>
-          </label>
+          <div className="rounded-xl bg-white/[0.03] border border-white/[0.08] px-3 py-2.5 text-[11px] text-white/65 leading-relaxed">
+            <strong className="text-white/90">
+              {existing?.id === 'space-work'
+                ? 'Default Space · Persistent Isolated Session'
+                : 'Persistent Isolated Session'}
+            </strong>
+            <div className="mt-0.5 text-white/50">
+              Separate cookies, cache, storage, and Google/web logins for this Space — never shared
+              with other Spaces.
+            </div>
+          </div>
 
           {confirmDelete && existing && (
             <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-400/30 flex items-center justify-between gap-2 text-[11px]">
               <span className="text-rose-200">
-                Delete <strong>{existing.name}</strong> and its tabs, favorites, and bookmarks?
+                Delete <strong>{existing.name}</strong> and clear its isolated cookies, cache, tabs,
+                favorites, and bookmarks?
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
@@ -613,7 +613,7 @@ export const SpaceEditorModal: React.FC<{
           )}
 
           <div className="flex items-center justify-between pt-3">
-            {existing && snapshot.config.spaces.length > 1 ? (
+            {existing && existing.id !== 'space-work' && snapshot.config.spaces.length > 1 ? (
               <button
                 type="button"
                 onClick={() => setConfirmDelete(true)}

@@ -45,7 +45,8 @@ class VelvyUpdater {
   base::DictValue CancelDownload();
   base::DictValue InstallDownloadedUpdate();
 
-  // Live tech-stack update check (Chromium stable arm64 + React/Tailwind/Vite).
+  // Live tech-stack update check (Chromium/V8/Blink/Velvy + all package.json
+  // libraries & build-host Node.js loaded from tech-stack.json).
   base::ListValue BuildTechStackItems() const;
   const std::string& tech_stack_checked_at() const {
     return tech_stack_checked_at_;
@@ -72,6 +73,19 @@ class VelvyUpdater {
     bool can_auto_install = false;
   };
 
+  struct TechLibraryEntry {
+    std::string id;
+    std::string name;
+    std::string package_name;
+    std::string category;
+    std::string description;
+    std::string current_version;
+    std::string check_type;  // "npm" or "nodejs"
+    std::string latest_version;
+    std::string status = "idle";
+    std::string error;
+  };
+
   void OnManifestFetched(
       scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
       bool allow_api_fallback,
@@ -91,6 +105,8 @@ class VelvyUpdater {
                           base::FilePath path);
   void CleanupStagedDir();
   void NotifyChanged();
+  void LoadTechLibrariesFromDisk();
+  void OnOneTechCheckDone(uint64_t generation);
 
   static int CompareSemVer(const std::string& a, const std::string& b);
 
@@ -115,7 +131,18 @@ class VelvyUpdater {
   std::string tech_stack_checked_at_;
   std::string latest_chromium_version_;
   std::string tech_chromium_status_ = "idle";
-  std::unique_ptr<network::SimpleURLLoader> tech_loader_;
+  std::string tech_chromium_error_;
+  std::string latest_v8_version_;
+  std::string tech_v8_status_ = "idle";
+  std::string tech_v8_error_;
+  std::string latest_velvy_version_;
+  std::string tech_velvy_status_ = "idle";
+  std::string tech_velvy_error_;
+  std::vector<TechLibraryEntry> tech_libraries_;
+  std::vector<std::unique_ptr<network::SimpleURLLoader>> tech_loaders_;
+  uint64_t tech_check_generation_ = 0;
+  int pending_tech_checks_ = 0;
+  base::OnceCallback<void(base::DictValue)> tech_check_callback_;
 };
 
 }  // namespace velvy

@@ -25,6 +25,7 @@
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/login_delegate.h"
 #include "content/public/browser/media_stream_request.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "extensions/browser/extension_registry.h"
@@ -459,6 +460,10 @@ class VelvyBrowserHost
                                   bool is_main_frame,
                                   std::string frame_url,
                                   base::Value result);
+  bool AddPageModificationSelector(const std::string& top_url,
+                                   bool is_main_frame,
+                                   const std::string& frame_url,
+                                   const std::string& raw_selector);
   void UndoLastPageSelector(const std::string& host);
   void ClearPageModificationsForHost(const std::string& host);
   std::vector<VelvyHooks::ContextMenuItem> GetPageContextMenuItems(
@@ -488,6 +493,13 @@ class VelvyBrowserHost
                               const std::string& query);
   void ClearSiteBrowsingData(const std::string& url_or_host);
   void ClearSpaceBrowsingData(const std::string& scope);
+  void ClearStoragePartitionForSpace(const std::string& space_id,
+                                     const std::string& scope);
+  content::StoragePartitionConfig GetStoragePartitionConfigForSpace(
+      const std::string& space_id) const;
+  content::WebContents* AddTabInSpace(const GURL& url,
+                                      const std::string& space_id,
+                                      bool activate);
   void RefreshTabFaviconDataUrl(TabRecord* tab, content::WebContents* wc);
 
   // Blocking helpers
@@ -605,6 +617,7 @@ class VelvyBrowserHost
   uint64_t overlay_open_nonce_ = 0;
   raw_ptr<find_in_page::FindTabHelper> observed_find_helper_ = nullptr;
   bool inserting_placeholder_tab_ = false;
+  std::string pending_space_tab_id_;
   std::set<raw_ptr<content::WebContents>> placeholder_tabs_;
   base::RepeatingTimer auto_sleep_timer_;
   base::OneShotTimer clipboard_clear_timer_;

@@ -4740,7 +4740,7 @@ export const SettingsModal: React.FC<{
                           <span>{sp.icon}</span>
                           <span className="font-medium text-white truncate">{sp.name}</span>
                           <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-white/45 shrink-0">
-                            {sp.isolatedSession ? 'Isolated Session' : 'Shared Session'}
+                            {sp.id === 'space-work' ? 'Default · Isolated' : 'Isolated Session'}
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -5341,7 +5341,7 @@ export const SettingsModal: React.FC<{
                             </span>
                           )}
                         </div>
-                        <div className="flex items-baseline gap-1.5 mt-1 min-w-0">
+                        <div className="flex items-baseline flex-wrap gap-x-1.5 gap-y-0.5 mt-1 min-w-0">
                           <span className="font-mono text-white truncate">
                             {item.currentVersion}
                           </span>

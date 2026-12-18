@@ -1,0 +1,54 @@
+diff --git a/front_end/panels/elements/DOMTreeContextMenu.ts b/front_end/panels/elements/DOMTreeContextMenu.ts
+--- a/front_end/panels/elements/DOMTreeContextMenu.ts
++++ b/front_end/panels/elements/DOMTreeContextMenu.ts
+@@ -8,7 +8,7 @@ import * as SDK from '../../core/sdk/sdk.js';
+ import * as UI from '../../ui/legacy/legacy.js';
+ import * as Emulation from '../emulation/emulation.js';
+ 
+-import {canGetJSPath} from './DOMPath.js';
++import {canGetJSPath, cssPath} from './DOMPath.js';
+ import {DOMTreeElementWidget} from './DOMTreeElementWidget.js';
+ import type {DOMTreeWidget} from './DOMTreeWidget.js';
+ import {ElementsPanel} from './ElementsPanel.js';
+@@ -202,6 +202,41 @@ export function populateNodeContextMenu(
+   menuItem.setShortcut(
+       UI.ShortcutRegistry.ShortcutRegistry.instance().shortcutTitleForAction('elements.hide-element') || '');
+ 
++  const velvyTag = domNode.nodeName().toUpperCase();
++  if (domNode.nodeType() === Node.ELEMENT_NODE && !isShadowRoot && !domNode.ancestorUserAgentShadowRoot() &&
++      velvyTag !== 'HTML' && velvyTag !== 'BODY') {
++    contextMenu.debugSection().appendItem(
++        i18n.i18n.lockedString('Remove Element (Velvy)'),
++        () => {
++          const chain: string[] = [];
++          let cur: SDK.DOMModel.DOMNode|null = domNode;
++          let guard = 0;
++          while (cur && guard < 8) {
++            guard += 1;
++            const part = cssPath(cur, true);
++            if (!part) {
++              return;
++            }
++            chain.unshift(part);
++            cur = cur.ancestorShadowHost();
++          }
++          const selector = chain.join(' >>> ');
++          if (!selector) {
++            return;
++          }
++          const primaryTarget = SDK.TargetManager.TargetManager.instance().primaryPageTarget();
++          const isSubframe = Boolean(domNode.ownerDocument?.parentNode) ||
++              (primaryTarget !== null && domNode.domModel().target() !== primaryTarget);
++          const frameUrl = isSubframe ? (domNode.ownerDocument?.documentURL || 'about:blank') : '';
++          const api = (globalThis as {
++            DevToolsAPI?: {
++              sendMessageToEmbedder?: (method: string, args: unknown[], cb: unknown) => void,
++            },
++          }).DevToolsAPI;
++          api?.sendMessageToEmbedder?.('velvyRemoveElement', [selector, frameUrl], null);
++        });
++  }
++
+   if (isEditable) {
+     contextMenu.editSection().appendItem(i18nString(UIStrings.deleteElement),
+                                          () => void domTreeWidget.removeNode(domNode),

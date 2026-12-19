@@ -153,7 +153,7 @@ VelvyWebUI::VelvyWebUI(content::WebUI* web_ui)
       "style-src 'self' 'unsafe-inline';");
   source->OverrideContentSecurityPolicy(
       network::mojom::CSPDirectiveName::ImgSrc,
-      "img-src 'self' data: chrome:;");
+      "img-src 'self' data: chrome://favicon2;");
   source->OverrideContentSecurityPolicy(
       network::mojom::CSPDirectiveName::FontSrc, "font-src 'self' data:;");
   source->OverrideContentSecurityPolicy(

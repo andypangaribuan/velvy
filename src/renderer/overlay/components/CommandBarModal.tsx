@@ -116,9 +116,11 @@ export const CommandBarModal: React.FC<Props> = ({
   ]);
 
   const activeSpace = useMemo<SpaceConfig | undefined>(() => {
+    const matched = snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId);
+    if (matched) return matched;
     if (snapshot.isPrivateWindow) {
       return {
-        id: 'private',
+        id: snapshot.activeSpaceId || 'space-private',
         name: 'Private',
         icon: '🕶️',
         accentColor: '#9333ea',
@@ -129,10 +131,7 @@ export const CommandBarModal: React.FC<Props> = ({
         bookmarks: []
       };
     }
-    return (
-      snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-      snapshot.config.spaces[0]
-    );
+    return snapshot.config.spaces[0];
   }, [snapshot.isPrivateWindow, snapshot.activePartition, snapshot.config.spaces, snapshot.activeSpaceId]);
 
   const items = useMemo<CommandItem[]>(() => {
@@ -308,7 +307,11 @@ export const CommandBarModal: React.FC<Props> = ({
             badge: folderPath ? `Bookmark • ${folderPath}` : 'Bookmark',
             icon: <Bookmark className="w-4 h-4 text-indigo-300" />,
             run: (inSplit) =>
-              void window.velvy.openUrl(bookmark.url, inSplit ? 'split-right' : target)
+              void window.velvy.openUrl(
+                bookmark.url,
+                inSplit ? 'split-right' : target,
+                bookmark.customTitle
+              )
           });
           bmMatches += 1;
           if (bmMatches >= 5) break;
@@ -551,6 +554,7 @@ export const CommandBarModal: React.FC<Props> = ({
 
   useEffect(() => {
     const handleWindowKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         void window.velvy.hideOverlay();

@@ -334,7 +334,7 @@ try {
   );
 
   // 7. Favorite Tab right-click context menu: "Close Tab" closes awake & sleeping Favorite tabs without removing them, and is omitted for unopened Favorites
-  const openFavMenuAndClick = async (favId, clickLabel) => {
+  const openTabMenuAndClick = async (payload, clickLabel) => {
     execFileSync(
       'swift',
       [
@@ -348,7 +348,7 @@ try {
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
     );
     shell.fire('Runtime.evaluate', {
-      expression: `void window.velvy.showTabContextMenu({ kind: 'favorite', spaceId: ${JSON.stringify(spaceId)}, favoriteId: ${JSON.stringify(favId)} })`
+      expression: `void window.velvy.showTabContextMenu(${JSON.stringify(payload)})`
     });
     await sleep(200);
     const raw = execFileSync(
@@ -461,6 +461,9 @@ try {
     return JSON.parse(raw);
   };
 
+  const openFavMenuAndClick = (favId, clickLabel) =>
+    openTabMenuAndClick({ kind: 'favorite', spaceId, favoriteId: favId }, clickLabel);
+
   // Note: Check #2 woke Fav-Sleep when verifying Ctrl+Tab wake-on-commit, so re-sleep Fav-Sleep first!
   snap = await shell.eval('window.velvy.getSnapshot()');
   const favSleepRtBefore = snap.tabs.find((t) => t.favoriteId === favs[1].id);
@@ -492,13 +495,385 @@ try {
     `closedHasClose=${closedFavMenu.titles.includes('Close Tab')}, awakeClosed=${!awakeFavStillOpen}, sleepClosed=${!sleepFavStillOpen}, favsKept=${favsAfterClose.length}`
   );
 
+  // 8. Space switching: restores last active awake page, falls back to Home when no awake pages exist,
+  //    hides previous Space WebContents cleanly, and resolves moved awake tabs when entering an empty Space.
+  {
+    const getPageVisibility = async (pathSuffix) => {
+      const list = await fetchTargets(CDP_PORT);
+      const t = list.find((x) => x.type === 'page' && x.url.endsWith(pathSuffix));
+      if (!t) return null;
+      const pc = new CdpClient(t.webSocketDebuggerUrl);
+      await pc.connect();
+      try {
+        return await pc.eval('document.visibilityState');
+      } finally {
+        pc.close();
+      }
+    };
+    const isHomeRendered = () =>
+      shell.eval(`(() => {
+        const text = document.body.innerText || '';
+        return text.includes('Search or enter URL') || text.includes('Command Bar');
+      })()`);
+
+    // Start from a clean awake state on space-work: close all awake tabs in space-work
+    snap = await shell.eval('window.velvy.getSnapshot()');
+    for (const t of snap.tabs.filter((x) => x.spaceId === 'space-work' && !x.isSleeping)) {
+      await shell.eval(`window.velvy.closeTab(${JSON.stringify(t.id)})`);
+      await sleep(80);
+    }
+    await sleep(200);
+
+    // Open Work-Docs then Work-Gmail on Work (so Work-Gmail is the last active page)
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/Work-Docs`)}, 'new-tab')`);
+    await sleep(350);
+    const docsId = (await shell.eval('window.velvy.getSnapshot()')).activeTabId;
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/Work-Gmail`)}, 'new-tab')`);
+    await sleep(350);
+    const gmailId = (await shell.eval('window.velvy.getSnapshot()')).activeTabId;
+    // Re-activate Work-Docs then Work-Gmail to verify last-active tracking explicitly
+    await shell.eval(`window.velvy.activateTab(${JSON.stringify(docsId)})`);
+    await sleep(150);
+    await shell.eval(`window.velvy.activateTab(${JSON.stringify(gmailId)})`);
+    await sleep(250);
+
+    // Switch to Personal (0 tabs) -> must show Home and hide Work-Gmail cleanly
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(350);
+    const sPersonalEmpty = await shell.eval('window.velvy.getSnapshot()');
+    const personalEmptyHome = await isHomeRendered();
+    const gmailVisOnPersonalHome = await getPageVisibility('/Work-Gmail');
+
+    // Open Personal-YouTube on Personal
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/Personal-YouTube`)}, 'new-tab')`);
+    await sleep(450);
+    const sPersonalYt = await shell.eval('window.velvy.getSnapshot()');
+    const ytId = sPersonalYt.activeTabId;
+    const ytVisOnPersonal = await getPageVisibility('/Personal-YouTube');
+    const gmailVisOnPersonalYt = await getPageVisibility('/Work-Gmail');
+
+    // Switch back to Work -> must restore Work-Gmail (last active), hiding Personal-YouTube
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(350);
+    const sBackWork = await shell.eval('window.velvy.getSnapshot()');
+    const gmailVisBackWork = await getPageVisibility('/Work-Gmail');
+    const ytVisBackWork = await getPageVisibility('/Personal-YouTube');
+
+    // Switch back to Personal -> must restore Personal-YouTube
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(350);
+    const sBackPersonal = await shell.eval('window.velvy.getSnapshot()');
+    const ytVisBackPersonal = await getPageVisibility('/Personal-YouTube');
+
+    // Switch to Work, sleep Work-Gmail -> Work-Docs becomes active; roundtrip Personal->Work keeps Work-Docs
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(250);
+    await shell.eval(`window.velvy.sleepTab(${JSON.stringify(gmailId)})`);
+    await sleep(250);
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(250);
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(300);
+    const sWorkAfterSleepGmail = await shell.eval('window.velvy.getSnapshot()');
+
+    // Close Work-Docs too (now Work only has sleeping tabs, 0 awake) -> roundtrip Personal->Work shows Home
+    await shell.eval(`window.velvy.closeTab(${JSON.stringify(docsId)})`);
+    await sleep(250);
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(250);
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(350);
+    const sWorkAllSleeping = await shell.eval('window.velvy.getSnapshot()');
+    const workHomeWhenAllSleeping = await isHomeRendered();
+    const ytVisWhenWorkHome = await getPageVisibility('/Personal-YouTube');
+
+    // Move awake Personal-YouTube -> Work while Work is on Home; switch Personal->Work must show YouTube
+    await shell.eval(`window.velvy.moveTabToSpace(${JSON.stringify(ytId)}, 'space-work')`);
+    await sleep(450);
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(250);
+    const sPersonalAfterMove = await shell.eval('window.velvy.getSnapshot()');
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(350);
+    const sWorkAfterMove = await shell.eval('window.velvy.getSnapshot()');
+    const ytVisAfterMoveToWork = await getPageVisibility('/Personal-YouTube');
+
+    // Split View roundtrip: Work(Split) -> Personal(Home, both panes hidden) -> Work(Split, both panes visible)
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/Work-Split-Left`)}, 'new-tab')`);
+    await sleep(350);
+    const splitLeftId = (await shell.eval('window.velvy.getSnapshot()')).activeTabId;
+    await shell.eval(`window.velvy.openSplitView(${JSON.stringify(ytId)})`);
+    await sleep(350);
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(350);
+    const sPersonalHomeAfterSplit = await shell.eval('window.velvy.getSnapshot()');
+    const splitLeftHiddenOnHome = (await getPageVisibility('/Work-Split-Left')) === 'hidden';
+    const splitRightHiddenOnHome = (await getPageVisibility('/Personal-YouTube')) === 'hidden';
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(350);
+    const sWorkRestoredSplit = await shell.eval('window.velvy.getSnapshot()');
+    const splitLeftVisBack = (await getPageVisibility('/Work-Split-Left')) === 'visible';
+    const splitRightVisBack = (await getPageVisibility('/Personal-YouTube')) === 'visible';
+
+    record(
+      '8. Space switch restores last active awake page, shows Home when empty/all-sleeping, and hides inactive Space views',
+      sPersonalEmpty.activeSpaceId === 'space-personal' &&
+        sPersonalEmpty.activeTabId === null &&
+        personalEmptyHome === true &&
+        gmailVisOnPersonalHome === 'hidden' &&
+        ytVisOnPersonal === 'visible' &&
+        gmailVisOnPersonalYt === 'hidden' &&
+        sBackWork.activeSpaceId === 'space-work' &&
+        sBackWork.activeTabId === gmailId &&
+        gmailVisBackWork === 'visible' &&
+        ytVisBackWork === 'hidden' &&
+        sBackPersonal.activeSpaceId === 'space-personal' &&
+        sBackPersonal.activeTabId === ytId &&
+        ytVisBackPersonal === 'visible' &&
+        sWorkAfterSleepGmail.activeTabId === docsId &&
+        sWorkAllSleeping.activeSpaceId === 'space-work' &&
+        sWorkAllSleeping.activeTabId === null &&
+        workHomeWhenAllSleeping === true &&
+        ytVisWhenWorkHome === 'hidden' &&
+        sPersonalAfterMove.activeTabId === null &&
+        sWorkAfterMove.activeTabId === ytId &&
+        ytVisAfterMoveToWork === 'visible' &&
+        sPersonalHomeAfterSplit.activeTabId === null &&
+        splitLeftHiddenOnHome &&
+        splitRightHiddenOnHome &&
+        sWorkRestoredSplit.activeTabId === splitLeftId &&
+        sWorkRestoredSplit.splitRightTabId === ytId &&
+        splitLeftVisBack &&
+        splitRightVisBack,
+      `pEmpty=${sPersonalEmpty.activeTabId}/home=${personalEmptyHome}/gmailVis=${gmailVisOnPersonalHome}, backWork=${sBackWork.activeTabId === gmailId}(gVis=${gmailVisBackWork},ytVis=${ytVisBackWork}), backPers=${sBackPersonal.activeTabId === ytId}(ytVis=${ytVisBackPersonal}), afterSleep=${sWorkAfterSleepGmail.activeTabId === docsId}, allSleep=${sWorkAllSleeping.activeTabId}/home=${workHomeWhenAllSleeping}/ytVis=${ytVisWhenWorkHome}, moved=${sWorkAfterMove.activeTabId === ytId}(vis=${ytVisAfterMoveToWork}), splitRt=${splitLeftHiddenOnHome && splitRightHiddenOnHome && splitLeftVisBack && splitRightVisBack}`
+    );
+  }
+
+  // 9. Renamed tab -> right-click "Save to Bookmarks" -> opening from Bookmarks auto-renames the tab
+  //    (and un-renamed bookmarks preserve live page titles until explicitly renamed).
+  {
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(200);
+    const bmUrl = `${baseUrl}/Bookmark-Original`;
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(bmUrl)}, 'new-tab')`);
+    await sleep(450);
+    let sBm = await shell.eval('window.velvy.getSnapshot()');
+    const origTabId = sBm.activeTabId;
+    await shell.eval(`window.velvy.renameTab(${JSON.stringify(origTabId)}, 'Prod Metrics Hub')`);
+    await sleep(200);
+
+    // Right-click Today tab -> "Save to Bookmarks" via native NSMenu
+    const saveBmMenu = await openTabMenuAndClick(
+      { kind: 'today', spaceId: 'space-work', tabId: origTabId },
+      'Save to Bookmarks'
+    );
+    await sleep(250);
+
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const workBookmarks = sBm.config.spaces.find((s) => s.id === 'space-work')?.bookmarks || [];
+    const savedBm = workBookmarks.find((b) => b.url === bmUrl);
+
+    // Close the original renamed tab so we verify reopening purely from the Bookmark
+    await shell.eval(`window.velvy.closeTab(${JSON.stringify(origTabId)})`);
+    await sleep(250);
+
+    // Open Bookmarks panel if needed, then click the saved Bookmark row directly in the Sidebar
+    await shell.eval(`(() => {
+      const hasRow = Array.from(document.querySelectorAll('div')).some((el) =>
+        (el.getAttribute('title') || '').startsWith('Prod Metrics Hub\\n')
+      );
+      if (!hasRow) {
+        const bmToggle = document.querySelector('button[title="Bookmarks"]');
+        if (bmToggle) bmToggle.click();
+      }
+    })()`);
+    await sleep(200);
+    const clickedBmRow = await shell.eval(`(() => {
+      const rows = Array.from(document.querySelectorAll('div')).filter((el) =>
+        (el.getAttribute('title') || '').startsWith('Prod Metrics Hub\\n')
+      );
+      if (rows[0]) {
+        rows[0].click();
+        return true;
+      }
+      return false;
+    })()`);
+    await sleep(600);
+
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const reopenedTab = sBm.tabs.find((t) => t.id === sBm.activeTabId);
+
+    // Also verify an un-renamed bookmark keeps live page title (no stale customTitle),
+    // and renaming that bookmark via renameBookmark DOES auto-rename tabs opened from it.
+    const plainBmUrl = `${baseUrl}/Plain-Page`;
+    await shell.eval(
+      `window.velvy.addBookmark('space-work', { title: 'Plain-Page', url: ${JSON.stringify(plainBmUrl)} })`
+    );
+    await sleep(200);
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const plainBm = (sBm.config.spaces.find((s) => s.id === 'space-work')?.bookmarks || []).find(
+      (b) => b.url === plainBmUrl
+    );
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(plainBmUrl)}, 'new-tab')`);
+    await sleep(450);
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const plainOpenedTab = sBm.tabs.find((t) => t.id === sBm.activeTabId);
+
+    await shell.eval(`window.velvy.renameBookmark('space-work', ${JSON.stringify(plainBm.id)}, 'Renamed From Bookmark')`);
+    await sleep(200);
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const renamedBm = (sBm.config.spaces.find((s) => s.id === 'space-work')?.bookmarks || []).find(
+      (b) => b.id === plainBm.id
+    );
+    await shell.eval(
+      `window.velvy.openUrl(${JSON.stringify(renamedBm.url)}, 'new-tab', ${JSON.stringify(renamedBm.customTitle)})`
+    );
+    await sleep(450);
+    sBm = await shell.eval('window.velvy.getSnapshot()');
+    const renamedBmOpenedTab = sBm.tabs.find((t) => t.id === sBm.activeTabId);
+
+    record(
+      '9. Renamed tab saved to Bookmarks auto-renames tab when reopened from Bookmarks',
+      saveBmMenu.titles.includes('Save to Bookmarks') &&
+        saveBmMenu.clicked === true &&
+        savedBm?.title === 'Prod Metrics Hub' &&
+        savedBm?.customTitle === 'Prod Metrics Hub' &&
+        clickedBmRow === true &&
+        reopenedTab?.url === bmUrl &&
+        reopenedTab?.title === 'Bookmark-Original' &&
+        reopenedTab?.customTitle === 'Prod Metrics Hub' &&
+        !plainBm?.customTitle &&
+        !plainOpenedTab?.customTitle &&
+        renamedBm?.customTitle === 'Renamed From Bookmark' &&
+        renamedBmOpenedTab?.customTitle === 'Renamed From Bookmark',
+      `saved=${savedBm?.title}/${savedBm?.customTitle}, clicked=${clickedBmRow}, reopened=${reopenedTab?.title}/${reopenedTab?.customTitle}, plainCt=${plainOpenedTab?.customTitle || ''}, renamedBmCt=${renamedBmOpenedTab?.customTitle || ''}`
+    );
+  }
+
+  // 9b. Regression checks: partial settings merge, clearHistory count, Favorite/Pinned demotion,
+  //     Bookmark stale customTitle reset, and Private Window space-private rendering.
+  let privShell = null;
+  {
+    // (a) Partial updateSettings merges secureDns sub-keys instead of wiping sibling fields
+    await shell.eval(
+      `window.velvy.updateSettings({ secureDns: { mode: 'custom', provider: 'quad9', customTemplates: 'https://dns.quad9.net/dns-query' } })`
+    );
+    await sleep(100);
+    await shell.eval(`window.velvy.updateSettings({ secureDns: { mode: 'off' } })`);
+    await sleep(100);
+    const snapDns = await shell.eval('window.velvy.getSnapshot()');
+    const dnsMergeOk =
+      snapDns.config.secureDns?.mode === 'off' &&
+      snapDns.config.secureDns?.provider === 'quad9' &&
+      snapDns.config.secureDns?.customTemplates === 'https://dns.quad9.net/dns-query';
+    await shell.eval(
+      `window.velvy.updateSettings({ secureDns: { mode: 'automatic', provider: 'cloudflare', customTemplates: '' } })`
+    );
+
+    // (b) clearHistory('all') returns real removed count and clears recentUrls
+    const histBefore = await shell.eval(`window.velvy.getHistory('', 200)`);
+    const clearedRes = await shell.eval(`window.velvy.clearHistory('all')`);
+    await sleep(120);
+    const histAfter = await shell.eval(`window.velvy.getHistory('', 200)`);
+    const snapHist = await shell.eval('window.velvy.getSnapshot()');
+    const clearHistOk =
+      (histBefore?.totalCount ?? 0) >= 1 &&
+      clearedRes?.removed === histBefore.totalCount &&
+      (histAfter?.entries?.length ?? -1) === 0 &&
+      (snapHist.config.recentUrls || []).length === 0;
+
+    // (c) saveFavorite preserves iconUrl & dismisses overlay; deleteFavorite demotes live tab to today
+    const favTestUrl = `${baseUrl}/Fav-Audit`;
+    const favIcon = 'data:image/png;base64,iVBORw0KGgo=';
+    await shell.eval(
+      `window.velvy.saveFavorite({ spaceId: 'space-work', title: 'Fav Audit', url: ${JSON.stringify(favTestUrl)}, iconUrl: ${JSON.stringify(favIcon)} })`
+    );
+    await sleep(150);
+    let snapFav = await shell.eval('window.velvy.getSnapshot()');
+    const favRec = snapFav.config.spaces.find((s) => s.id === 'space-work')?.favorites.find((f) => f.url === favTestUrl);
+    await shell.eval(`window.velvy.openFavorite('space-work', ${JSON.stringify(favRec.id)}, false)`);
+    await sleep(400);
+    await shell.eval(
+      `window.velvy.showOverlay({ type: 'favorite-editor', spaceId: 'space-work', favoriteId: ${JSON.stringify(favRec.id)} })`
+    );
+    await sleep(120);
+    await shell.eval(
+      `window.velvy.saveFavorite({ spaceId: 'space-work', id: ${JSON.stringify(favRec.id)}, title: 'Fav Audit Renamed', url: ${JSON.stringify(favTestUrl)} })`
+    );
+    await sleep(150);
+    snapFav = await shell.eval('window.velvy.getSnapshot()');
+    const favUpdated = snapFav.config.spaces.find((s) => s.id === 'space-work')?.favorites.find((f) => f.id === favRec.id);
+    const favSaveOk = snapFav.overlay === null && favUpdated?.iconUrl === favIcon;
+    await shell.eval(`window.velvy.deleteFavorite('space-work', ${JSON.stringify(favRec.id)})`);
+    await sleep(150);
+    snapFav = await shell.eval('window.velvy.getSnapshot()');
+    const demotedFavTab = snapFav.tabs.find((t) => t.url === favTestUrl);
+    const favDemoteOk = Boolean(demotedFavTab && demotedFavTab.kind === 'today' && !demotedFavTab.favoriteId);
+
+    // (d) Re-saving a renamed bookmark without customTitle clears stale customTitle
+    const bmUrl = `${baseUrl}/Bookmark-Original`;
+    await shell.eval(
+      `window.velvy.addBookmark('space-work', { title: 'Fresh Unrenamed Title', url: ${JSON.stringify(bmUrl)} })`
+    );
+    await sleep(120);
+    const snapBmReset = await shell.eval('window.velvy.getSnapshot()');
+    const resetBm = (snapBmReset.config.spaces.find((s) => s.id === 'space-work')?.bookmarks || []).find(
+      (b) => b.url === bmUrl
+    );
+    const bmResetOk = resetBm?.title === 'Fresh Unrenamed Title' && !resetBm?.customTitle;
+
+    // (e) Private Window uses activeSpaceId='space-private' and renders sidebar + tabs cleanly
+    await shell.eval(
+      `window.velvy.updateSettings({ spaceRoutingRules: [{ id: 'priv-guard', pattern: 'guard.internal', spaceId: 'space-work' }] })`
+    );
+    await sleep(100);
+    const shellTargetsBefore = new Set(
+      (await fetchTargets(CDP_PORT)).filter((t) => t.url.includes('/shell/')).map((t) => t.id)
+    );
+    await shell.eval(`window.velvy.newPrivateWindow()`);
+    let privShellTarget = null;
+    const privDeadline = Date.now() + 8000;
+    while (Date.now() < privDeadline && !privShellTarget) {
+      await sleep(200);
+      const list = await fetchTargets(CDP_PORT);
+      privShellTarget = list.find((t) => t.url.includes('/shell/') && !shellTargetsBefore.has(t.id));
+    }
+    let privOk = false;
+    let privDetail = 'no private shell target';
+    if (privShellTarget) {
+      privShell = new CdpClient(privShellTarget.webSocketDebuggerUrl);
+      await privShell.connect();
+      await sleep(400);
+      await privShell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/Private-Tab`)}, 'new-tab')`);
+      await sleep(500);
+      const privSnap = await privShell.eval('window.velvy.getSnapshot()');
+      const privSidebarText = await privShell.eval('document.body.innerText || ""');
+      const mainSnapAfterPriv = await shell.eval('window.velvy.getSnapshot()');
+      privOk =
+        privSnap.isPrivateWindow === true &&
+        privSnap.activeSpaceId === 'space-private' &&
+        privSnap.tabs.some((t) => t.url === `${baseUrl}/Private-Tab`) &&
+        privSidebarText.includes('Private-Tab') &&
+        (mainSnapAfterPriv.config.spaceRoutingRules || []).some((r) => r.id === 'priv-guard');
+      privDetail = `isPriv=${privSnap.isPrivateWindow}, space=${privSnap.activeSpaceId}, tabs=${privSnap.tabs.length}, hasDom=${privSidebarText.includes('Private-Tab')}`;
+      privShell.close();
+      privShell = null;
+    }
+
+    record(
+      '9b. Partial settings merge, clearHistory count, favorite demotion, bookmark reset & Private Window',
+      dnsMergeOk && clearHistOk && favSaveOk && favDemoteOk && bmResetOk && privOk,
+      `dns=${dnsMergeOk}, hist=${clearHistOk}(${clearedRes?.removed}/${histBefore?.totalCount}), favSave=${favSaveOk}, favDemote=${favDemoteOk}, bmReset=${bmResetOk}, priv=${privOk}(${privDetail})`
+    );
+  }
+
   // Clean shutdown
   todayCdp.close();
   shell.close();
   overlay.close();
   const exitCode = await terminateProcess(proc);
   proc = null;
-  record('8. Clean shutdown (SIGTERM exit=0)', exitCode === 0);
+  record('10. Clean shutdown (SIGTERM exit=0)', exitCode === 0);
 
   console.log(`  Passed ${results.length}/${results.length} checks in test-ui-behaviors.mjs`);
 } finally {

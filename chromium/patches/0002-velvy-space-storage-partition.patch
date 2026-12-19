@@ -17,6 +17,68 @@ index 99f0d3bb7e..895e0a4215 100644
        network_context_params->restore_old_session_cookies =
            profile_->ShouldRestoreOldSessionCookies();
        network_context_params->persist_session_cookies =
+diff --git a/chrome/browser/profiles/renderer_updater.cc b/chrome/browser/profiles/renderer_updater.cc
+index 6d86030c8d..10086cf1b9 100644
+--- a/chrome/browser/profiles/renderer_updater.cc
++++ b/chrome/browser/profiles/renderer_updater.cc
+@@ -26,6 +26,7 @@
+ #include "components/signin/public/base/signin_buildflags.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/render_process_host.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/common/content_features.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "ipc/ipc_channel_proxy.h"
+@@ -152,10 +153,16 @@ void RendererUpdater::InitializeRenderer(
+       render_process_host,
+       content_settings_manager.InitWithNewPipeAndPassReceiver(),
+       std::make_unique<ContentSettingsManagerDelegate>());
++  const bool is_default_partition =
++      render_process_host->GetStoragePartition() ==
++      profile_->GetDefaultStoragePartition();
+   mojo::PendingRemote<chrome::mojom::BoundSessionRequestThrottledHandler>
+       bound_session_request_throttled_handler;
+ #if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
+-  if (bound_session_cookie_refresh_service_) {
++  // BoundSessionCookieRefreshService manages only the Profile's default
++  // StoragePartition. Never bind or push its throttler state into isolated
++  // Velvy Space renderer processes.
++  if (bound_session_cookie_refresh_service_ && is_default_partition) {
+     bound_session_cookie_refresh_service_
+         ->AddBoundSessionRequestThrottledHandlerReceiver(
+             bound_session_request_throttled_handler
+@@ -167,7 +174,14 @@ void RendererUpdater::InitializeRenderer(
+       std::move(content_settings_manager),
+       std::move(bound_session_request_throttled_handler));
+ 
+-  renderer_configuration->SetConfiguration(CreateRendererDynamicParams());
++  chrome::mojom::DynamicParamsPtr dynamic_params =
++      CreateRendererDynamicParams();
++#if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
++  if (!is_default_partition) {
++    dynamic_params->bound_session_throttler_params.clear();
++  }
++#endif
++  renderer_configuration->SetConfiguration(std::move(dynamic_params));
+ }
+ 
+ RendererUpdater::RendererConfigurations
+@@ -240,7 +254,14 @@ void RendererUpdater::UpdateAllRenderers() {
+     if (!render_process_host->IsInitializedAndNotDead()) {
+       continue;
+     }
+-    renderer_configuration.second->SetConfiguration(dynamic_params.Clone());
++    auto params = dynamic_params.Clone();
++#if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
++    if (render_process_host->GetStoragePartition() !=
++        profile_->GetDefaultStoragePartition()) {
++      params->bound_session_throttler_params.clear();
++    }
++#endif
++    renderer_configuration.second->SetConfiguration(std::move(params));
+   }
+ }
+ 
 diff --git a/chrome/browser/signin/account_consistency_mode_manager.cc b/chrome/browser/signin/account_consistency_mode_manager.cc
 index c41ff73f9e..adcb20f4bb 100644
 --- a/chrome/browser/signin/account_consistency_mode_manager.cc
@@ -77,7 +139,7 @@ index f94b043006..0dd0388992 100644
  
    if (is_chromeos) {
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
-index a0b70b9569..380ced1565 100644
+index a0b70b9569..50394494bf 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
 @@ -77,10 +77,14 @@
@@ -105,18 +167,23 @@ index a0b70b9569..380ced1565 100644
    // Always create the new WebContents in a new SiteInstance (and therefore a
    // new BrowsingInstance), *unless* there's a |params.opener|.
    //
-@@ -593,6 +598,55 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
+@@ -593,6 +598,60 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
                      : tab_util::GetSiteInstanceForNewTab(
                            params.browser->GetProfile(), url);
  
 +  // Preserve Velvy's per-Space fixed StoragePartition for Cmd+Click,
 +  // right-click "Open link in new tab", `target="_blank" rel="noopener"`,
-+  // extension popup links (e.g. Bitwarden), and external macOS URL opens.
++  // `view-source:http(s)://...`, extension popup links (e.g. Bitwarden), and
++  // external macOS URL opens.
++  const GURL effective_url =
++      url.SchemeIs("view-source") ? GURL(url.GetContent()) : url;
 +  if (!params.opener && params.browser && params.browser->GetProfile() &&
 +      !params.browser->GetProfile()->IsOffTheRecord() &&
-+      !url.SchemeIs("chrome") && !url.SchemeIs("chrome-extension") &&
-+      !url.SchemeIs("devtools") && !url.SchemeIs("chrome-untrusted") &&
-+      !url.SchemeIs("view-source")) {
++      !effective_url.SchemeIs("chrome") &&
++      !effective_url.SchemeIs("chrome-extension") &&
++      !effective_url.SchemeIs("devtools") &&
++      !effective_url.SchemeIs("chrome-untrusted") &&
++      !effective_url.SchemeIs("view-source")) {
 +    content::SiteInstance* src_si =
 +        has_explicit_source
 +            ? (params.source_site_instance
@@ -133,7 +200,7 @@ index a0b70b9569..380ced1565 100644
 +      if (!sp_cfg.is_default() && sp_cfg.partition_domain() == "velvy-space") {
 +        initial_site_instance_for_new_contents =
 +            content::SiteInstance::CreateForFixedStoragePartition(
-+                params.browser->GetProfile(), url, sp_cfg);
++                params.browser->GetProfile(), effective_url, sp_cfg);
 +        applied_space_partition = true;
 +      } else if (sp_cfg.is_default()) {
 +        if (src_si->GetSecurityPrincipal().SchemeIs("http") ||
@@ -145,7 +212,7 @@ index a0b70b9569..380ced1565 100644
 +    if (!applied_space_partition && !source_is_default_web_tab) {
 +      const std::string target_space =
 +          velvy::VelvyHooks::ResolveTargetSpacePartition(
-+              static_cast<const void*>(params.browser), url);
++              static_cast<const void*>(params.browser), effective_url);
 +      if (!target_space.empty()) {
 +        const content::StoragePartitionConfig sp_cfg =
 +            content::StoragePartitionConfig::Create(
@@ -153,7 +220,7 @@ index a0b70b9569..380ced1565 100644
 +                /*in_memory=*/false);
 +        initial_site_instance_for_new_contents =
 +            content::SiteInstance::CreateForFixedStoragePartition(
-+                params.browser->GetProfile(), url, sp_cfg);
++                params.browser->GetProfile(), effective_url, sp_cfg);
 +      }
 +    }
 +  }
@@ -161,7 +228,7 @@ index a0b70b9569..380ced1565 100644
    WebContents::CreateParams create_params(
        params.browser->GetProfile(), initial_site_instance_for_new_contents);
    create_params.main_frame_name = params.frame_name;
-@@ -827,6 +881,16 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -827,6 +886,16 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
      }
    }
  
@@ -178,15 +245,27 @@ index a0b70b9569..380ced1565 100644
    // If no source WebContents was specified, we use the selected one from the
    // target browser. This must happen before GetBrowserAndTabForDisposition()
    // has a chance to replace |params->browser| with another one, but after the
-@@ -1081,7 +1145,7 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -1044,7 +1113,7 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+     tab_to_insert =
+         std::make_unique<tabs::TabModel>(std::move(params->contents_to_insert),
+                                          params->browser->GetTabStripModel());
+-    if (params->source_contents &&
++    if (has_explicit_source && params->source_contents &&
+         ((params->tabstrip_add_types & AddTabTypes::ADD_INHERIT_OPENER) ||
+          params->user_gesture)) {
+       tab_to_insert->set_opener(
+@@ -1081,9 +1150,9 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
        if (params->disposition !=
            ui::mojom::WindowOpenDisposition::kCurrentTab) {
          tab_to_insert = std::make_unique<tabs::TabModel>(
 -            CreateTargetContents(*params, params->url),
 +            CreateTargetContents(*params, params->url, has_explicit_source),
              params->browser->GetTabStripModel());
-         if (params->source_contents &&
+-        if (params->source_contents &&
++        if (has_explicit_source && params->source_contents &&
              ((params->tabstrip_add_types & AddTabTypes::ADD_INHERIT_OPENER) ||
+              params->user_gesture)) {
+           tab_to_insert->set_opener(tabs::TabInterface::MaybeGetFromContents(
 diff --git a/content/browser/browsing_instance.cc b/content/browser/browsing_instance.cc
 index 0ff18d968a..ba89e1a2eb 100644
 --- a/content/browser/browsing_instance.cc
@@ -229,7 +308,7 @@ index d0cf21e2fc..1f00ca9699 100644
        FROM_HERE,
        base::BindOnce(&BlockingGarbageCollect, storage_root, file_access_runner_,
 diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
-index 2765c3426c..689c5e0366 100644
+index 2765c3426c..3a940fd839 100644
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
 @@ -5894,6 +5894,12 @@ FrameTree* WebContentsImpl::CreateNewWindow(
@@ -245,8 +324,82 @@ index 2765c3426c..689c5e0366 100644
      } else {
        site_instance = SiteInstance::Create(GetBrowserContext());
      }
+@@ -9068,8 +9074,27 @@ void WebContentsImpl::ViewSource(RenderFrameHostImpl* frame) {
+ 
+   // We intentionally don't share the SiteInstance with the original frame so
+   // that view source has a consistent process model and always ends up in a new
+-  // process (https://crbug.com/699493).
++  // process (https://crbug.com/699493). However, when the source frame belongs
++  // to a fixed non-default StoragePartition (e.g., Velvy isolated Spaces),
++  // create a fresh SiteInstance in a new BrowsingInstance pinned to that same
++  // StoragePartition so view-source never reads cache/cookies from the default
++  // Space.
+   scoped_refptr<SiteInstanceImpl> site_instance_for_view_source;
++  if (SiteInstanceImpl* src_si = weak_frame->GetSiteInstance()) {
++    const StoragePartitionConfig& partition_config =
++        src_si->GetSecurityPrincipal().GetStoragePartitionConfig();
++    if (src_si->IsFixedStoragePartition() && !partition_config.is_default() &&
++        !frame_entry->url().SchemeIs("chrome") &&
++        !frame_entry->url().SchemeIs("chrome-extension") &&
++        !frame_entry->url().SchemeIs("devtools") &&
++        !frame_entry->url().SchemeIs("chrome-untrusted")) {
++      scoped_refptr<SiteInstance> fixed_si =
++          SiteInstance::CreateForFixedStoragePartition(
++              GetBrowserContext(), frame_entry->url(), partition_config);
++      site_instance_for_view_source =
++          static_cast<SiteInstanceImpl*>(fixed_si.get());
++    }
++  }
+   // Referrer and initiator are not important, because view-source should not
+   // hit the network, but should be served from the cache instead.
+   Referrer referrer_for_view_source;
+@@ -9108,8 +9133,10 @@ void WebContentsImpl::ViewSource(RenderFrameHostImpl* frame) {
+   new_frame_entry->SetPageState(new_page_state);
+ 
+   // Create a new WebContents, which is used to display the source code.
+-  std::unique_ptr<WebContents> view_source_contents =
+-      Create(CreateParams(GetBrowserContext()));
++  std::unique_ptr<WebContents> view_source_contents = Create(
++      site_instance_for_view_source
++          ? CreateParams(GetBrowserContext(), site_instance_for_view_source)
++          : CreateParams(GetBrowserContext()));
+ 
+   // Restore the previously created NavigationEntry.
+   std::vector<std::unique_ptr<NavigationEntry>> navigation_entries;
+diff --git a/content/browser/webid/identity_credential_source_impl.cc b/content/browser/webid/identity_credential_source_impl.cc
+index 345bf933fd..b231a05195 100644
+--- a/content/browser/webid/identity_credential_source_impl.cc
++++ b/content/browser/webid/identity_credential_source_impl.cc
+@@ -12,6 +12,9 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/page.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/webid/federated_embedder_login_request.h"
+ #include "third_party/blink/public/mojom/webid/federated_request.mojom.h"
+ 
+@@ -42,6 +45,17 @@ void IdentityCredentialSourceImpl::GetIdentityCredentialSuggestions(
+ 
+   callback_ = std::move(callback);
+ 
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    // FedCM IDP sign-in status is Profile-wide; do not read or leak default
++    // Space IDP state into isolated Velvy Spaces.
++    std::move(callback_).Run(
++        std::vector<scoped_refptr<IdentityRequestAccount>>());
++    return;
++  }
++
+   // TODO(crbug.com/485628241): should we check that embedder_requested_idps is
+   // the same as the currently requested IDPs?
+   RequestPageData* page_data = GetPageData(render_frame_host().GetPage());
 diff --git a/content/browser/webid/request_service.cc b/content/browser/webid/request_service.cc
-index 0a38a1970a..982fa7bcf2 100644
+index 0a38a1970a..e072ca7eab 100644
 --- a/content/browser/webid/request_service.cc
 +++ b/content/browser/webid/request_service.cc
 @@ -10,6 +10,9 @@
@@ -279,7 +432,78 @@ index 0a38a1970a..982fa7bcf2 100644
    scoped_refptr<Request> req = Request::Build(
        &render_frame_host(), permission_delegate_, std::move(idp_get_params[0]),
        requirement, navigation_handle, intercepted_url,
-@@ -760,6 +776,12 @@ void RequestService::SetIdpSigninStatus(
+@@ -437,6 +453,13 @@ RequestService::CreateNetworkManager() {
+ 
+ void RequestService::RegisterIdP(const GURL& idp,
+                                  RegisterIdPCallback callback) {
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    std::move(callback).Run(RegisterIdpStatus::kErrorFeatureDisabled);
++    return;
++  }
+   if (!IsIdPRegistrationEnabled()) {
+     std::move(callback).Run(RegisterIdpStatus::kErrorFeatureDisabled);
+     return;
+@@ -478,6 +501,13 @@ void RequestService::OnIdpRegistrationConfigFetched(
+ 
+ void RequestService::UnregisterIdP(const GURL& idp,
+                                    UnregisterIdPCallback callback) {
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    std::move(callback).Run(false);
++    return;
++  }
+   if (!IsIdPRegistrationEnabled()) {
+     std::move(callback).Run(false);
+     return;
+@@ -507,6 +537,13 @@ void RequestService::PreventSilentAccess(PreventSilentAccessCallback callback) {
+ 
+ void RequestService::SetRequiresUserMediation(bool requires_user_mediation,
+                                               base::OnceClosure callback) {
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    std::move(callback).Run();
++    return;
++  }
+   auto_reauthn_permission_delegate_->SetRequiresUserMediation(
+       render_frame_host().GetLastCommittedOrigin(), requires_user_mediation);
+   if (permission_delegate_) {
+@@ -551,6 +588,14 @@ bool RequestService::SetupIdentityRegistryFromPopup() {
+ void RequestService::RequestUserInfo(
+     blink::mojom::IdentityProviderConfigPtr provider,
+     RequestUserInfoCallback callback) {
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    std::move(callback).Run(blink::mojom::RequestUserInfoResult::NewStatus(
++        blink::mojom::RequestUserInfoStatus::kError));
++    return;
++  }
+   // Enforce identity-credentials-get Permissions Policy browser-side.
+   // The renderer checks this, but a compromised renderer can bypass it.
+   if (!render_frame_host().IsFeatureEnabled(
+@@ -605,6 +650,13 @@ void RequestService::CompleteUserInfoRequest(
+ void RequestService::Disconnect(
+     blink::mojom::IdentityCredentialDisconnectOptionsPtr options,
+     DisconnectCallback callback) {
++  if (auto* si = render_frame_host().GetSiteInstance();
++      !si || !si->GetSecurityPrincipal()
++                  .GetStoragePartitionConfig()
++                  .is_default()) {
++    std::move(callback).Run(blink::mojom::DisconnectStatus::kError);
++    return;
++  }
+   if (render_frame_host().GetLastCommittedOrigin().opaque() ||
+       render_frame_host().IsNestedWithinFencedFrame() ||
+       !render_frame_host().GetPage().IsPrimary()) {
+@@ -760,6 +812,12 @@ void RequestService::SetIdpSigninStatus(
    if (render_frame_host().IsNestedWithinFencedFrame()) {
      return;
    }
@@ -293,7 +517,7 @@ index 0a38a1970a..982fa7bcf2 100644
    // from the same site as the document, and the document is same site with
    // all ancestors. This is to protect from an RP embedding a tracker resource
 diff --git a/content/browser/webid/webid_utils.cc b/content/browser/webid/webid_utils.cc
-index 561da9eb5a..88947717d2 100644
+index 561da9eb5a..99801a0f37 100644
 --- a/content/browser/webid/webid_utils.cc
 +++ b/content/browser/webid/webid_utils.cc
 @@ -15,6 +15,9 @@
@@ -306,21 +530,41 @@ index 561da9eb5a..88947717d2 100644
  #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
  #include "content/public/browser/webid/federated_embedder_login_request.h"
  #include "content/public/browser/webid/federated_identity_api_permission_context_delegate.h"
-@@ -101,6 +104,17 @@ void SetIdpSigninStatus(base::WeakPtr<BrowserContext> context,
-       return;
+@@ -95,17 +98,31 @@ void SetIdpSigninStatus(base::WeakPtr<BrowserContext> context,
      }
+   }
  
-+    if (auto* rfh = frame_tree_node->current_frame_host()) {
-+      if (auto* si = rfh->GetSiteInstance();
-+          si && !si->GetSecurityPrincipal()
-+                     .GetStoragePartitionConfig()
-+                     .is_default()) {
-+        // Do not mutate Profile-wide FedCM IDP sign-in status from isolated
-+        // non-default StoragePartitions (Velvy Spaces).
-+        return;
-+      }
-+    }
-+
-     if (!IsSameSiteWithAncestors(idp_origin, frame_tree_node->parent())) {
+-  // Make sure we're same-origin with our ancestors.
+-  if (frame_tree_node) {
+-    if (frame_tree_node->IsInFencedFrameTree()) {
+-      return;
+-    }
++  // Make sure we're same-origin with our ancestors and in the default
++  // StoragePartition. Fail closed if we cannot verify the FrameTreeNode or its
++  // StoragePartition so Set-Login headers from isolated Velvy Spaces cannot
++  // mutate Profile-wide FedCM IDP sign-in status.
++  if (!frame_tree_node) {
++    return;
++  }
++  if (frame_tree_node->IsInFencedFrameTree()) {
++    return;
++  }
+ 
+-    if (!IsSameSiteWithAncestors(idp_origin, frame_tree_node->parent())) {
++  {
++    auto* rfh = frame_tree_node->current_frame_host();
++    auto* si = rfh ? rfh->GetSiteInstance() : nullptr;
++    if (!si || !si->GetSecurityPrincipal()
++                    .GetStoragePartitionConfig()
++                    .is_default()) {
        return;
      }
+   }
+ 
++  if (!IsSameSiteWithAncestors(idp_origin, frame_tree_node->parent())) {
++    return;
++  }
++
+   auto* delegate = context->GetFederatedIdentityPermissionContext();
+   if (!delegate) {
+     // The embedder may not have a delegate (e.g. webview)

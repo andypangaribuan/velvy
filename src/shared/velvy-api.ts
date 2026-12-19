@@ -95,7 +95,8 @@ export interface VelvyApi {
   // Tabs & Navigation
   openUrl: (
     url: string,
-    target?: 'new-tab' | 'background-tab' | 'current-tab' | 'split-right'
+    target?: 'new-tab' | 'background-tab' | 'current-tab' | 'split-right',
+    customTitle?: string
   ) => Promise<void>;
   activateTab: (tabId: string) => Promise<void>;
   closeTab: (tabId: string) => Promise<void>;
@@ -158,7 +159,13 @@ export interface VelvyApi {
   // Bookmarks
   addBookmark: (
     spaceId: string,
-    input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
+    input: {
+      title: string;
+      url: string;
+      iconUrl?: string;
+      parentId?: string | null;
+      customTitle?: string;
+    }
   ) => Promise<void>;
   updateBookmark: (
     spaceId: string,

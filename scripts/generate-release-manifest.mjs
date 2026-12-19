@@ -45,7 +45,7 @@ const hasDmg = fs.existsSync(dmgPath);
 const dmgSha256 = hasDmg ? await sha256File(dmgPath) : null;
 
 const baseDownloadUrl = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}`;
-const notes = (process.env.VELVY_RELEASE_NOTES || `Velvy v${version} for macOS Apple Silicon (arm64).`).trim();
+const notes = (process.env.VELVY_RELEASE_NOTES || '').trim() || `Velvy v${version} for macOS Apple Silicon (arm64).`;
 
 const manifest = {
   version,

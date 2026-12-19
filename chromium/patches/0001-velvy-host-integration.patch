@@ -24,7 +24,7 @@ index 4772cd2202..69a555e743 100644
      chrome::OpenOptionsWindow(profile);
    }
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 9bf9d52971..a7e4cebcc6 100644
+index 9bf9d52971..f1ffe099af 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
 @@ -72,6 +72,7 @@
@@ -86,13 +86,18 @@ index 9bf9d52971..a7e4cebcc6 100644
    CHECK(browser_context, base::NotFatalUntil::M163);
    Profile* profile = Profile::FromBrowserContext(browser_context);
    CHECK(profile, base::NotFatalUntil::M163);
-@@ -6428,11 +6446,18 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+@@ -6428,11 +6446,23 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
        GetClientDataHeader(frame_tree_node_id);
  #endif
  
-+  bool is_default_partition = true;
-+  if (content::WebContents* wc = wc_getter.Run()) {
-+    if (content::SiteInstance* si = wc->GetSiteInstance()) {
++  bool is_default_partition = false;
++  content::WebContents* throttle_wc = wc_getter.Run();
++  if (!throttle_wc && frame_tree_node_id) {
++    throttle_wc =
++        content::WebContents::FromFrameTreeNodeId(frame_tree_node_id);
++  }
++  if (throttle_wc) {
++    if (content::SiteInstance* si = throttle_wc->GetSiteInstance()) {
 +      is_default_partition =
 +          si->GetSecurityPrincipal().GetStoragePartitionConfig().is_default();
 +    }
@@ -106,11 +111,21 @@ index 9bf9d52971..a7e4cebcc6 100644
        google_throttle) {
      result.push_back(std::move(google_throttle));
    }
-@@ -6520,11 +6545,19 @@ ChromeContentBrowserClient::CreateURLLoaderThrottlesForKeepAlive(
+@@ -6473,7 +6503,8 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+     result.push_back(std::move(signin_throttle));
+   }
+ 
+-  if (base::FeatureList::IsEnabled(
++  if (is_default_partition &&
++      base::FeatureList::IsEnabled(
+           net::features::kEnablePrivateVerificationTokens) &&
+       request.is_outermost_main_frame) {
+     if (auto* pvt_service =
+@@ -6520,11 +6551,19 @@ ChromeContentBrowserClient::CreateURLLoaderThrottlesForKeepAlive(
        GetClientDataHeader(frame_tree_node_id);
  #endif
  
-+  bool is_default_partition = true;
++  bool is_default_partition = false;
 +  if (content::WebContents* wc =
 +          content::WebContents::FromFrameTreeNodeId(frame_tree_node_id)) {
 +    if (content::SiteInstance* si = wc->GetSiteInstance()) {
@@ -127,7 +142,7 @@ index 9bf9d52971..a7e4cebcc6 100644
        google_throttle) {
      result.push_back(std::move(google_throttle));
    }
-@@ -7123,6 +7156,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+@@ -7123,6 +7162,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
  #endif  // BUILDFLAG(ENABLE_GUEST_VIEW)
  
    if (type == URLLoaderFactoryType::kDocumentSubResource) {
@@ -136,7 +151,7 @@ index 9bf9d52971..a7e4cebcc6 100644
      contextual_tasks::ContextualTasksSubresourceProxyingURLLoaderFactory::
          MaybeProxyRequest(browser_context, isolation_info, factory_builder);
    }
-@@ -7689,6 +7724,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
+@@ -7689,6 +7730,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  

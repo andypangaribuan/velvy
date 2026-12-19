@@ -31,6 +31,7 @@
 #include "chrome/browser/extensions/extension_action_runner.h"
 #include "chrome/browser/extensions/extension_view_host.h"
 #include "chrome/browser/extensions/extension_view_host_factory.h"
+#include "chrome/browser/extensions/updater/extension_updater.h"
 #include "chrome/browser/lifetime/application_lifetime.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
@@ -97,6 +98,7 @@
 #include "extensions/common/manifest_handlers/icons_handler.h"
 #include "extensions/common/manifest_handlers/options_page_info.h"
 #include "net/base/net_errors.h"
+#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #include "net/cert/x509_certificate.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "services/network/public/cpp/resource_request.h"
@@ -142,6 +144,16 @@ constexpr int kMinWindowBezelWidth = 2;
 constexpr int kMaxWindowBezelWidth = 10;
 constexpr int kMinInnerCornerRadius = 4;
 constexpr int32_t kVelvyIsolatedWorldId = ISOLATED_WORLD_ID_CHROME_INTERNAL;
+
+bool IsInternalBrowserScheme(const GURL& url) {
+  const GURL effective =
+      url.SchemeIs("view-source") ? GURL(url.GetContent()) : url;
+  return effective.SchemeIs("chrome") ||
+         effective.SchemeIs("chrome-extension") ||
+         effective.SchemeIs("devtools") ||
+         effective.SchemeIs("chrome-untrusted") ||
+         effective.SchemeIs("view-source");
+}
 
 // Lightweight LoginDelegate owned by Chromium while Velvy's Layer 3
 // `auth-prompt` modal is displayed.
@@ -495,10 +507,26 @@ void ListRemoveString(base::ListValue& list, const std::string& val) {
 // cleanly onto Chromium's built-in `chrome://favicon2/` data source.
 std::string SanitizeWebUiImageUrl(const std::string& raw_icon_url,
                                   const std::string& page_url) {
-  if (base::StartsWith(raw_icon_url, "data:",
-                       base::CompareCase::INSENSITIVE_ASCII) ||
-      base::StartsWith(raw_icon_url, "chrome://",
+  if (base::StartsWith(raw_icon_url, "chrome://favicon2/",
                        base::CompareCase::INSENSITIVE_ASCII)) {
+    return raw_icon_url;
+  }
+  constexpr size_t kMaxInlineIconBytes = 512 * 1024;
+  if (raw_icon_url.size() <= kMaxInlineIconBytes &&
+      (base::StartsWith(raw_icon_url, "data:image/png;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/jpeg;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/jpg;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/webp;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/gif;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/x-icon;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII) ||
+       base::StartsWith(raw_icon_url, "data:image/vnd.microsoft.icon;base64,",
+                        base::CompareCase::INSENSITIVE_ASCII))) {
     return raw_icon_url;
   }
   if (base::StartsWith(page_url, "http://",
@@ -764,18 +792,25 @@ int CountBookmarkNodesRecursive(const base::ListValue* list, int depth = 0) {
   return total;
 }
 
-void CollectBookmarkLeafUrlsRecursive(const base::ListValue* list,
-                                      std::vector<std::string>* out,
-                                      int depth = 0) {
+struct BookmarkLeafOpenInfo {
+  std::string url;
+  std::string custom_title;
+};
+
+void CollectBookmarkLeavesRecursive(const base::ListValue* list,
+                                    std::vector<BookmarkLeafOpenInfo>* out,
+                                    int depth = 0) {
   if (!list || !out || depth > kMaxBookmarkFolderDepth + 2) return;
   for (const auto& item : *list) {
     if (!item.is_dict()) continue;
     const auto& d = item.GetDict();
     if (IsBookmarkFolderDict(d)) {
-      CollectBookmarkLeafUrlsRecursive(d.FindList("children"), out, depth + 1);
+      CollectBookmarkLeavesRecursive(d.FindList("children"), out, depth + 1);
     } else if (IsBookmarkLeafDict(d)) {
       if (const std::string* u = d.FindString("url"); u && !u->empty()) {
-        out->push_back(*u);
+        const std::string ct =
+            d.FindString("customTitle") ? *d.FindString("customTitle") : "";
+        out->push_back({*u, ct});
       }
     }
   }
@@ -997,6 +1032,21 @@ void PruneEmptyImportedFolders(base::ListValue* list, int depth = 0) {
   }
 }
 
+std::string UnescapeHtmlEntities(const std::string& s) {
+  std::string out = s;
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&quot;", "\"");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&#34;", "\"");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&#39;", "'");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&#x27;", "'");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&#X27;", "'");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&apos;", "'");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&lt;", "<");
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&gt;", ">");
+  // Unescape &amp; last so double-escaped entities like &amp;lt; stay &lt;.
+  base::ReplaceSubstringsAfterOffset(&out, 0, "&amp;", "&");
+  return out;
+}
+
 void ImportNetscapeBookmarksHtmlTree(const std::string& content,
                                      base::ListValue* target_bms,
                                      int* count_out,
@@ -1094,9 +1144,10 @@ void ImportNetscapeBookmarksHtmlTree(const std::string& content,
       }
       size_t close_end = lower.find('>', close_idx + 4);
       pos = (close_end != std::string::npos) ? (close_end + 1) : (close_idx + 4);
-      std::string title = std::string(base::TrimWhitespaceASCII(
-          content.substr(tag_end + 1, close_idx - (tag_end + 1)),
-          base::TRIM_ALL));
+      std::string title = UnescapeHtmlEntities(std::string(
+          base::TrimWhitespaceASCII(
+              content.substr(tag_end + 1, close_idx - (tag_end + 1)),
+              base::TRIM_ALL)));
       if (title.size() > 512) title.resize(512);
       pending_folder = title.empty() ? "Folder" : title;
       continue;
@@ -1130,7 +1181,8 @@ void ImportNetscapeBookmarksHtmlTree(const std::string& content,
           url = attrs_raw.substr(val_start + 1, val_end - (val_start + 1));
         }
       }
-      url = std::string(base::TrimWhitespaceASCII(url, base::TRIM_ALL));
+      url = UnescapeHtmlEntities(
+          std::string(base::TrimWhitespaceASCII(url, base::TRIM_ALL)));
       if ((!base::StartsWith(url, "http://", base::CompareCase::INSENSITIVE_ASCII) &&
            !base::StartsWith(url, "https://", base::CompareCase::INSENSITIVE_ASCII)) ||
           url.size() > 4096) {
@@ -1144,9 +1196,10 @@ void ImportNetscapeBookmarksHtmlTree(const std::string& content,
       }
       seen_urls.insert(dedupe);
 
-      std::string title = std::string(base::TrimWhitespaceASCII(
-          content.substr(tag_end + 1, close_idx - (tag_end + 1)),
-          base::TRIM_ALL));
+      std::string title = UnescapeHtmlEntities(std::string(
+          base::TrimWhitespaceASCII(
+              content.substr(tag_end + 1, close_idx - (tag_end + 1)),
+              base::TRIM_ALL)));
       if (title.size() > 512) title.resize(512);
 
       base::DictValue b;
@@ -1457,14 +1510,17 @@ class VelvyBrowserHost::UiWebContentsDelegate
       base::OnceCallback<void(content::NavigationHandle&)>
           navigation_handle_callback) override {
     if (!params.url.is_valid()) return nullptr;
-    if (params.disposition == WindowOpenDisposition::kNewBackgroundTab ||
-        params.disposition == WindowOpenDisposition::kNewForegroundTab ||
-        params.disposition == WindowOpenDisposition::kNewPopup) {
+    if (params.url.SchemeIs("http") || params.url.SchemeIs("https")) {
+      const bool activate =
+          params.disposition != WindowOpenDisposition::kNewBackgroundTab;
       host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
-                                 false, /*activate=*/false);
+                                 false, activate);
       return nullptr;
     }
-    if (source) {
+    // Never navigate a privileged chrome://velvy WebUI surface away from
+    // chrome://velvy/*.
+    if (source && params.url.SchemeIs(content::kChromeUIScheme) &&
+        params.url.host() == chrome::kChromeUIVelvyHost) {
       content::NavigationController::LoadURLParams load_params(params.url);
       load_params.referrer = params.referrer;
       load_params.transition_type = params.transition;
@@ -1745,14 +1801,17 @@ class VelvyBrowserHost::GlanceWebContentsDelegate
       base::OnceCallback<void(content::NavigationHandle&)>
           navigation_handle_callback) override {
     if (!params.url.is_valid()) return nullptr;
-    if (params.disposition == WindowOpenDisposition::kNewBackgroundTab ||
-        params.disposition == WindowOpenDisposition::kNewForegroundTab ||
-        params.disposition == WindowOpenDisposition::kNewPopup) {
+    if (params.url.SchemeIs("http") || params.url.SchemeIs("https")) {
+      const bool activate =
+          params.disposition != WindowOpenDisposition::kNewBackgroundTab;
       host_->CreateOrNavigateTab(params.url.spec(), "today", "", "", "", false,
-                                 false, /*activate=*/false);
+                                 false, activate);
       return nullptr;
     }
-    if (source) {
+    // Never navigate a privileged chrome://velvy WebUI surface away from
+    // chrome://velvy/*.
+    if (source && params.url.SchemeIs(content::kChromeUIScheme) &&
+        params.url.host() == chrome::kChromeUIVelvyHost) {
       content::NavigationController::LoadURLParams load_params(params.url);
       load_params.referrer = params.referrer;
       load_params.transition_type = params.transition;
@@ -1937,14 +1996,15 @@ VelvyBrowserHost::VelvyBrowserHost(BrowserView* browser_view)
   // the hidden 0x0 startup placeholder never holds firstResponder.
   if (!GetActiveTabWebContents() && shell_web_view_) {
     shell_web_view_->RequestFocus();
-    if (shell_web_view_->GetWebContents()) {
-      shell_web_view_->GetWebContents()->Focus();
+    if (shell_web_view_->web_contents()) {
+      shell_web_view_->web_contents()->Focus();
     }
   }
 }
 
 VelvyBrowserHost::~VelvyBrowserHost() {
   is_destroying_ = true;
+  weak_factory_.InvalidateWeakPtrs();
   RemoveWindowKeyMonitor(native_key_monitor_id_);
   native_key_monitor_id_ = 0;
   hover_peek_timer_.Stop();
@@ -1957,21 +2017,29 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   password_capture_poll_timer_.Stop();
   clipboard_clear_timer_.Stop();
   suggestions_loader_.reset();
+  pending_suggestions_cancel_.Reset();
 
-  // Safely resolve/cancel any pending security or permission callbacks.
-  for (auto& [id, p] : pending_cert_prompts_) {
+  // Safely resolve/cancel any pending security or permission callbacks. Move
+  // maps to locals first so any re-entrant erasure (e.g.
+  // ~VelvyPermissionPrompt -> OnPermissionPromptDestroyed) cannot mutate the
+  // map while iterating.
+  auto cert_prompts = std::move(pending_cert_prompts_);
+  pending_cert_prompts_.clear();
+  for (auto& [id, p] : cert_prompts) {
     if (p.callback) {
       std::move(p.callback).Run(content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
     }
   }
-  pending_cert_prompts_.clear();
-  for (auto& [id, p] : pending_auth_prompts_) {
+  auto auth_prompts = std::move(pending_auth_prompts_);
+  pending_auth_prompts_.clear();
+  for (auto& [id, p] : auth_prompts) {
     if (p.callback) {
       std::move(p.callback).Run(std::nullopt);
     }
   }
-  pending_auth_prompts_.clear();
-  for (auto& [id, p] : pending_permission_prompts_) {
+  auto perm_prompts = std::move(pending_permission_prompts_);
+  pending_permission_prompts_.clear();
+  for (auto& [id, p] : perm_prompts) {
     if (p.permission_delegate) {
       PromptOptions opts =
           p.uses_geo_options
@@ -1987,7 +2055,6 @@ VelvyBrowserHost::~VelvyBrowserHost() {
                nullptr);
     }
   }
-  pending_permission_prompts_.clear();
   pending_password_saves_.clear();
 
   std::fill(last_copied_secret_.begin(), last_copied_secret_.end(), '\0');
@@ -2022,17 +2089,17 @@ VelvyBrowserHost::~VelvyBrowserHost() {
   api_inspector_.reset();
   CloseGlance();
   auto& reg = GetUiWebContentsRegistry();
-  if (shell_web_view_ && shell_web_view_->GetWebContents()) {
-    shell_web_view_->GetWebContents()->SetDelegate(nullptr);
-    reg.erase(shell_web_view_->GetWebContents());
+  if (shell_web_view_ && shell_web_view_->web_contents()) {
+    shell_web_view_->web_contents()->SetDelegate(nullptr);
+    reg.erase(shell_web_view_->web_contents());
   }
-  if (overlay_web_view_ && overlay_web_view_->GetWebContents()) {
-    overlay_web_view_->GetWebContents()->SetDelegate(nullptr);
-    reg.erase(overlay_web_view_->GetWebContents());
+  if (overlay_web_view_ && overlay_web_view_->web_contents()) {
+    overlay_web_view_->web_contents()->SetDelegate(nullptr);
+    reg.erase(overlay_web_view_->web_contents());
   }
-  if (api_inspector_web_view_ && api_inspector_web_view_->GetWebContents()) {
-    api_inspector_web_view_->GetWebContents()->SetDelegate(nullptr);
-    reg.erase(api_inspector_web_view_->GetWebContents());
+  if (api_inspector_web_view_ && api_inspector_web_view_->web_contents()) {
+    api_inspector_web_view_->web_contents()->SetDelegate(nullptr);
+    reg.erase(api_inspector_web_view_->web_contents());
   }
   tabs_.clear();
 }
@@ -2074,9 +2141,8 @@ void VelvyBrowserHost::LayoutBrowserView() {
   const gfx::Rect bounds = browser_view_->GetLocalBounds();
   if (bounds.IsEmpty()) return;
 
-  // Hide stock Chromium horizontal chrome completely (never hide
-  // multi_contents_view_ since BrowserViewTabbedLayoutImpl CHECKs its
-  // visibility; instead collapse its bounds to 0x0 on the Welcome screen).
+  // Hide stock Chromium horizontal chrome completely (`multi_contents_view_` is
+  // managed separately below: visible when a tab is active, hidden on Home).
   for (views::View* child : browser_view_->children()) {
     if (child == shell_web_view_ || child == split_right_web_view_ ||
         child == api_inspector_web_view_ || child == overlay_web_view_ ||
@@ -2160,27 +2226,33 @@ void VelvyBrowserHost::LayoutBrowserView() {
   }
 
   if (auto* mcv = browser_view_->multi_contents_view()) {
-    SetVisibleIfChanged(mcv, true);
     if (!mcv->layer()) {
       mcv->SetPaintToLayer();
     }
     if (active_wc) {
+      const bool mcv_was_hidden = !mcv->GetVisible();
+      SetVisibleIfChanged(mcv, true);
       SetBoundsIfChanged(mcv, left_rect);
-      // Always lay out multi_contents_view_ when it or its active
-      // ContentsContainerView invalidated layout (e.g. docked DevTools opening,
-      // resizing its splitter, changing dock side, or closing while mcv's outer
-      // bounds stay unchanged).
+      // Always lay out multi_contents_view_ when it was just revealed, or when
+      // it or its active ContentsContainerView invalidated layout (e.g. docked
+      // DevTools opening, resizing its splitter, changing dock side, or closing
+      // while mcv's outer bounds stay unchanged).
       auto* active_ccv = mcv->GetActiveContentsContainerView();
-      if (mcv->needs_layout() || (active_ccv && active_ccv->needs_layout())) {
+      if (mcv_was_hidden || mcv->needs_layout() ||
+          (active_ccv && active_ccv->needs_layout())) {
         mcv->DeprecatedLayoutImmediately();
       }
-      if (active_wc->GetVisibility() != content::Visibility::VISIBLE) {
+      if (mcv_was_hidden ||
+          active_wc->GetVisibility() != content::Visibility::VISIBLE) {
         mcv->DeprecatedLayoutImmediately();
         if (auto* acv = mcv->GetActiveContentsView(); acv && acv->holder()) {
           acv->holder()->DeprecatedLayoutImmediately();
         }
-        active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
       }
+      // Always confirm VISIBLE (fast no-op once `did_first_set_visible_` is
+      // true; initializes visibility tracking on freshly created tabs so later
+      // `UpdateWebContentsVisibility(HIDDEN)` calls on Space switches succeed).
+      active_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
       if (mcv->layer()) {
         if (mcv->layer()->opacity() != 1.0f) {
           mcv->layer()->SetOpacity(1.0f);
@@ -2193,9 +2265,26 @@ void VelvyBrowserHost::LayoutBrowserView() {
       }
     } else {
       // No active tab -> reveal Velvy's minimal WelcomeCanvas in Layer 1!
+      // Explicitly hide `multi_contents_view_` (not just 0x0 bounds!) because
+      // `ContentsContainerView::CalculateProposedLayout` ignores 0x0 sizes
+      // (Wayland workaround), which otherwise leaves the previous Space's
+      // native macOS RenderWidgetHostViewCocoa NSView visible on top of Home.
+      // `SetVisible(false)` synchronously triggers `NativeViewHost::VisibilityChanged`
+      // -> `HideWidget()` -> `[ns_view_ setHidden:YES]` for both contents and
+      // docked DevTools.
+      SetVisibleIfChanged(mcv, false);
       SetBoundsIfChanged(mcv, gfx::Rect());
       if (mcv->layer() && mcv->layer()->opacity() != 0.0f) {
         mcv->layer()->SetOpacity(0.0f);
+      }
+      if (auto* browser = browser_view_->browser()) {
+        if (auto* tsm = browser->GetTabStripModel()) {
+          if (auto* tsm_wc = tsm->GetActiveWebContents();
+              tsm_wc && !tsm_wc->IsBeingDestroyed() &&
+              tsm_wc->GetVisibility() != content::Visibility::HIDDEN) {
+            tsm_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+          }
+        }
       }
     }
   }
@@ -2210,7 +2299,7 @@ void VelvyBrowserHost::LayoutBrowserView() {
     EnsureChildIndex(browser_view_, split_right_web_view_, split_idx);
     if (has_split) {
       const bool right_wc_changed =
-          (split_right_web_view_->GetWebContents() != right_wc);
+          (split_right_web_view_->web_contents() != right_wc);
       if (right_wc_changed) {
         split_right_web_view_->SetWebContents(right_wc);
       }
@@ -2224,12 +2313,12 @@ void VelvyBrowserHost::LayoutBrowserView() {
         // which hides its macOS NSView and sets Visibility::HIDDEN. When
         // split_right_web_view_ already has the same bounds & visibility, neither
         // SetVisible nor SetBounds triggers NativeViewHost::Layout() -> ShowWidget().
-        // Force holder layout and mark WebContents VISIBLE so the pane paints immediately.
+        // Force holder layout so the pane paints immediately.
         if (split_right_web_view_->holder()) {
           split_right_web_view_->holder()->DeprecatedLayoutImmediately();
         }
-        right_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
       }
+      right_wc->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
       if (split_right_web_view_->layer() && last_split_inner_radius_ != inner_r) {
         last_split_inner_radius_ = inner_r;
         split_right_web_view_->layer()->SetRoundedCornerRadius(
@@ -2237,8 +2326,12 @@ void VelvyBrowserHost::LayoutBrowserView() {
         split_right_web_view_->layer()->SetIsFastRoundedCorner(true);
       }
     } else {
-      if (split_right_web_view_->GetWebContents() != nullptr) {
+      if (auto* old_right = split_right_web_view_->web_contents()) {
         split_right_web_view_->SetWebContents(nullptr);
+        if (old_right != active_wc && !old_right->IsBeingDestroyed() &&
+            old_right->GetVisibility() != content::Visibility::HIDDEN) {
+          old_right->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+        }
       }
       SetVisibleIfChanged(split_right_web_view_, false);
       SetBoundsIfChanged(split_right_web_view_, gfx::Rect());
@@ -2253,7 +2346,7 @@ void VelvyBrowserHost::LayoutBrowserView() {
     if (api_docked_open) {
       SetVisibleIfChanged(api_inspector_web_view_, true);
       SetBoundsIfChanged(api_inspector_web_view_, api_inspector_rect);
-      if (auto* insp_wc = api_inspector_web_view_->GetWebContents();
+      if (auto* insp_wc = api_inspector_web_view_->web_contents();
           insp_wc && insp_wc->GetVisibility() != content::Visibility::VISIBLE) {
         if (api_inspector_web_view_->holder()) {
           api_inspector_web_view_->holder()->DeprecatedLayoutImmediately();
@@ -2554,7 +2647,7 @@ void VelvyBrowserHost::FocusTabWebContents(content::WebContents* wc) {
     }
   }
   if (split_right_web_view_ && split_right_web_view_->GetVisible() &&
-      split_right_web_view_->GetWebContents() == wc) {
+      split_right_web_view_->web_contents() == wc) {
     split_right_web_view_->RequestFocus();
   } else if (auto* mcv = browser_view_->multi_contents_view()) {
     if (auto* acv = mcv->GetActiveContentsView()) {
@@ -2588,7 +2681,7 @@ bool VelvyBrowserHost::IsBlockingModalOpen() const {
 bool VelvyBrowserHost::IsOverlayFocused() const {
   if (!overlay_web_view_ || !overlay_web_view_->GetVisible()) return false;
   if (overlay_web_view_->HasFocus()) return true;
-  if (auto* wc = overlay_web_view_->GetWebContents()) {
+  if (auto* wc = overlay_web_view_->web_contents()) {
     if (auto* rwhv = wc->GetRenderWidgetHostView(); rwhv && rwhv->HasFocus()) {
       return true;
     }
@@ -2605,7 +2698,7 @@ bool VelvyBrowserHost::IsShellOrOverlayFocused() const {
     }
   }
   if (shell_web_view_) {
-    if (auto* wc = shell_web_view_->GetWebContents()) {
+    if (auto* wc = shell_web_view_->web_contents()) {
       if (auto* rwhv = wc->GetRenderWidgetHostView(); rwhv && rwhv->HasFocus()) {
         return true;
       }
@@ -2672,6 +2765,143 @@ void VelvyBrowserHost::ToggleSplitView() {
   OpenCommandBar("split-right");
 }
 
+void VelvyBrowserHost::EnsureValidActiveTabForSpace(
+    const std::string& space_id) {
+  if (space_id.empty()) return;
+  auto is_awake_in_space = [&](const std::string& tab_id) -> TabRecord* {
+    if (tab_id.empty()) return nullptr;
+    TabRecord* t = FindTabById(tab_id);
+    if (!t || t->space_id != space_id || t->is_sleeping || !t->web_contents) {
+      return nullptr;
+    }
+    return t;
+  };
+
+  // 1. Prefer the Space's last active tab if it is still open and awake.
+  if (!is_awake_in_space(space_active_tab_id_[space_id])) {
+    // 2. Otherwise promote an awake Split View right pane if present.
+    if (TabRecord* right = is_awake_in_space(space_split_right_tab_id_[space_id])) {
+      space_active_tab_id_[space_id] = right->id;
+      space_split_right_tab_id_[space_id].clear();
+      space_focused_pane_[space_id] = "left";
+    } else {
+      // 3. Otherwise fall back to the most recently active awake tab in this
+      //    Space (e.g. a tab moved or opened in background into this Space).
+      TabRecord* best = nullptr;
+      for (const auto& t : tabs_) {
+        if (t->space_id != space_id || t->is_sleeping || !t->web_contents) {
+          continue;
+        }
+        if (!best || t->last_activated_at >= best->last_activated_at) {
+          best = t.get();
+        }
+      }
+      if (best) {
+        space_active_tab_id_[space_id] = best->id;
+      } else {
+        // 4. No awake tabs in this Space -> clear so Home page (WelcomeCanvas) shows.
+        space_active_tab_id_[space_id].clear();
+      }
+      space_split_right_tab_id_[space_id].clear();
+      space_focused_pane_[space_id] = "left";
+    }
+  }
+
+  // Validate Split View right pane & focused pane.
+  if (!space_split_right_tab_id_[space_id].empty()) {
+    TabRecord* right = is_awake_in_space(space_split_right_tab_id_[space_id]);
+    if (!right || right->id == space_active_tab_id_[space_id]) {
+      space_split_right_tab_id_[space_id].clear();
+      space_focused_pane_[space_id] = "left";
+    }
+  }
+  if (space_focused_pane_[space_id] == "right" &&
+      space_split_right_tab_id_[space_id].empty()) {
+    space_focused_pane_[space_id] = "left";
+  }
+}
+
+void VelvyBrowserHost::CleanupTransientUiForSpaceChange(
+    content::WebContents** out_old_right_wc) {
+  CancelActiveElementPicker();
+  if (glance_active_) CloseGlance();
+  if (overlay_state_.has_value()) {
+    if (const std::string* type = overlay_state_->FindString("type");
+        type && (*type == "find" || *type == "site-info")) {
+      DismissOverlay();
+    }
+  }
+  content::WebContents* old_right_wc = nullptr;
+  if (split_right_web_view_) {
+    old_right_wc = split_right_web_view_->web_contents();
+    if (old_right_wc) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
+  }
+  if (out_old_right_wc) {
+    *out_old_right_wc = old_right_wc;
+  } else if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+             old_right_wc != GetActiveTabWebContents() &&
+             old_right_wc != GetSplitRightTabWebContents() &&
+             old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+    old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+  }
+}
+
+void VelvyBrowserHost::SwitchToSpace(const std::string& space_id,
+                                     bool broadcast_all) {
+  if (is_private_window_ || space_id.empty()) return;
+  auto* store = VelvyConfigStore::GetInstance();
+  if (!FindSpaceDictConst(store->config(), space_id)) return;
+
+  content::WebContents* old_right_wc = nullptr;
+  CleanupTransientUiForSpaceChange(&old_right_wc);
+
+  active_space_id_ = space_id;
+  store->mutable_config().Set("activeSpaceId", active_space_id_);
+  store->Save();
+
+  EnsureValidActiveTabForSpace(active_space_id_);
+
+  // Refresh activation timestamps on restored active tab(s) so auto-sleep
+  // treats them as freshly visited.
+  const base::TimeTicks now = base::TimeTicks::Now();
+  if (auto* left = FindTabById(space_active_tab_id_[active_space_id_]);
+      left && !left->is_sleeping) {
+    left->last_activated_at = now;
+  }
+  if (auto* right = FindTabById(space_split_right_tab_id_[active_space_id_]);
+      right && !right->is_sleeping) {
+    right->last_activated_at = now;
+  }
+
+  SyncActiveWebContentsToTabStrip();
+
+  if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+      old_right_wc != GetActiveTabWebContents() &&
+      old_right_wc != GetSplitRightTabWebContents() &&
+      old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+    old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+  }
+
+  if (!overlay_state_.has_value()) {
+    if (auto* wc = GetFocusedTabWebContents()) {
+      FocusTabWebContents(wc);
+    } else if (shell_web_view_) {
+      shell_web_view_->RequestFocus();
+      if (shell_web_view_->web_contents()) {
+        shell_web_view_->web_contents()->Focus();
+      }
+    }
+  }
+
+  if (broadcast_all) {
+    BroadcastAllHosts();
+  } else {
+    BroadcastSnapshotNow();
+  }
+}
+
 void VelvyBrowserHost::CycleSpace(int delta) {
   if (is_private_window_) return;
   auto* store = VelvyConfigStore::GetInstance();
@@ -2695,21 +2925,7 @@ void VelvyBrowserHost::CycleSpace(int delta) {
   const std::string* next_id = (*spaces)[next_idx].GetDict().FindString("id");
   if (!next_id || *next_id == active_space_id_) return;
 
-  if (glance_active_) CloseGlance();
-  if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-  active_space_id_ = *next_id;
-  store->mutable_config().Set("activeSpaceId", active_space_id_);
-  store->Save();
-  SyncActiveWebContentsToTabStrip();
-  if (auto* wc = GetFocusedTabWebContents()) {
-    FocusTabWebContents(wc);
-  } else if (shell_web_view_) {
-    shell_web_view_->RequestFocus();
-    if (shell_web_view_->GetWebContents()) {
-      shell_web_view_->GetWebContents()->Focus();
-    }
-  }
-  BroadcastSnapshotNow();
+  SwitchToSpace(*next_id);
 }
 
 void VelvyBrowserHost::CloseFocusedTabOrPane() {
@@ -2774,6 +2990,9 @@ void VelvyBrowserHost::BookmarkFocusedPage() {
   b.Set("title", !focused->custom_title.empty()
                      ? focused->custom_title
                      : (!focused->title.empty() ? focused->title : focused->url));
+  if (!focused->custom_title.empty()) {
+    b.Set("customTitle", focused->custom_title);
+  }
   b.Set("url", focused->url);
   if (!focused->favicon.empty()) b.Set("iconUrl", focused->favicon);
   b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
@@ -2921,12 +3140,23 @@ void VelvyBrowserHost::ShowOverlayState(base::DictValue ov) {
     peek_close_timer_.Stop();
     hover_leave_since_.reset();
   }
+  const std::string* next_type = ov.FindString("type");
+  if (overlay_state_.has_value()) {
+    const std::string* prev_type = overlay_state_->FindString("type");
+    if (prev_type && *prev_type == "find" &&
+        (!next_type || *next_type != "find")) {
+      if (observed_find_helper_) {
+        observed_find_helper_->StopFinding(find_in_page::SelectionAction::kClear);
+        SetObservedFindHelper(nullptr);
+      }
+    }
+  }
   overlay_state_ = std::move(ov);
   LayoutBrowserView();
   if (overlay_web_view_) {
     overlay_web_view_->RequestFocus();
-    if (overlay_web_view_->GetWebContents()) {
-      overlay_web_view_->GetWebContents()->Focus();
+    if (overlay_web_view_->web_contents()) {
+      overlay_web_view_->web_contents()->Focus();
     }
   }
   BroadcastSnapshotNow();
@@ -2937,7 +3167,9 @@ void VelvyBrowserHost::DismissOverlay() {
     const std::string* type = overlay_state_->FindString("type");
     const std::string* req_id = overlay_state_->FindString("requestId");
     if (type && *type == "find") {
-      if (auto* wc = GetFocusedTabWebContents()) {
+      if (observed_find_helper_) {
+        observed_find_helper_->StopFinding(find_in_page::SelectionAction::kClear);
+      } else if (auto* wc = GetFocusedTabWebContents()) {
         if (auto* finder = find_in_page::FindTabHelper::FromWebContents(wc)) {
           finder->StopFinding(find_in_page::SelectionAction::kClear);
         }
@@ -3006,9 +3238,9 @@ void VelvyBrowserHost::DismissOverlay() {
   LayoutBrowserView();
   if (auto* wc = GetFocusedTabWebContents()) {
     FocusTabWebContents(wc);
-  } else if (shell_web_view_ && shell_web_view_->GetWebContents()) {
+  } else if (shell_web_view_ && shell_web_view_->web_contents()) {
     shell_web_view_->RequestFocus();
-    shell_web_view_->GetWebContents()->Focus();
+    shell_web_view_->web_contents()->Focus();
   }
   BroadcastSnapshotNow();
 }
@@ -3023,8 +3255,8 @@ void VelvyBrowserHost::EmitInlineRename(const std::string& target_type,
       (sidebar_peeking_ && overlay_web_view_) ? overlay_web_view_ : shell_web_view_;
   if (target_view) {
     target_view->RequestFocus();
-    if (target_view->GetWebContents()) {
-      target_view->GetWebContents()->Focus();
+    if (target_view->web_contents()) {
+      target_view->web_contents()->Focus();
     }
   }
   base::DictValue payload;
@@ -3072,6 +3304,10 @@ bool VelvyBrowserHost::HandleNativeKeyEvent(const NativeKeyEventInfo& ev,
         return false;
       }
       DismissOverlay();
+      return true;
+    }
+    if (!ev.ctrl && element_picker_active_) {
+      CancelActiveElementPicker();
       return true;
     }
     if (!ev.ctrl && glance_active_) {
@@ -3532,18 +3768,19 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
 
     case IDC_RESTORE_TAB:
+      if (ide_mode) return true;
       ReopenClosedTab(active_space_id_);
       return true;
 
     case IDC_FIND:
-      if (ide_mode) return true;
-      [[fallthrough]];
     case IDC_FOCUS_SEARCH:
+      if (ide_mode) return true;
       OpenFindBar();
       return true;
 
     case IDC_OPTIONS:
     case IDC_WEB_APP_SETTINGS: {
+      if (ide_mode) return true;
       base::DictValue ov;
       ov.Set("type", "settings");
       ShowOverlayState(std::move(ov));
@@ -3551,6 +3788,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
     }
 
     case IDC_SHOW_HISTORY: {
+      if (ide_mode) return true;
       base::DictValue ov;
       ov.Set("type", "history");
       ShowOverlayState(std::move(ov));
@@ -3558,6 +3796,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
     }
 
     case IDC_HELP_PAGE_VIA_MENU: {
+      if (ide_mode) return true;
       base::DictValue ov;
       ov.Set("type", "shortcuts");
       ShowOverlayState(std::move(ov));
@@ -3586,6 +3825,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
 
     case IDC_BACK:
+      if (ide_mode) return true;
       if (auto* wc = GetFocusedTabWebContents();
           wc && wc->GetController().CanGoBack()) {
         wc->GetController().GoBack();
@@ -3593,6 +3833,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
 
     case IDC_FORWARD:
+      if (ide_mode) return true;
       if (auto* wc = GetFocusedTabWebContents();
           wc && wc->GetController().CanGoForward()) {
         wc->GetController().GoForward();
@@ -3600,6 +3841,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return true;
 
     case IDC_WINDOW_MUTE_SITE:
+      if (ide_mode) return true;
       if (auto* wc = GetFocusedTabWebContents()) {
         wc->SetAudioMuted(!wc->IsAudioMuted());
         ScheduleSnapshotBroadcast();
@@ -3611,12 +3853,15 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
       return false;
 
     case IDC_ZOOM_PLUS:
+      if (ide_mode) return true;
       AdjustFocusedTabZoom(+1);
       return true;
     case IDC_ZOOM_MINUS:
+      if (ide_mode) return true;
       AdjustFocusedTabZoom(-1);
       return true;
     case IDC_ZOOM_NORMAL:
+      if (ide_mode) return true;
       AdjustFocusedTabZoom(0);
       return true;
 
@@ -3624,6 +3869,7 @@ bool VelvyBrowserHost::HandleChromeCommand(int command_id) {
     case IDC_DEV_TOOLS_TOGGLE:
     case IDC_DEV_TOOLS_CONSOLE:
     case IDC_DEV_TOOLS_INSPECT:
+      if (ide_mode) return true;
       DevToolsWindow::ToggleDevToolsWindow(browser_view_->browser(),
                                            DevToolsToggleAction::Toggle());
       return true;
@@ -3894,6 +4140,7 @@ void VelvyBrowserHost::OnTabStripModelChanged(
     TabStripModel* tab_strip_model,
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
+  const bool closing_all = tab_strip_model && tab_strip_model->closing_all();
   if (change.type() == TabStripModelChange::kInserted) {
     for (const auto& contents : change.GetInsert()->contents) {
       AdoptWebContents(contents.contents,
@@ -3903,14 +4150,23 @@ void VelvyBrowserHost::OnTabStripModelChanged(
     for (const auto& removed : change.GetRemove()->contents) {
       placeholder_tabs_.erase(removed.contents);
       if (split_right_web_view_ &&
-          split_right_web_view_->GetWebContents() == removed.contents) {
+          split_right_web_view_->web_contents() == removed.contents) {
         split_right_web_view_->SetWebContents(nullptr);
       }
       for (auto it = tabs_.begin(); it != tabs_.end(); ++it) {
         if ((*it)->web_contents == removed.contents) {
-          if ((*it)->is_sleeping) {
+          if (closing_all || (*it)->is_sleeping) {
+            // During graceful app quit / window close (`closing_all()`), keep
+            // the TabRecord and active Space selection intact so
+            // `~VelvyBrowserHost()`'s `PersistSessionNow()` saves all open tabs
+            // for Session Restore instead of wiping them empty.
+            if (closing_all && api_inspector_ && api_inspector_->is_open() &&
+                api_inspector_->inspected_tab_id() == (*it)->id) {
+              CloseApiInspector();
+            }
             (*it)->web_contents = nullptr;
             (*it)->observer.reset();
+            (*it)->is_sleeping = true;
           } else {
             std::string dead_id = (*it)->id;
             std::string sp = (*it)->space_id;
@@ -3918,26 +4174,54 @@ void VelvyBrowserHost::OnTabStripModelChanged(
                 api_inspector_->inspected_tab_id() == dead_id) {
               CloseApiInspector();
             }
-            tabs_.erase(it);
-            ClearSavedSplitPairIfContains(sp, dead_id);
             if (space_split_right_tab_id_[sp] == dead_id) {
               space_split_right_tab_id_[sp].clear();
               space_focused_pane_[sp] = "left";
             }
-            if (space_active_tab_id_[sp] == dead_id) {
-              space_active_tab_id_[sp] = !space_split_right_tab_id_[sp].empty()
-                                             ? space_split_right_tab_id_[sp]
-                                             : FindClosestAwakeTabId(sp, dead_id);
-              if (space_active_tab_id_[sp] == space_split_right_tab_id_[sp]) {
-                space_split_right_tab_id_[sp].clear();
-                space_focused_pane_[sp] = "left";
+            // Compute closest awake neighbor BEFORE erasing `it` so sidebar
+            // index & tie-breaking (prefer tab above) work accurately.
+            std::string next_active =
+                (space_active_tab_id_[sp] == dead_id)
+                    ? (!space_split_right_tab_id_[sp].empty()
+                           ? space_split_right_tab_id_[sp]
+                           : FindClosestAwakeTabId(sp, dead_id))
+                    : space_active_tab_id_[sp];
+            if (next_active == space_split_right_tab_id_[sp] &&
+                !next_active.empty()) {
+              if (sp == active_space_id_ && split_right_web_view_) {
+                split_right_web_view_->SetWebContents(nullptr);
               }
+              space_split_right_tab_id_[sp].clear();
+              space_focused_pane_[sp] = "left";
             }
+            tabs_.erase(it);
+            ClearSavedSplitPairIfContains(sp, dead_id);
+            space_active_tab_id_[sp] = next_active;
+            SchedulePersistSession();
           }
           break;
         }
       }
     }
+  }
+  if (closing_all || is_destroying_) {
+    return;
+  }
+  if (selection.active_tab_changed() && selection.old_contents &&
+      selection.old_contents != selection.new_contents &&
+      !selection.old_contents->IsBeingDestroyed() &&
+      selection.old_contents != GetActiveTabWebContents() &&
+      selection.old_contents != GetSplitRightTabWebContents() &&
+      selection.old_contents->GetVisibility() != content::Visibility::HIDDEN) {
+    selection.old_contents->UpdateWebContentsVisibility(
+        content::Visibility::HIDDEN);
+  }
+  if (tab_strip_model &&
+      tab_strip_model->GetActiveWebContents() != GetActiveTabWebContents()) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&VelvyBrowserHost::SyncActiveWebContentsToTabStrip,
+                       weak_factory_.GetWeakPtr()));
   }
   LayoutBrowserView();
   ScheduleSnapshotBroadcast();
@@ -4079,11 +4363,7 @@ void VelvyBrowserHost::AdoptWebContents(content::WebContents* wc,
           principal.SchemeIs("chrome-extension") ||
           principal.SchemeIs("devtools") ||
           principal.SchemeIs("chrome-untrusted") ||
-          parsed_url.SchemeIs("chrome") ||
-          parsed_url.SchemeIs("chrome-extension") ||
-          parsed_url.SchemeIs("devtools") ||
-          parsed_url.SchemeIs("chrome-untrusted") ||
-          parsed_url.SchemeIs("view-source");
+          IsInternalBrowserScheme(parsed_url);
       if (!is_internal) {
         // Never attach a default-partition ("space-work") web WebContents into
         // an isolated Space (e.g., if a background Work tab opened a popup or
@@ -4229,25 +4509,69 @@ std::string VelvyBrowserHost::ResolveUrlOrSearch(
       base::StartsWith(s, "https://", base::CompareCase::INSENSITIVE_ASCII) ||
       base::StartsWith(s, "chrome://", base::CompareCase::INSENSITIVE_ASCII) ||
       base::StartsWith(s, "chrome-extension://",
+                       base::CompareCase::INSENSITIVE_ASCII) ||
+      base::StartsWith(s, "file://", base::CompareCase::INSENSITIVE_ASCII) ||
+      base::StartsWith(s, "about:", base::CompareCase::INSENSITIVE_ASCII) ||
+      base::StartsWith(s, "view-source:http://",
+                       base::CompareCase::INSENSITIVE_ASCII) ||
+      base::StartsWith(s, "view-source:https://",
                        base::CompareCase::INSENSITIVE_ASCII)) {
     return s;
   }
-  if (s.front() == ':' && s.size() > 1) {
-    return "http://localhost" + s;
-  }
   const bool has_space = s.find(' ') != std::string::npos;
-  const bool looks_like_host =
-      !has_space && (s.find('.') != std::string::npos ||
-                     base::StartsWith(s, "localhost",
-                                      base::CompareCase::INSENSITIVE_ASCII) ||
-                     s.find(':') != std::string::npos);
-  if (looks_like_host) {
-    const bool local =
-        base::StartsWith(s, "localhost", base::CompareCase::INSENSITIVE_ASCII) ||
-        base::StartsWith(s, "127.", base::CompareCase::INSENSITIVE_ASCII) ||
-        base::StartsWith(s, "192.168.", base::CompareCase::INSENSITIVE_ASCII) ||
-        base::StartsWith(s, "10.", base::CompareCase::INSENSITIVE_ASCII);
-    return (local ? "http://" : "https://") + s;
+  auto is_all_digits = [](std::string_view sv) {
+    if (sv.empty() || sv.size() > 5) return false;
+    for (char c : sv) {
+      if (c < '0' || c > '9') return false;
+    }
+    return true;
+  };
+  if (!has_space && s.front() == ':' && s.size() > 1) {
+    const size_t sep = s.find_first_of("/?#", 1);
+    const std::string_view port_part =
+        sep == std::string::npos ? std::string_view(s).substr(1)
+                                 : std::string_view(s).substr(1, sep - 1);
+    if (is_all_digits(port_part)) {
+      return "http://localhost" + s;
+    }
+  }
+  if (!has_space) {
+    const size_t auth_end = s.find_first_of("/?#");
+    const std::string_view auth =
+        auth_end == std::string::npos ? std::string_view(s)
+                                      : std::string_view(s).substr(0, auth_end);
+    // Match `host:port` (e.g. `myserver:8080/path`, `localhost:3000`) while
+    // leaving search operators like `site:github.com` or `std::vector` to search.
+    const size_t colon = auth.rfind(':');
+    const bool is_ipv6_literal = !auth.empty() && auth.front() == '[' &&
+                                 auth.find(']') != std::string_view::npos;
+    if (is_ipv6_literal) {
+      return "http://" + s;
+    }
+    if (colon != std::string_view::npos && colon > 0 &&
+        auth.find(':') == colon && is_all_digits(auth.substr(colon + 1))) {
+      return "http://" + s;
+    }
+    const bool no_colon_in_auth = (colon == std::string_view::npos);
+    const bool is_localhost =
+        base::EqualsCaseInsensitiveASCII(auth, "localhost");
+    const size_t dot = auth.find('.');
+    const bool has_valid_dot =
+        dot != std::string_view::npos && dot > 0 && dot + 1 < auth.size();
+    if (no_colon_in_auth && (is_localhost || has_valid_dot)) {
+      const bool local =
+          is_localhost ||
+          base::StartsWith(auth, "127.", base::CompareCase::INSENSITIVE_ASCII) ||
+          base::StartsWith(auth, "192.168.",
+                           base::CompareCase::INSENSITIVE_ASCII) ||
+          base::StartsWith(auth, "10.", base::CompareCase::INSENSITIVE_ASCII) ||
+          base::EndsWith(auth, ".local",
+                         base::CompareCase::INSENSITIVE_ASCII) ||
+          base::EndsWith(auth, ".lan", base::CompareCase::INSENSITIVE_ASCII) ||
+          base::EndsWith(auth, ".internal",
+                         base::CompareCase::INSENSITIVE_ASCII);
+      return (local ? "http://" : "https://") + s;
+    }
   }
 
   const auto& cfg = VelvyConfigStore::GetInstance()->config();
@@ -4262,11 +4586,18 @@ std::string VelvyBrowserHost::ResolveUrlOrSearch(
     return "https://www.perplexity.ai/search?q=" + encoded;
   }
   if (engine == "custom") {
-    if (const std::string* tmpl = cfg.FindString("customSearchUrl");
-        tmpl && tmpl->find("%s") != std::string::npos) {
-      std::string out = *tmpl;
-      base::ReplaceSubstringsAfterOffset(&out, 0, "%s", encoded);
-      return out;
+    if (const std::string* tmpl = cfg.FindString("customSearchUrl")) {
+      std::string trimmed(base::TrimWhitespaceASCII(*tmpl, base::TRIM_ALL));
+      if (base::StartsWith(trimmed, "http://",
+                           base::CompareCase::INSENSITIVE_ASCII) ||
+          base::StartsWith(trimmed, "https://",
+                           base::CompareCase::INSENSITIVE_ASCII)) {
+        if (trimmed.find("%s") != std::string::npos) {
+          base::ReplaceSubstringsAfterOffset(&trimmed, 0, "%s", encoded);
+          return trimmed;
+        }
+        return trimmed + encoded;
+      }
     }
   }
   return "https://www.google.com/search?q=" + encoded;
@@ -4315,14 +4646,21 @@ VelvyBrowserHost::TabRecord* VelvyBrowserHost::GetFocusedTab() {
   if (fp_it != space_focused_pane_.end() && fp_it->second == "right") {
     auto sr_it = space_split_right_tab_id_.find(active_space_id_);
     if (sr_it != space_split_right_tab_id_.end() && !sr_it->second.empty()) {
-      if (auto* t = FindTabById(sr_it->second); t && !t->is_sleeping) {
+      if (auto* t = FindTabById(sr_it->second);
+          t && t->space_id == active_space_id_ && !t->is_sleeping &&
+          t->web_contents) {
         return t;
       }
     }
   }
   auto it = space_active_tab_id_.find(active_space_id_);
   if (it == space_active_tab_id_.end() || it->second.empty()) return nullptr;
-  return FindTabById(it->second);
+  auto* t = FindTabById(it->second);
+  if (!t || t->space_id != active_space_id_ || t->is_sleeping ||
+      !t->web_contents) {
+    return nullptr;
+  }
+  return t;
 }
 
 const VelvyBrowserHost::TabRecord* VelvyBrowserHost::GetFocusedTab() const {
@@ -4330,21 +4668,30 @@ const VelvyBrowserHost::TabRecord* VelvyBrowserHost::GetFocusedTab() const {
   if (fp_it != space_focused_pane_.end() && fp_it->second == "right") {
     auto sr_it = space_split_right_tab_id_.find(active_space_id_);
     if (sr_it != space_split_right_tab_id_.end() && !sr_it->second.empty()) {
-      if (const auto* t = FindTabById(sr_it->second); t && !t->is_sleeping) {
+      if (const auto* t = FindTabById(sr_it->second);
+          t && t->space_id == active_space_id_ && !t->is_sleeping &&
+          t->web_contents) {
         return t;
       }
     }
   }
   auto it = space_active_tab_id_.find(active_space_id_);
   if (it == space_active_tab_id_.end() || it->second.empty()) return nullptr;
-  return FindTabById(it->second);
+  const auto* t = FindTabById(it->second);
+  if (!t || t->space_id != active_space_id_ || t->is_sleeping ||
+      !t->web_contents) {
+    return nullptr;
+  }
+  return t;
 }
 
 content::WebContents* VelvyBrowserHost::GetActiveTabWebContents() const {
   auto it = space_active_tab_id_.find(active_space_id_);
   if (it == space_active_tab_id_.end() || it->second.empty()) return nullptr;
   const auto* tab = FindTabById(it->second);
-  if (!tab || tab->is_sleeping) return nullptr;
+  if (!tab || tab->space_id != active_space_id_ || tab->is_sleeping) {
+    return nullptr;
+  }
   return tab->web_contents;
 }
 
@@ -4354,7 +4701,9 @@ content::WebContents* VelvyBrowserHost::GetSplitRightTabWebContents() const {
     return nullptr;
   }
   const auto* tab = FindTabById(it->second);
-  if (!tab || tab->is_sleeping) return nullptr;
+  if (!tab || tab->space_id != active_space_id_ || tab->is_sleeping) {
+    return nullptr;
+  }
   return tab->web_contents;
 }
 
@@ -4366,17 +4715,24 @@ content::WebContents* VelvyBrowserHost::GetFocusedTabWebContents() const {
 
 void VelvyBrowserHost::SyncActiveWebContentsToTabStrip() {
   content::WebContents* wc = GetActiveTabWebContents();
-  if (wc) {
+  content::WebContents* right_wc = GetSplitRightTabWebContents();
+  TabStripModel* tsm = browser_view_->browser()->GetTabStripModel();
+  content::WebContents* prev_tsm_wc =
+      tsm ? tsm->GetActiveWebContents() : nullptr;
+  if (wc && tsm) {
     // Always detach from split_right_web_view_ BEFORE activating in
     // TabStripModel so both WebViews never own the same WebContents!
     if (split_right_web_view_ &&
-        split_right_web_view_->GetWebContents() == wc) {
+        split_right_web_view_->web_contents() == wc) {
       split_right_web_view_->SetWebContents(nullptr);
     }
-    TabStripModel* tsm = browser_view_->browser()->GetTabStripModel();
     int idx = tsm->GetIndexOfWebContents(wc);
     if (idx != TabStripModel::kNoTab && idx != tsm->active_index()) {
       tsm->ActivateTabAt(idx);
+    }
+    if (prev_tsm_wc && prev_tsm_wc != wc && prev_tsm_wc != right_wc &&
+        prev_tsm_wc->GetVisibility() != content::Visibility::HIDDEN) {
+      prev_tsm_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
     }
   }
   LayoutBrowserView();
@@ -4465,16 +4821,6 @@ std::string VelvyBrowserHost::FindClosestAwakeTabId(
   return "";
 }
 
-namespace {
-
-bool IsInternalBrowserScheme(const GURL& url) {
-  return url.SchemeIs("chrome") || url.SchemeIs("chrome-extension") ||
-         url.SchemeIs("devtools") || url.SchemeIs("chrome-untrusted") ||
-         url.SchemeIs("view-source");
-}
-
-}  // namespace
-
 content::StoragePartitionConfig
 VelvyBrowserHost::GetStoragePartitionConfigForSpace(
     const std::string& space_id) const {
@@ -4498,17 +4844,35 @@ content::WebContents* VelvyBrowserHost::AddTabInSpace(
   Profile* profile = browser_view_->GetProfile();
   if (!profile) return nullptr;
 
-  if (is_private_window_ || space_id.empty() || space_id == "space-work" ||
-      IsInternalBrowserScheme(url)) {
-    return chrome::AddAndReturnTabAt(browser_view_->browser(), url, -1,
-                                     activate);
+  const std::string resolved_space =
+      space_id.empty() ? active_space_id_ : space_id;
+  if (is_private_window_ || IsInternalBrowserScheme(url)) {
+    const std::string prev_pending = pending_space_tab_id_;
+    pending_space_tab_id_ = resolved_space;
+    content::WebContents* wc =
+        chrome::AddAndReturnTabAt(browser_view_->browser(), url, -1, activate);
+    pending_space_tab_id_ = prev_pending;
+    return wc;
   }
 
-  const content::StoragePartitionConfig sp_cfg =
-      GetStoragePartitionConfigForSpace(space_id);
-  scoped_refptr<content::SiteInstance> site_instance =
-      content::SiteInstance::CreateForFixedStoragePartition(profile, url,
-                                                            sp_cfg);
+  // Always explicitly construct the WebContents with the target Space's exact
+  // StoragePartition (default for "space-work", fixed "velvy-space" partition
+  // for every other Space) and pin `pending_space_tab_id_`. This guarantees
+  // Work tabs can NEVER accidentally inherit an isolated Space partition via
+  // `active_space_id_`, `spaceRoutingRules`, or TabStripModel's active tab
+  // fallback (e.g. closing Work's last tab while Personal is open, or moving a
+  // tab from Personal -> Work while viewing Personal).
+  const bool use_default_partition =
+      resolved_space.empty() || resolved_space == "space-work";
+  scoped_refptr<content::SiteInstance> site_instance;
+  if (use_default_partition) {
+    site_instance = content::SiteInstance::CreateForURL(profile, url);
+  } else {
+    const content::StoragePartitionConfig sp_cfg =
+        GetStoragePartitionConfigForSpace(resolved_space);
+    site_instance = content::SiteInstance::CreateForFixedStoragePartition(
+        profile, url, sp_cfg);
+  }
   content::WebContents::CreateParams create_params(profile, site_instance);
   if (!activate) {
     create_params.initially_hidden = true;
@@ -4517,7 +4881,8 @@ content::WebContents* VelvyBrowserHost::AddTabInSpace(
       content::WebContents::Create(create_params);
   content::WebContents* raw_wc = new_contents.get();
 
-  pending_space_tab_id_ = space_id;
+  const std::string prev_pending = pending_space_tab_id_;
+  pending_space_tab_id_ = use_default_partition ? "space-work" : resolved_space;
   NavigateParams params(browser_view_->browser(), std::move(new_contents));
   params.url = url;
   params.disposition =
@@ -4527,7 +4892,7 @@ content::WebContents* VelvyBrowserHost::AddTabInSpace(
   params.web_app_navigation_data.emplace();
   params.web_app_navigation_data->SetNavigationCapturingForceOff(true);
   Navigate(&params);
-  pending_space_tab_id_.clear();
+  pending_space_tab_id_ = prev_pending;
 
   // Navigate() assumes pre-supplied contents_to_insert was already navigated,
   // so kick off the initial URL load right after TabHelpers have attached.
@@ -4548,7 +4913,8 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     bool app_mode,
     bool keep_alive,
     bool activate,
-    const std::string& space_id_override) {
+    const std::string& space_id_override,
+    const std::string& custom_title) {
   const std::string url = ResolveUrlOrSearch(raw_url);
   if (url.empty()) return "";
 
@@ -4562,19 +4928,29 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     std::string routed_space = MatchSpaceRoutingRule(url);
     if (!routed_space.empty()) {
       target_space_id = routed_space;
-      if (activate && routed_space != active_space_id_) {
-        if (glance_active_) CloseGlance();
-        if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-        active_space_id_ = routed_space;
-        auto* store = VelvyConfigStore::GetInstance();
-        store->mutable_config().Set("activeSpaceId", active_space_id_);
-        store->Save();
-      }
     }
   }
 
+  content::WebContents* old_right_wc = nullptr;
+  if (activate && !is_private_window_ && !target_space_id.empty() &&
+      target_space_id != active_space_id_) {
+    CleanupTransientUiForSpaceChange(&old_right_wc);
+    active_space_id_ = target_space_id;
+    auto* store = VelvyConfigStore::GetInstance();
+    store->mutable_config().Set("activeSpaceId", active_space_id_);
+    store->Save();
+  }
+
   content::WebContents* wc = AddTabInSpace(GURL(url), target_space_id, activate);
-  if (!wc) return "";
+  if (!wc) {
+    if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+        old_right_wc != GetActiveTabWebContents() &&
+        old_right_wc != GetSplitRightTabWebContents() &&
+        old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+      old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+    }
+    return "";
+  }
 
   TabRecord* rec = FindTabByWebContents(wc);
   if (!rec) {
@@ -4591,21 +4967,20 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
   rec->pinned_id = pinned_id;
   if (kind == "pinned") rec->pinned_url = url;
   rec->url = url;
-  rec->title = title.empty() ? url : title;
+  const std::string trimmed_custom = std::string(
+      base::TrimWhitespaceASCII(custom_title, base::TRIM_ALL));
+  if (!trimmed_custom.empty()) {
+    rec->custom_title = trimmed_custom;
+  }
+  rec->title = !title.empty()
+                   ? title
+                   : (!trimmed_custom.empty() ? trimmed_custom : url);
   rec->app_mode = app_mode || MatchesAppModePattern(url);
   rec->keep_alive = keep_alive;
   rec->is_sleeping = false;
   rec->last_activated_at = base::TimeTicks::Now();
 
   if (activate) {
-    if (!is_private_window_ && target_space_id != active_space_id_) {
-      if (glance_active_) CloseGlance();
-      if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-      active_space_id_ = target_space_id;
-      auto* store = VelvyConfigStore::GetInstance();
-      store->mutable_config().Set("activeSpaceId", active_space_id_);
-      store->Save();
-    }
     ParkActiveSplitPairIfNeeded(target_space_id, rec->id);
     if (space_split_right_tab_id_[target_space_id] == rec->id) {
       space_split_right_tab_id_[target_space_id].clear();
@@ -4613,6 +4988,12 @@ std::string VelvyBrowserHost::CreateOrNavigateTab(
     space_active_tab_id_[target_space_id] = rec->id;
     space_focused_pane_[target_space_id] = "left";
     SyncActiveWebContentsToTabStrip();
+    if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+        old_right_wc != GetActiveTabWebContents() &&
+        old_right_wc != GetSplitRightTabWebContents() &&
+        old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+      old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+    }
     CleanupPlaceholderTabs();
     if (!overlay_state_.has_value()) {
       FocusTabWebContents(wc);
@@ -4636,13 +5017,19 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
       if (!cur_left.empty() && !cur_right.empty()) {
         if (cur_right == tab_id) {
           space_focused_pane_[sp] = "right";
-          if (tab.web_contents) FocusTabWebContents(tab.web_contents);
+          SyncActiveWebContentsToTabStrip();
+          if (!overlay_state_.has_value() && tab.web_contents) {
+            FocusTabWebContents(tab.web_contents);
+          }
           ScheduleSnapshotBroadcast();
           return;
         }
         if (cur_left == tab_id) {
           space_focused_pane_[sp] = "left";
-          if (tab.web_contents) FocusTabWebContents(tab.web_contents);
+          SyncActiveWebContentsToTabStrip();
+          if (!overlay_state_.has_value() && tab.web_contents) {
+            FocusTabWebContents(tab.web_contents);
+          }
           ScheduleSnapshotBroadcast();
           return;
         }
@@ -4687,7 +5074,7 @@ void VelvyBrowserHost::WakeTab(TabRecord& tab, bool activate) {
     CleanupPlaceholderTabs();
     if (!overlay_state_.has_value()) {
       if (auto* target = FindTabById(tab_id); target && target->web_contents) {
-        target->web_contents->Focus();
+        FocusTabWebContents(target->web_contents);
       }
     }
   } else {
@@ -4704,13 +5091,29 @@ void VelvyBrowserHost::SleepTab(const std::string& tab_id) {
     CloseApiInspector();
   }
   std::string sp = tab->space_id;
+  const bool was_visible_in_active_space =
+      (sp == active_space_id_) &&
+      (space_active_tab_id_[sp] == tab_id ||
+       space_split_right_tab_id_[sp] == tab_id);
   if (space_split_right_tab_id_[sp] == tab_id) {
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+    if (sp == active_space_id_ && split_right_web_view_) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
     space_split_right_tab_id_[sp].clear();
     space_focused_pane_[sp] = "left";
   }
   if (space_active_tab_id_[sp] == tab_id) {
-    space_active_tab_id_[sp] = FindClosestAwakeTabId(sp, tab_id);
+    std::string next_active = !space_split_right_tab_id_[sp].empty()
+                                  ? space_split_right_tab_id_[sp]
+                                  : FindClosestAwakeTabId(sp, tab_id);
+    if (next_active == space_split_right_tab_id_[sp] && !next_active.empty()) {
+      if (sp == active_space_id_ && split_right_web_view_) {
+        split_right_web_view_->SetWebContents(nullptr);
+      }
+      space_split_right_tab_id_[sp].clear();
+      space_focused_pane_[sp] = "left";
+    }
+    space_active_tab_id_[sp] = next_active;
   }
   tab->is_sleeping = true;
   content::WebContents* wc = tab->web_contents;
@@ -4734,20 +5137,21 @@ void VelvyBrowserHost::SleepTab(const std::string& tab_id) {
     }
   }
   SyncActiveWebContentsToTabStrip();
-  if (!overlay_state_.has_value()) {
+  if (was_visible_in_active_space && !overlay_state_.has_value()) {
     if (auto* next_wc = GetFocusedTabWebContents()) {
-      next_wc->Focus();
+      FocusTabWebContents(next_wc);
     } else if (shell_web_view_) {
       shell_web_view_->RequestFocus();
-      if (shell_web_view_->GetWebContents()) {
-        shell_web_view_->GetWebContents()->Focus();
+      if (shell_web_view_->web_contents()) {
+        shell_web_view_->web_contents()->Focus();
       }
     }
   }
   ScheduleSnapshotBroadcast();
 }
 
-void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
+void VelvyBrowserHost::CloseTabById(const std::string& tab_id,
+                                    bool record_closed) {
   auto it = std::find_if(tabs_.begin(), tabs_.end(),
                          [&tab_id](const std::unique_ptr<TabRecord>& t) {
                            return t->id == tab_id;
@@ -4760,16 +5164,22 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
   }
 
   std::string sp = (*it)->space_id;
-  if ((*it)->kind == "today" && !(*it)->url.empty()) {
+  const bool was_visible_in_active_space =
+      (sp == active_space_id_) &&
+      (space_active_tab_id_[sp] == tab_id ||
+       space_split_right_tab_id_[sp] == tab_id);
+  if (record_closed && (*it)->kind == "today" && !(*it)->url.empty()) {
     closed_tabs_.push_back(
-        {sp, (*it)->url, (*it)->title, (*it)->app_mode});
+        {sp, (*it)->url, (*it)->title, (*it)->custom_title, (*it)->app_mode});
     if (closed_tabs_.size() > 30) {
       closed_tabs_.erase(closed_tabs_.begin());
     }
   }
 
   if (space_split_right_tab_id_[sp] == tab_id) {
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+    if (sp == active_space_id_ && split_right_web_view_) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
     space_split_right_tab_id_[sp].clear();
     space_focused_pane_[sp] = "left";
   }
@@ -4781,7 +5191,9 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
                  : FindClosestAwakeTabId(sp, tab_id))
           : space_active_tab_id_[sp];
   if (next_active == space_split_right_tab_id_[sp] && !next_active.empty()) {
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+    if (sp == active_space_id_ && split_right_web_view_) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
     space_split_right_tab_id_[sp].clear();
     space_focused_pane_[sp] = "left";
   }
@@ -4811,13 +5223,13 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
     }
   }
   SyncActiveWebContentsToTabStrip();
-  if (!overlay_state_.has_value()) {
+  if (was_visible_in_active_space && !overlay_state_.has_value()) {
     if (auto* next_wc = GetFocusedTabWebContents()) {
-      next_wc->Focus();
+      FocusTabWebContents(next_wc);
     } else if (shell_web_view_) {
       shell_web_view_->RequestFocus();
-      if (shell_web_view_->GetWebContents()) {
-        shell_web_view_->GetWebContents()->Focus();
+      if (shell_web_view_->web_contents()) {
+        shell_web_view_->web_contents()->Focus();
       }
     }
   }
@@ -4827,17 +5239,25 @@ void VelvyBrowserHost::CloseTabById(const std::string& tab_id) {
 
 void VelvyBrowserHost::MoveTabToSpace(const std::string& tab_id,
                                       const std::string& dest_sp) {
+  if (is_private_window_) return;
   auto* t = FindTabById(tab_id);
   if (!t || dest_sp.empty()) return;
+  if (!FindSpaceDictConst(VelvyConfigStore::GetInstance()->config(), dest_sp)) {
+    return;
+  }
   const std::string old_sp = t->space_id;
   if (dest_sp == old_sp) return;
 
   const bool was_awake = !t->is_sleeping && t->web_contents != nullptr;
   ClearSavedSplitPairIfContains(old_sp, tab_id);
   if (space_split_right_tab_id_[old_sp] == tab_id) {
-    CloseSplitView("right");
+    if (old_sp == active_space_id_ && split_right_web_view_) {
+      split_right_web_view_->SetWebContents(nullptr);
+    }
+    space_split_right_tab_id_[old_sp].clear();
+    space_focused_pane_[old_sp] = "left";
   }
-  if (was_awake && !is_private_window_) {
+  if (was_awake) {
     // Tear down the WebContents bound to old_sp's StoragePartition and
     // re-open cleanly in dest_sp's isolated StoragePartition.
     SleepTab(tab_id);
@@ -4846,7 +5266,12 @@ void VelvyBrowserHost::MoveTabToSpace(const std::string& tab_id,
   }
   if (auto* moved = FindTabById(tab_id)) {
     moved->space_id = dest_sp;
-    if (was_awake && !is_private_window_ && !moved->url.empty()) {
+    moved->kind = "today";
+    moved->favorite_id.clear();
+    moved->pinned_id.clear();
+    moved->pinned_url.clear();
+    moved->keep_alive = false;
+    if (was_awake && !moved->url.empty()) {
       WakeTab(*moved, /*activate=*/false);
     }
   }
@@ -4907,7 +5332,7 @@ void VelvyBrowserHost::ReopenClosedTab(const std::string& space_id) {
       ClosedTabRecord rec = *it;
       closed_tabs_.erase(std::next(it).base());
       CreateOrNavigateTab(rec.url, "today", "", "", rec.title, rec.app_mode,
-                          false, true, rec.space_id);
+                          false, true, rec.space_id, rec.custom_title);
       return;
     }
   }
@@ -5009,19 +5434,24 @@ std::string VelvyBrowserHost::GetOpenInSplitViewMenuLabel(
   return "Open in Split View";
 }
 
-void VelvyBrowserHost::OpenSplitView(const std::string& tab_id_or_url) {
+void VelvyBrowserHost::OpenSplitView(const std::string& tab_id_or_url,
+                                     const std::string& custom_title) {
   if (tab_id_or_url.empty()) return;
   const std::string& sp = active_space_id_;
   std::string target_id;
 
   if (TabRecord* existing = FindTabById(tab_id_or_url)) {
+    if (existing->space_id != sp) {
+      return;
+    }
     if (existing->is_sleeping) {
       WakeTab(*existing, /*activate=*/false);
     }
     target_id = existing->id;
   } else {
-    target_id = CreateOrNavigateTab(tab_id_or_url, "today", "", "", "", false,
-                                    false, /*activate=*/false);
+    target_id = CreateOrNavigateTab(tab_id_or_url, "today", "", "",
+                                    custom_title, false, false,
+                                    /*activate=*/false, sp, custom_title);
   }
   if (target_id.empty()) return;
 
@@ -5058,7 +5488,7 @@ void VelvyBrowserHost::OpenSplitView(const std::string& tab_id_or_url) {
 
   SyncActiveWebContentsToTabStrip();
   if (auto* t = FindTabById(target_id); t && t->web_contents) {
-    t->web_contents->Focus();
+    FocusTabWebContents(t->web_contents);
   }
   SchedulePersistSession();
   ScheduleSnapshotBroadcast();
@@ -5083,11 +5513,11 @@ void VelvyBrowserHost::CloseSplitView(const std::string& pane) {
   SyncActiveWebContentsToTabStrip();
   if (!overlay_state_.has_value()) {
     if (auto* next_wc = GetFocusedTabWebContents()) {
-      next_wc->Focus();
+      FocusTabWebContents(next_wc);
     } else if (shell_web_view_) {
       shell_web_view_->RequestFocus();
-      if (shell_web_view_->GetWebContents()) {
-        shell_web_view_->GetWebContents()->Focus();
+      if (shell_web_view_->web_contents()) {
+        shell_web_view_->web_contents()->Focus();
       }
     }
   }
@@ -5109,11 +5539,11 @@ void VelvyBrowserHost::SwapSplitPanes() {
   SyncActiveWebContentsToTabStrip();
   if (!overlay_state_.has_value()) {
     if (auto* next_wc = GetFocusedTabWebContents()) {
-      next_wc->Focus();
+      FocusTabWebContents(next_wc);
     } else if (shell_web_view_) {
       shell_web_view_->RequestFocus();
-      if (shell_web_view_->GetWebContents()) {
-        shell_web_view_->GetWebContents()->Focus();
+      if (shell_web_view_->web_contents()) {
+        shell_web_view_->web_contents()->Focus();
       }
     }
   }
@@ -5125,13 +5555,25 @@ void VelvyBrowserHost::OpenFavoriteItem(const std::string& space_id,
                                         const std::string& fav_id,
                                         bool in_split) {
   auto* store = VelvyConfigStore::GetInstance();
-  if (!is_private_window_ && space_id != active_space_id_) {
-    if (glance_active_) CloseGlance();
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+  content::WebContents* old_right_wc = nullptr;
+  if (!is_private_window_ && !space_id.empty() && space_id != active_space_id_ &&
+      FindSpaceDictConst(store->config(), space_id)) {
+    CleanupTransientUiForSpaceChange(&old_right_wc);
     active_space_id_ = space_id;
     store->mutable_config().Set("activeSpaceId", space_id);
     store->Save();
+    if (in_split) {
+      EnsureValidActiveTabForSpace(active_space_id_);
+    }
   }
+  auto hide_old_right = [&]() {
+    if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+        old_right_wc != GetActiveTabWebContents() &&
+        old_right_wc != GetSplitRightTabWebContents() &&
+        old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+      old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+    }
+  };
   for (auto& t : tabs_) {
     if (t->space_id == active_space_id_ && t->favorite_id == fav_id) {
       if (in_split) {
@@ -5139,6 +5581,7 @@ void VelvyBrowserHost::OpenFavoriteItem(const std::string& space_id,
       } else {
         WakeTab(*t, true);
       }
+      hide_old_right();
       return;
     }
   }
@@ -5152,7 +5595,8 @@ void VelvyBrowserHost::OpenFavoriteItem(const std::string& space_id,
               fd.FindString("url") ? *fd.FindString("url") : "", "favorite",
               fav_id, "", fd.FindString("title") ? *fd.FindString("title") : "",
               fd.FindBool("appMode").value_or(false),
-              fd.FindBool("keepAlive").value_or(true), !in_split);
+              fd.FindBool("keepAlive").value_or(true), !in_split,
+              active_space_id_);
           if (!tid.empty()) {
             if (auto* t = FindTabById(tid)) {
               t->prevent_auto_sleep =
@@ -5167,26 +5611,47 @@ void VelvyBrowserHost::OpenFavoriteItem(const std::string& space_id,
       }
     }
   }
+  hide_old_right();
 }
 
 void VelvyBrowserHost::OpenPinnedItem(const std::string& space_id,
                                       const std::string& pin_id,
                                       bool in_split) {
   auto* store = VelvyConfigStore::GetInstance();
-  if (!is_private_window_ && space_id != active_space_id_) {
-    if (glance_active_) CloseGlance();
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
+  content::WebContents* old_right_wc = nullptr;
+  if (!is_private_window_ && !space_id.empty() && space_id != active_space_id_ &&
+      FindSpaceDictConst(store->config(), space_id)) {
+    CleanupTransientUiForSpaceChange(&old_right_wc);
     active_space_id_ = space_id;
     store->mutable_config().Set("activeSpaceId", space_id);
     store->Save();
+    if (in_split) {
+      EnsureValidActiveTabForSpace(active_space_id_);
+    }
   }
+  auto hide_old_right = [&]() {
+    if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+        old_right_wc != GetActiveTabWebContents() &&
+        old_right_wc != GetSplitRightTabWebContents() &&
+        old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+      old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+    }
+  };
   for (auto& t : tabs_) {
     if (t->space_id == active_space_id_ && t->pinned_id == pin_id) {
+      if (const auto* sp =
+              FindSpaceDictConst(store->config(), active_space_id_)) {
+        if (const auto* pd = FindPinnedTabDictConst(*sp, pin_id, nullptr)) {
+          t->prevent_auto_sleep =
+              pd->FindBool("preventAutoSleep").value_or(false);
+        }
+      }
       if (in_split) {
         OpenSplitView(t->id);
       } else {
         WakeTab(*t, true);
       }
+      hide_old_right();
       return;
     }
   }
@@ -5195,7 +5660,8 @@ void VelvyBrowserHost::OpenPinnedItem(const std::string& space_id,
       std::string tid = CreateOrNavigateTab(
           pd->FindString("url") ? *pd->FindString("url") : "", "pinned", "",
           pin_id, pd->FindString("title") ? *pd->FindString("title") : "",
-          pd->FindBool("appMode").value_or(false), false, !in_split);
+          pd->FindBool("appMode").value_or(false), false, !in_split,
+          active_space_id_);
       if (!tid.empty()) {
         if (auto* t = FindTabById(tid)) {
           if (const std::string* ct = pd->FindString("customTitle")) {
@@ -5210,6 +5676,7 @@ void VelvyBrowserHost::OpenPinnedItem(const std::string& space_id,
       }
     }
   }
+  hide_old_right();
 }
 
 void VelvyBrowserHost::ToggleFavoritePreventAutoSleep(
@@ -5361,9 +5828,11 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                              base::DictValue entry;
                              entry.Set("id", pid);
                              entry.Set("type", "tab");
-                             entry.Set("title", !t->custom_title.empty()
-                                                    ? t->custom_title
-                                                    : t->title);
+                             entry.Set("title",
+                                       !t->title.empty() ? t->title : t->url);
+                             if (!t->custom_title.empty()) {
+                               entry.Set("customTitle", t->custom_title);
+                             }
                              entry.Set("url", t->url);
                              if (!t->favicon.empty()) entry.Set("iconUrl", t->favicon);
                              entry.Set("appMode", t->app_mode);
@@ -5406,13 +5875,17 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                        base::BindOnce(
                            [](base::WeakPtr<VelvyBrowserHost> self,
                               std::string sp_id, std::string title,
-                              std::string url, std::string fav) {
+                              std::string custom_title, std::string url,
+                              std::string fav) {
                              if (!self) return;
                              auto* st = VelvyConfigStore::GetInstance();
                              if (auto* sp = FindSpaceDict(st->mutable_config(), sp_id)) {
                                base::DictValue b;
                                b.Set("id", VelvyConfigStore::GenerateId("bm"));
                                b.Set("title", title);
+                               if (!custom_title.empty()) {
+                                 b.Set("customTitle", custom_title);
+                               }
                                b.Set("url", url);
                                if (!fav.empty()) b.Set("iconUrl", fav);
                                b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
@@ -5423,7 +5896,8 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                                self->ScheduleSnapshotBroadcast();
                              }
                            },
-                           weak, tab->space_id, tab_title, tab_url, tab_fav));
+                           weak, tab->space_id, tab_title, tab->custom_title,
+                           tab_url, tab_fav));
       }
       menu.AddAction("Promote to Favorite",
                      base::BindOnce(
@@ -5544,7 +6018,12 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                                   tab_url));
     add_site_items(tab_url, tab->blocked_popups_count);
     menu.AddSeparator();
-    if (!closed_tabs_.empty()) {
+    const bool has_closed_in_space = std::any_of(
+        closed_tabs_.begin(), closed_tabs_.end(),
+        [&tab](const ClosedTabRecord& rec) {
+          return rec.space_id == tab->space_id;
+        });
+    if (has_closed_in_space) {
       menu.AddAction("Reopen Closed Tab",
                      base::BindOnce(
                          [](base::WeakPtr<VelvyBrowserHost> self, std::string sp) {
@@ -5644,18 +6123,29 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                          },
                          weak, space_id, existing_bm));
     } else {
+      const std::string pinned_custom =
+          (rt && !rt->custom_title.empty()) ? rt->custom_title : entry_custom;
+      const std::string pinned_icon =
+          (rt && !rt->favicon.empty())
+              ? rt->favicon
+              : (pd->FindString("iconUrl") ? *pd->FindString("iconUrl") : "");
       menu.AddAction("Save to Bookmarks",
                      base::BindOnce(
                          [](base::WeakPtr<VelvyBrowserHost> self,
                             std::string sp_id, std::string title,
-                            std::string url) {
+                            std::string custom_title, std::string url,
+                            std::string fav) {
                            if (!self) return;
                            auto* st = VelvyConfigStore::GetInstance();
                            if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
                              base::DictValue b;
                              b.Set("id", VelvyConfigStore::GenerateId("bm"));
                              b.Set("title", title);
+                             if (!custom_title.empty()) {
+                               b.Set("customTitle", custom_title);
+                             }
                              b.Set("url", url);
+                             if (!fav.empty()) b.Set("iconUrl", fav);
                              b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
                              s->FindList("bookmarks")->Insert(
                                  s->FindList("bookmarks")->begin(),
@@ -5665,8 +6155,8 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                            }
                          },
                          weak, space_id,
-                         !entry_custom.empty() ? entry_custom : entry_title,
-                         target_url));
+                         !pinned_custom.empty() ? pinned_custom : entry_title,
+                         pinned_custom, target_url, pinned_icon));
     }
     if (rt && rt->url != entry_url) {
       menu.AddAction("Reset to Pinned URL",
@@ -5932,8 +6422,22 @@ void VelvyBrowserHost::ShowTabContextMenu(const base::DictValue& payload) {
                                return v.is_dict() && v.GetDict().FindString("id") &&
                                       *v.GetDict().FindString("id") == fid;
                              });
+                             for (VelvyBrowserHost* h : GetAllHosts()) {
+                               if (!h || h->is_destroying_) continue;
+                               bool demoted = false;
+                               for (auto& t : h->tabs_) {
+                                 if (t->space_id == sp_id &&
+                                     t->favorite_id == fid) {
+                                   t->kind = "today";
+                                   t->favorite_id.clear();
+                                   t->keep_alive = false;
+                                   demoted = true;
+                                 }
+                               }
+                               if (demoted) h->SchedulePersistSession();
+                             }
                              st->Save();
-                             self->ScheduleSnapshotBroadcast();
+                             BroadcastAllHosts();
                            }
                          }
                        },
@@ -6011,26 +6515,28 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
 
   if (IsBookmarkFolderDict(*node)) {
     const auto* kids = node->FindList("children");
-    std::vector<std::string> leaf_urls;
-    CollectBookmarkLeafUrlsRecursive(kids, &leaf_urls);
+    std::vector<BookmarkLeafOpenInfo> leaves;
+    CollectBookmarkLeavesRecursive(kids, &leaves);
     const int child_node_count = CountBookmarkNodesRecursive(kids);
     const TabRecord* focused = GetFocusedTab();
     const bool has_focused_page =
         focused && !focused->url.empty() && focused->url != "about:blank";
 
-    if (!leaf_urls.empty()) {
+    if (!leaves.empty()) {
       menu.AddAction(
-          "Open All in New Tabs (" + base::NumberToString(leaf_urls.size()) + ")",
+          "Open All in New Tabs (" + base::NumberToString(leaves.size()) + ")",
           base::BindOnce(
               [](base::WeakPtr<VelvyBrowserHost> self,
-                 std::vector<std::string> urls) {
+                 std::vector<BookmarkLeafOpenInfo> items) {
                 if (!self) return;
-                for (size_t i = 0; i < urls.size(); ++i) {
-                  self->CreateOrNavigateTab(urls[i], "today", "", "", "", false,
-                                            false, i + 1 == urls.size());
+                for (size_t i = 0; i < items.size(); ++i) {
+                  self->CreateOrNavigateTab(
+                      items[i].url, "today", "", "", items[i].custom_title,
+                      false, false, i + 1 == items.size(), "",
+                      items[i].custom_title);
                 }
               },
-              weak, std::move(leaf_urls)));
+              weak, std::move(leaves)));
     }
     if (has_focused_page) {
       std::string ft = !focused->custom_title.empty()
@@ -6041,8 +6547,8 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
           "Bookmark Current Page Here",
           base::BindOnce(
               [](base::WeakPtr<VelvyBrowserHost> self, std::string sp_id,
-                 std::string fid, std::string title, std::string url,
-                 std::string fav) {
+                 std::string fid, std::string title, std::string custom_title,
+                 std::string url, std::string fav) {
                 if (!self) return;
                 auto* st = VelvyConfigStore::GetInstance();
                 if (auto* s = FindSpaceDict(st->mutable_config(), sp_id)) {
@@ -6062,11 +6568,19 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                     }
                     if (existing) {
                       existing->Set("title", title);
+                      if (!custom_title.empty()) {
+                        existing->Set("customTitle", custom_title);
+                      } else {
+                        existing->Remove("customTitle");
+                      }
                       if (!fav.empty()) existing->Set("iconUrl", fav);
                     } else {
                       base::DictValue b;
                       b.Set("id", VelvyConfigStore::GenerateId("bm"));
                       b.Set("title", title);
+                      if (!custom_title.empty()) {
+                        b.Set("customTitle", custom_title);
+                      }
                       b.Set("url", url);
                       if (!fav.empty()) b.Set("iconUrl", fav);
                       b.Set("createdAt",
@@ -6079,7 +6593,8 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                   }
                 }
               },
-              weak, space_id, bookmark_id, ft, focused->url, focused->favicon));
+              weak, space_id, bookmark_id, ft, focused->custom_title,
+              focused->url, focused->favicon));
     }
     if (node_depth + 1 < kMaxBookmarkFolderDepth) {
       menu.AddAction(
@@ -6153,17 +6668,20 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
   }
 
   const std::string url = node->FindString("url") ? *node->FindString("url") : "";
+  const std::string custom_title =
+      node->FindString("customTitle") ? *node->FindString("customTitle") : "";
   const std::string host = NormalizeHost(url);
 
   menu.AddAction("Open in New Tab",
                  base::BindOnce(
-                     [](base::WeakPtr<VelvyBrowserHost> self, std::string u) {
+                     [](base::WeakPtr<VelvyBrowserHost> self, std::string u,
+                        std::string ct) {
                        if (self) {
-                         self->CreateOrNavigateTab(u, "today", "", "", "",
-                                                   false, false, true);
+                         self->CreateOrNavigateTab(u, "today", "", "", ct,
+                                                   false, false, true, "", ct);
                        }
                      },
-                     weak, url));
+                     weak, url, custom_title));
   menu.AddAction("Open in Glance",
                  base::BindOnce(
                      [](base::WeakPtr<VelvyBrowserHost> self, std::string u) {
@@ -6172,10 +6690,11 @@ void VelvyBrowserHost::ShowBookmarkContextMenu(const std::string& space_id,
                      weak, url));
   menu.AddAction(GetOpenInSplitViewMenuLabel(space_id, ""),
                  base::BindOnce(
-                     [](base::WeakPtr<VelvyBrowserHost> self, std::string u) {
-                       if (self) self->OpenSplitView(u);
+                     [](base::WeakPtr<VelvyBrowserHost> self, std::string u,
+                        std::string ct) {
+                       if (self) self->OpenSplitView(u, ct);
                      },
-                     weak, url));
+                     weak, url, custom_title));
   menu.AddSeparator();
   menu.AddAction("Edit\xE2\x80\xA6",
                  base::BindOnce(
@@ -6308,21 +6827,39 @@ void VelvyBrowserHost::ShowAdBlockerMenu() {
 
   auto weak = weak_factory_.GetWeakPtr();
   MenuBuilder menu;
+  auto apply_cosmetics_all_hosts = []() {
+    auto* blocker = VelvyAdBlocker::GetInstance();
+    for (VelvyBrowserHost* h : GetAllHosts()) {
+      if (!h || h->is_destroying_) continue;
+      for (const auto& t : h->tabs_) {
+        if (t->web_contents && !t->is_sleeping) {
+          blocker->ApplyCosmetics(t->web_contents,
+                                  t->web_contents->GetLastCommittedURL());
+        }
+      }
+      if (h->glance_contents_) {
+        blocker->ApplyCosmetics(h->glance_contents_.get(),
+                                h->glance_contents_->GetLastCommittedURL());
+      }
+    }
+  };
   if (!enabled) {
     menu.AddHeader("Built-in Ad Blocker: Off (Chrome Extension Mode)");
     menu.AddSeparator();
     menu.AddAction("Turn On Built-in Ad Blocker",
                    base::BindOnce(
-                       [](base::WeakPtr<VelvyBrowserHost> self) {
+                       [](base::WeakPtr<VelvyBrowserHost> self,
+                          base::OnceClosure apply_cosmetics) {
                          if (!self) return;
                          auto* st = VelvyConfigStore::GetInstance();
                          if (auto* d = st->mutable_config().FindDict("adBlocker")) {
                            d->Set("enabled", true);
                            st->Save();
+                           std::move(apply_cosmetics).Run();
                            BroadcastAllHosts();
                          }
                        },
-                       weak));
+                       weak, base::BindOnce(apply_cosmetics_all_hosts)));
   } else {
     std::string status =
         host.empty()
@@ -6336,7 +6873,8 @@ void VelvyBrowserHost::ShowAdBlockerMenu() {
       menu.AddAction(disabled_on_host ? ("Turn On Blocker for " + host)
                                       : ("Turn Off Blocker for " + host),
                      base::BindOnce(
-                         [](base::WeakPtr<VelvyBrowserHost> self, std::string h) {
+                         [](base::WeakPtr<VelvyBrowserHost> self, std::string h,
+                            base::OnceClosure apply_cosmetics) {
                            if (!self) return;
                            auto* st = VelvyConfigStore::GetInstance();
                            if (auto* d = st->mutable_config().FindDict("adBlocker")) {
@@ -6347,24 +6885,27 @@ void VelvyBrowserHost::ShowAdBlockerMenu() {
                                  ListAddUniqueString(*list, h);
                                }
                                st->Save();
+                               std::move(apply_cosmetics).Run();
                                BroadcastAllHosts();
                              }
                            }
                          },
-                         weak, host));
+                         weak, host, base::BindOnce(apply_cosmetics_all_hosts)));
     }
     menu.AddAction("Turn Off Built-in Blocker Globally (Use Chrome Extension)",
                    base::BindOnce(
-                       [](base::WeakPtr<VelvyBrowserHost> self) {
+                       [](base::WeakPtr<VelvyBrowserHost> self,
+                          base::OnceClosure apply_cosmetics) {
                          if (!self) return;
                          auto* st = VelvyConfigStore::GetInstance();
                          if (auto* d = st->mutable_config().FindDict("adBlocker")) {
                            d->Set("enabled", false);
                            st->Save();
+                           std::move(apply_cosmetics).Run();
                            BroadcastAllHosts();
                          }
                        },
-                       weak));
+                       weak, base::BindOnce(apply_cosmetics_all_hosts)));
   }
   menu.AddSeparator();
   menu.AddAction("Ad Blocker Settings\xE2\x80\xA6",
@@ -6470,7 +7011,10 @@ void VelvyBrowserHost::StartTouchIdUnlock(VelvyWebUIHandler* handler,
   const bool use_mock =
       base::CommandLine::ForCurrentProcess()->HasSwitch("use-mock-keychain");
 
-  if (!use_mock && IsTouchIdAvailable(/*force_refresh=*/true)) {
+  if (!use_mock) {
+    // Always authenticate with macOS LocalAuthentication (Touch ID + macOS
+    // login password fallback via LAPolicyDeviceOwnerAuthentication). Never
+    // silently unlock when Touch ID hardware is absent or lid is closed.
     PromptTouchId(
         "unlock your saved passwords",
         base::BindOnce(&VelvyBrowserHost::OnTouchIdUnlockFinished,
@@ -6478,7 +7022,7 @@ void VelvyBrowserHost::StartTouchIdUnlock(VelvyWebUIHandler* handler,
     return;
   }
 
-  // No Touch ID hardware (or isolated --use-mock-keychain test): unlock via Keychain directly.
+  // Isolated --use-mock-keychain test run only.
   OnTouchIdUnlockFinished(handler, call_id, gen, /*ok=*/true,
                           /*cancelled=*/false, "");
 }
@@ -6528,7 +7072,10 @@ bool VelvyBrowserHost::AutofillPasswordOnActivePage(
       glance_active_ ? glance_contents_.get() : GetFocusedTabWebContents();
   if (!wc || !wc->GetPrimaryMainFrame()) return false;
 
-  const std::string current_url = wc->GetVisibleURL().spec();
+  content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
+  if (!rfh || rfh->GetLastCommittedOrigin().opaque()) return false;
+
+  const std::string current_url = rfh->GetLastCommittedURL().spec();
   if (!VelvyPasswordStore::IsCredentialCompatibleWithPage(*entry, current_url)) {
     return false;
   }
@@ -6599,8 +7146,8 @@ void VelvyBrowserHost::OpenTabSwitcher(bool reverse) {
         overlay_state_->Set("stepDelta", delta);
         if (overlay_web_view_ && !IsOverlayFocused()) {
           overlay_web_view_->RequestFocus();
-          if (overlay_web_view_->GetWebContents()) {
-            overlay_web_view_->GetWebContents()->Focus();
+          if (overlay_web_view_->web_contents()) {
+            overlay_web_view_->web_contents()->Focus();
           }
         }
         BroadcastSnapshotNow();
@@ -6759,7 +7306,7 @@ void VelvyBrowserHost::CommitTabSwitcher(std::optional<int> explicit_index,
   }
   LayoutBrowserView();
   if (auto* wc = GetFocusedTabWebContents()) {
-    wc->Focus();
+    FocusTabWebContents(wc);
   }
   ScheduleSnapshotBroadcast();
 }
@@ -6767,6 +7314,10 @@ void VelvyBrowserHost::CommitTabSwitcher(std::optional<int> explicit_index,
 void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
   const std::string url = ResolveUrlOrSearch(raw_url);
   if (url.empty()) return;
+  const GURL gurl(url);
+  if (!gurl.is_valid() || IsInternalBrowserScheme(gurl)) {
+    return;
+  }
   if (sidebar_peeking_ || sidebar_peek_closing_) {
     sidebar_peeking_ = false;
     sidebar_peek_closing_ = false;
@@ -6775,10 +7326,9 @@ void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
   }
   CloseGlance();
   Profile* profile = browser_view_->GetProfile();
-  const GURL gurl(url);
   scoped_refptr<content::SiteInstance> glance_si;
   if (profile && !is_private_window_ && !active_space_id_.empty() &&
-      active_space_id_ != "space-work" && !IsInternalBrowserScheme(gurl)) {
+      active_space_id_ != "space-work") {
     glance_si = content::SiteInstance::CreateForFixedStoragePartition(
         profile, gurl, GetStoragePartitionConfigForSpace(active_space_id_));
   }
@@ -6788,11 +7338,12 @@ void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
       std::make_unique<GlanceWebContentsDelegate>(this, glance_contents_.get());
   glance_contents_->SetDelegate(glance_delegate_.get());
   glance_web_view_->SetWebContents(glance_contents_.get());
+  glance_space_id_ = active_space_id_;
   glance_url_ = url;
   glance_title_ = url;
   glance_loading_ = true;
   glance_active_ = true;
-  content::NavigationController::LoadURLParams load_params{GURL(url)};
+  content::NavigationController::LoadURLParams load_params{gurl};
   load_params.transition_type = ui::PAGE_TRANSITION_LINK;
   glance_contents_->GetController().LoadURLWithParams(load_params);
   LayoutBrowserView();
@@ -6801,6 +7352,9 @@ void VelvyBrowserHost::OpenGlance(const std::string& raw_url) {
 
 void VelvyBrowserHost::CloseGlance() {
   if (!glance_active_ && !glance_contents_) return;
+  if (element_picker_active_ && element_picker_wc_.get() == glance_contents_.get()) {
+    CancelActiveElementPicker();
+  }
   if (api_inspector_ && api_inspector_->is_open() &&
       api_inspector_->inspected_tab_id() == "glance") {
     CloseApiInspector();
@@ -6811,6 +7365,7 @@ void VelvyBrowserHost::CloseGlance() {
   }
   glance_delegate_.reset();
   glance_contents_.reset();
+  glance_space_id_.clear();
   glance_url_.clear();
   glance_title_.clear();
   glance_favicon_.clear();
@@ -6823,7 +7378,7 @@ void VelvyBrowserHost::CloseGlance() {
 
 base::DictValue VelvyBrowserHost::BuildGlanceInfo() const {
   base::DictValue g;
-  g.Set("spaceId", active_space_id_);
+  g.Set("spaceId", !glance_space_id_.empty() ? glance_space_id_ : active_space_id_);
   g.Set("url", glance_url_);
   g.Set("title", glance_title_);
   const std::string safe_glance_fav =
@@ -6970,6 +7525,16 @@ void VelvyBrowserHost::RestoreSessionFromConfig() {
     if (const auto* s = d.FindString("favicon")) rec->favicon = *s;
     rec->app_mode = d.FindBool("appMode").value_or(false);
     rec->keep_alive = d.FindBool("keepAlive").value_or(false);
+    if (rec->kind == "pinned" && !rec->pinned_id.empty()) {
+      if (const auto* sp_dict = FindSpaceDictConst(
+              VelvyConfigStore::GetInstance()->config(), rec->space_id)) {
+        if (const auto* pd =
+                FindPinnedTabDictConst(*sp_dict, rec->pinned_id, nullptr)) {
+          rec->prevent_auto_sleep =
+              pd->FindBool("preventAutoSleep").value_or(false);
+        }
+      }
+    }
     rec->is_sleeping = true;  // Lazy sleep on startup = instant 0-RAM boot!
     tabs_.push_back(std::move(rec));
   }
@@ -7744,16 +8309,33 @@ base::DictValue VelvyBrowserHost::BuildSnapshot() const {
   snap.Set("activeSpaceId", active_space_id_);
   snap.Set("tabs", std::move(tabs_list));
 
+  std::string emitted_active_id;
   auto active_it = space_active_tab_id_.find(active_space_id_);
   if (active_it != space_active_tab_id_.end() && !active_it->second.empty()) {
-    snap.Set("activeTabId", active_it->second);
+    if (const auto* active_tab = FindTabById(active_it->second);
+        active_tab && active_tab->space_id == active_space_id_ &&
+        !active_tab->is_sleeping && active_tab->web_contents) {
+      emitted_active_id = active_tab->id;
+    }
+  }
+  if (!emitted_active_id.empty()) {
+    snap.Set("activeTabId", emitted_active_id);
   } else {
     snap.Set("activeTabId", base::Value());
   }
 
+  std::string emitted_split_id;
   auto split_it = space_split_right_tab_id_.find(active_space_id_);
   if (split_it != space_split_right_tab_id_.end() && !split_it->second.empty()) {
-    snap.Set("splitRightTabId", split_it->second);
+    if (const auto* right_tab = FindTabById(split_it->second);
+        right_tab && right_tab->space_id == active_space_id_ &&
+        !right_tab->is_sleeping && right_tab->web_contents &&
+        right_tab->id != emitted_active_id) {
+      emitted_split_id = right_tab->id;
+    }
+  }
+  if (!emitted_split_id.empty()) {
+    snap.Set("splitRightTabId", emitted_split_id);
   } else {
     snap.Set("splitRightTabId", base::Value());
   }
@@ -7818,7 +8400,12 @@ base::DictValue VelvyBrowserHost::BuildSnapshot() const {
       VelvyUpdater::GetInstance()->tech_stack_checked_at();
   if (!ts_checked.empty()) snap.Set("techStackCheckedAt", ts_checked);
   else snap.Set("techStackCheckedAt", base::Value());
-  snap.Set("canReopenClosedTab", !closed_tabs_.empty());
+  const bool can_reopen_in_space = std::any_of(
+      closed_tabs_.begin(), closed_tabs_.end(),
+      [this](const ClosedTabRecord& rec) {
+        return rec.space_id == active_space_id_;
+      });
+  snap.Set("canReopenClosedTab", can_reopen_in_space);
   snap.Set("isDefaultBrowser", IsDefaultBrowser());
   snap.Set("savedPasswords", vault->GetSummaries());
   snap.Set("passwordVaultAvailable", vault->IsAvailable());
@@ -7877,6 +8464,7 @@ void VelvyBrowserHost::ScheduleSnapshotBroadcast() {
 
 void VelvyBrowserHost::BroadcastSnapshotNow() {
   snapshot_broadcast_scheduled_ = false;
+  if (is_destroying_) return;
   base::DictValue snap = BuildSnapshot();
   for (VelvyWebUIHandler* h : ui_handlers_) {
     h->EmitSnapshot(snap);
@@ -7904,25 +8492,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   // ---- Spaces ----
   if (channel == "velvy:switch-space" && !args.empty() && args[0].is_string()) {
-    if (!is_private_window_) {
-      if (glance_active_) CloseGlance();
-      if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-      active_space_id_ = args[0].GetString();
-      store->mutable_config().Set("activeSpaceId", active_space_id_);
-      store->Save();
-      SyncActiveWebContentsToTabStrip();
-      if (!overlay_state_.has_value()) {
-        if (auto* wc = GetFocusedTabWebContents()) {
-          wc->Focus();
-        } else if (shell_web_view_) {
-          shell_web_view_->RequestFocus();
-          if (shell_web_view_->GetWebContents()) {
-            shell_web_view_->GetWebContents()->Focus();
-          }
-        }
-      }
-      BroadcastSnapshotNow();
-    }
+    SwitchToSpace(args[0].GetString());
     reply_ok();
     return;
   }
@@ -7946,13 +8516,8 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     s.Set("pinnedCollapsed", false);
     s.Set("bookmarks", base::ListValue());
     store->mutable_config().FindList("spaces")->Append(std::move(s));
-    if (glance_active_) CloseGlance();
-    if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-    active_space_id_ = id;
-    store->mutable_config().Set("activeSpaceId", id);
-    store->Save();
-    SyncActiveWebContentsToTabStrip();
-    BroadcastAllHosts();
+    DismissOverlay();
+    SwitchToSpace(id, /*broadcast_all=*/true);
     reply_ok();
     return;
   }
@@ -7967,6 +8532,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
           s->Set("accentColor", *ac);
         }
         store->Save();
+        DismissOverlay();
         BroadcastAllHosts();
       }
     }
@@ -7976,30 +8542,59 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:delete-space" && !args.empty() && args[0].is_string()) {
     const std::string id = args[0].GetString();
+    if (is_private_window_) {
+      reply_ok();
+      return;
+    }
     auto* spaces = store->mutable_config().FindList("spaces");
-    if (spaces && spaces->size() > 1 && id != "space-work") {
-      std::vector<std::string> doomed_tabs;
-      for (const auto& t : tabs_) {
-        if (t->space_id == id) doomed_tabs.push_back(t->id);
-      }
-      for (const auto& tid : doomed_tabs) {
-        CloseTabById(tid);
-      }
-      if (id != "space-work") {
-        ClearStoragePartitionForSpace(id, "all");
-      }
+    if (spaces && spaces->size() > 1 && id != "space-work" &&
+        FindSpaceDictConst(store->config(), id)) {
       spaces->EraseIf([&id](const base::Value& v) {
         return v.is_dict() && v.GetDict().FindString("id") &&
                *v.GetDict().FindString("id") == id;
       });
-      if (active_space_id_ == id && !spaces->empty() && (*spaces)[0].is_dict()) {
-        if (glance_active_) CloseGlance();
-        if (split_right_web_view_) split_right_web_view_->SetWebContents(nullptr);
-        active_space_id_ = *(*spaces)[0].GetDict().FindString("id");
-        store->mutable_config().Set("activeSpaceId", active_space_id_);
+      if (auto* rules = store->mutable_config().FindList("spaceRoutingRules")) {
+        rules->EraseIf([&id](const base::Value& v) {
+          return v.is_dict() && v.GetDict().FindString("spaceId") &&
+                 *v.GetDict().FindString("spaceId") == id;
+        });
       }
+      std::string fallback_id = "space-work";
+      if (!spaces->empty() && (*spaces)[0].is_dict()) {
+        if (const std::string* fid = (*spaces)[0].GetDict().FindString("id")) {
+          fallback_id = *fid;
+        }
+      }
+      std::vector<VelvyBrowserHost*> hosts(GetAllHosts().begin(),
+                                           GetAllHosts().end());
+      for (VelvyBrowserHost* host : hosts) {
+        if (!host || host->is_destroying_ || host->is_private_window_) continue;
+        if (host->glance_active_ && host->glance_space_id_ == id) {
+          host->CloseGlance();
+        }
+        std::vector<std::string> doomed_tabs;
+        for (const auto& t : host->tabs_) {
+          if (t->space_id == id) doomed_tabs.push_back(t->id);
+        }
+        for (const auto& tid : doomed_tabs) {
+          host->CloseTabById(tid, /*record_closed=*/false);
+        }
+        std::erase_if(host->closed_tabs_, [&id](const ClosedTabRecord& rec) {
+          return rec.space_id == id;
+        });
+        host->space_active_tab_id_.erase(id);
+        host->space_split_right_tab_id_.erase(id);
+        host->space_focused_pane_.erase(id);
+        host->space_split_ratio_.erase(id);
+        host->space_saved_split_pair_.erase(id);
+        if (host->active_space_id_ == id) {
+          host->SwitchToSpace(fallback_id, /*broadcast_all=*/false);
+        } else {
+          host->SyncActiveWebContentsToTabStrip();
+        }
+      }
+      ClearStoragePartitionForSpace(id, "all");
       store->Save();
-      SyncActiveWebContentsToTabStrip();
       BroadcastAllHosts();
     }
     reply_ok();
@@ -8025,29 +8620,64 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
           in.FindString("id") && !in.FindString("id")->empty()
               ? *in.FindString("id")
               : VelvyConfigStore::GenerateId("fav");
+      const bool next_app_mode = in.FindBool("appMode").value_or(false);
+      const bool next_keep_alive = in.FindBool("keepAlive").value_or(true);
+      const std::optional<bool> next_prevent_sleep =
+          in.FindBool("preventAutoSleep");
+
       base::DictValue entry;
       entry.Set("id", fav_id);
       entry.Set("title", in.FindString("title") ? *in.FindString("title") : "App");
       entry.Set("url", ResolveUrlOrSearch(in.FindString("url") ? *in.FindString("url") : ""));
       if (const std::string* ci = in.FindString("customIcon")) entry.Set("customIcon", *ci);
-      if (const std::string* iu = in.FindString("iconUrl")) entry.Set("iconUrl", *iu);
-      entry.Set("appMode", in.FindBool("appMode").value_or(false));
-      entry.Set("keepAlive", in.FindBool("keepAlive").value_or(true));
-      if (auto pas = in.FindBool("preventAutoSleep"); pas.has_value()) {
-        entry.Set("preventAutoSleep", *pas);
+      if (const std::string* iu = in.FindString("iconUrl"); iu && !iu->empty()) {
+        entry.Set("iconUrl", *iu);
+      }
+      entry.Set("appMode", next_app_mode);
+      entry.Set("keepAlive", next_keep_alive);
+      if (next_prevent_sleep.has_value()) {
+        entry.Set("preventAutoSleep", *next_prevent_sleep);
       }
 
       bool replaced = false;
       for (auto& item : *favs) {
         if (item.is_dict() && item.GetDict().FindString("id") &&
             *item.GetDict().FindString("id") == fav_id) {
+          // Preserve existing cached iconUrl & preventAutoSleep when editing
+          // without explicitly replacing them.
+          if (!entry.FindString("iconUrl")) {
+            if (const std::string* prev_iu = item.GetDict().FindString("iconUrl");
+                prev_iu && !prev_iu->empty()) {
+              entry.Set("iconUrl", *prev_iu);
+            }
+          }
+          if (!next_prevent_sleep.has_value()) {
+            if (auto prev_pas = item.GetDict().FindBool("preventAutoSleep");
+                prev_pas.has_value()) {
+              entry.Set("preventAutoSleep", *prev_pas);
+            }
+          }
           item = base::Value(std::move(entry));
           replaced = true;
           break;
         }
       }
       if (!replaced) favs->Append(std::move(entry));
+      // Propagate updated flags to live matching Favorite tabs across windows.
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        if (!h || h->is_destroying_) continue;
+        for (auto& t : h->tabs_) {
+          if (t->space_id == sp_id && t->favorite_id == fav_id) {
+            t->app_mode = next_app_mode;
+            t->keep_alive = next_keep_alive;
+            if (next_prevent_sleep.has_value()) {
+              t->prevent_auto_sleep = *next_prevent_sleep;
+            }
+          }
+        }
+      }
       store->Save();
+      DismissOverlay();
       BroadcastAllHosts();
     }
     reply_ok();
@@ -8056,13 +8686,27 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:delete-favorite" && args.size() >= 2 &&
       args[0].is_string() && args[1].is_string()) {
-    if (auto* sp = FindSpaceDict(store->mutable_config(), args[0].GetString())) {
+    const std::string sp_id = args[0].GetString();
+    if (auto* sp = FindSpaceDict(store->mutable_config(), sp_id)) {
       if (auto* favs = sp->FindList("favorites")) {
         const std::string fav_id = args[1].GetString();
         favs->EraseIf([&fav_id](const base::Value& v) {
           return v.is_dict() && v.GetDict().FindString("id") &&
                  *v.GetDict().FindString("id") == fav_id;
         });
+        for (VelvyBrowserHost* h : GetAllHosts()) {
+          if (!h || h->is_destroying_) continue;
+          bool demoted = false;
+          for (auto& t : h->tabs_) {
+            if (t->space_id == sp_id && t->favorite_id == fav_id) {
+              t->kind = "today";
+              t->favorite_id.clear();
+              t->keep_alive = false;
+              demoted = true;
+            }
+          }
+          if (demoted) h->SchedulePersistSession();
+        }
         store->Save();
         BroadcastAllHosts();
       }
@@ -8128,7 +8772,10 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         base::DictValue entry;
         entry.Set("id", pin_id);
         entry.Set("type", "tab");
-        entry.Set("title", !t->custom_title.empty() ? t->custom_title : t->title);
+        entry.Set("title", !t->title.empty() ? t->title : t->url);
+        if (!t->custom_title.empty()) {
+          entry.Set("customTitle", t->custom_title);
+        }
         entry.Set("url", t->url);
         if (!t->favicon.empty()) entry.Set("iconUrl", t->favicon);
         entry.Set("appMode", t->app_mode);
@@ -8229,8 +8876,26 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       args[0].is_string() && args[1].is_string()) {
     const std::string sp_id = args[0].GetString();
     const std::string pid = args[1].GetString();
+    std::set<std::string> doomed_pids;
+    doomed_pids.insert(pid);
     if (auto* sp = FindSpaceDict(store->mutable_config(), sp_id)) {
       if (auto* pinned = sp->FindList("pinned")) {
+        // If deleting a Pinned Folder, collect every child pinned ID first so
+        // open child tabs across all windows demote cleanly to Today.
+        for (const auto& item : *pinned) {
+          if (item.is_dict() && item.GetDict().FindString("id") &&
+              *item.GetDict().FindString("id") == pid) {
+            if (const auto* kids = item.GetDict().FindList("children")) {
+              for (const auto& kid : *kids) {
+                if (kid.is_dict()) {
+                  if (const std::string* cid = kid.GetDict().FindString("id")) {
+                    doomed_pids.insert(*cid);
+                  }
+                }
+              }
+            }
+          }
+        }
         pinned->EraseIf([&pid](const base::Value& v) {
           return v.is_dict() && v.GetDict().FindString("id") &&
                  *v.GetDict().FindString("id") == pid;
@@ -8246,12 +8911,18 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         store->Save();
       }
     }
-    for (auto& t : tabs_) {
-      if (t->space_id == sp_id && t->pinned_id == pid) {
-        t->kind = "today";
-        t->pinned_id.clear();
-        t->pinned_url.clear();
+    for (VelvyBrowserHost* h : GetAllHosts()) {
+      if (!h || h->is_destroying_) continue;
+      bool demoted = false;
+      for (auto& t : h->tabs_) {
+        if (t->space_id == sp_id && doomed_pids.count(t->pinned_id)) {
+          t->kind = "today";
+          t->pinned_id.clear();
+          t->pinned_url.clear();
+          demoted = true;
+        }
       }
+      if (demoted) h->SchedulePersistSession();
     }
     BroadcastAllHosts();
     reply_ok();
@@ -8322,6 +8993,11 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
             (in.FindString("title") && !in.FindString("title")->empty())
                 ? *in.FindString("title")
                 : url;
+        const std::string custom_title =
+            in.FindString("customTitle")
+                ? std::string(base::TrimWhitespaceASCII(
+                      *in.FindString("customTitle"), base::TRIM_ALL))
+                : "";
         const std::string icon_url =
             in.FindString("iconUrl") ? *in.FindString("iconUrl") : "";
         const std::string parent_id =
@@ -8345,11 +9021,19 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
               }
               if (existing) {
                 existing->Set("title", title);
+                if (!custom_title.empty()) {
+                  existing->Set("customTitle", custom_title);
+                } else {
+                  existing->Remove("customTitle");
+                }
                 if (!icon_url.empty()) existing->Set("iconUrl", icon_url);
               } else {
                 base::DictValue b;
                 b.Set("id", VelvyConfigStore::GenerateId("bm"));
                 b.Set("title", title);
+                if (!custom_title.empty()) {
+                  b.Set("customTitle", custom_title);
+                }
                 b.Set("url", url);
                 if (!icon_url.empty()) b.Set("iconUrl", icon_url);
                 b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
@@ -8361,11 +9045,19 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
           if (!handled) {
             if (auto* existing = FindBookmarkDictByUrlRecursive(bms, url)) {
               existing->Set("title", title);
+              if (!custom_title.empty()) {
+                existing->Set("customTitle", custom_title);
+              } else {
+                existing->Remove("customTitle");
+              }
               if (!icon_url.empty()) existing->Set("iconUrl", icon_url);
             } else {
               base::DictValue b;
               b.Set("id", VelvyConfigStore::GenerateId("bm"));
               b.Set("title", title);
+              if (!custom_title.empty()) {
+                b.Set("customTitle", custom_title);
+              }
               b.Set("url", url);
               if (!icon_url.empty()) b.Set("iconUrl", icon_url);
               b.Set("createdAt", VelvyConfigStore::CurrentIsoTimestamp());
@@ -8390,11 +9082,28 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         std::string cur_parent;
         if (auto* node = FindBookmarkNodeById(bms, bid, &cur_parent);
             node && IsBookmarkLeafDict(*node)) {
-          if (const auto* t = patch.FindString("title")) {
-            node->Set("title", *t);
-          }
+          std::string resolved_url =
+              node->FindString("url") ? *node->FindString("url") : "";
           if (const auto* u = patch.FindString("url")) {
-            node->Set("url", ResolveUrlOrSearch(*u));
+            std::string next_url = ResolveUrlOrSearch(*u);
+            if (!next_url.empty() && next_url != "about:blank") {
+              resolved_url = next_url;
+              node->Set("url", resolved_url);
+            }
+          }
+          if (const auto* t = patch.FindString("title")) {
+            const std::string trimmed = std::string(
+                base::TrimWhitespaceASCII(*t, base::TRIM_ALL));
+            const std::string prev_title =
+                node->FindString("title") ? *node->FindString("title") : "";
+            if (!trimmed.empty()) {
+              node->Set("title", trimmed);
+              if (trimmed == resolved_url) {
+                node->Remove("customTitle");
+              } else if (trimmed != prev_title) {
+                node->Set("customTitle", trimmed);
+              }
+            }
           }
           if (const base::Value* pval = patch.Find("parentId")) {
             std::string next_parent =
@@ -8422,6 +9131,9 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         if (auto* node = FindBookmarkNodeById(sp->FindList("bookmarks"),
                                               args[1].GetString())) {
           node->Set("title", cleaned);
+          if (IsBookmarkLeafDict(*node)) {
+            node->Set("customTitle", cleaned);
+          }
           store->Save();
           BroadcastAllHosts();
         }
@@ -8808,6 +9520,10 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     int skipped = 0;
     std::string err;
     bool ok = vault->ImportCsv(base::FilePath(path_str), &count, &skipped, &err);
+    if (ok && count > 0) {
+      RefreshInlinePasswordHelpers();
+      BroadcastAllHosts();
+    }
     res.Set("ok", ok);
     res.Set("count", count);
     res.Set("skipped", skipped);
@@ -8857,7 +9573,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     const std::string pane = args[0].GetString() == "right" ? "right" : "left";
     space_focused_pane_[active_space_id_] = pane;
     if (auto* wc = GetFocusedTabWebContents()) {
-      wc->Focus();
+      FocusTabWebContents(wc);
     }
     ScheduleSnapshotBroadcast();
     reply_ok();
@@ -8870,10 +9586,15 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     const std::string target = (args.size() >= 2 && args[1].is_string())
                                    ? args[1].GetString()
                                    : "new-tab";
+    const std::string custom_title =
+        (args.size() >= 3 && args[2].is_string())
+            ? std::string(base::TrimWhitespaceASCII(args[2].GetString(),
+                                                    base::TRIM_ALL))
+            : "";
     const std::string resolved = ResolveUrlOrSearch(raw);
     if (!resolved.empty()) {
       if (target == "split-right") {
-        OpenSplitView(resolved);
+        OpenSplitView(resolved, custom_title);
       } else if (target == "current-tab") {
         if (auto* wc = GetFocusedTabWebContents()) {
           const GURL dest_gurl(resolved);
@@ -8888,28 +9609,40 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
                       ->GetSecurityPrincipal()
                       .GetStoragePartitionConfig() == expected_sp;
           if (partition_matches) {
+            if (!custom_title.empty()) {
+              if (auto* cur_t = FindTabByWebContents(wc)) {
+                cur_t->custom_title = custom_title;
+                SchedulePersistSession();
+                ScheduleSnapshotBroadcast();
+              }
+            }
             content::NavigationController::LoadURLParams params{dest_gurl};
             params.transition_type = ui::PAGE_TRANSITION_TYPED;
             wc->GetController().LoadURLWithParams(params);
           } else {
             // Never load chrome:// inside a fixed Space partition or load a
             // web URL on the default partition inside an isolated Space.
-            const bool old_was_internal =
-                IsInternalBrowserScheme(wc->GetVisibleURL());
-            std::string old_tab_id;
-            if (auto* old_t = FindTabByWebContents(wc)) old_tab_id = old_t->id;
-            CreateOrNavigateTab(resolved, "today", "", "", "", false, false,
-                                true);
-            if (old_was_internal && !old_tab_id.empty()) {
-              CloseTabById(old_tab_id);
+            // Re-home the tab in place so Split View, Pinned/Favorite identity,
+            // and Space isolation are preserved cleanly.
+            if (auto* old_t = FindTabByWebContents(wc)) {
+              if (!custom_title.empty()) {
+                old_t->custom_title = custom_title;
+              }
+              RehomeTabToSpacePartition(old_t->id, resolved);
+            } else {
+              CreateOrNavigateTab(resolved, "today", "", "", custom_title,
+                                  false, false, true, active_space_id_,
+                                  custom_title);
             }
           }
         } else {
-          CreateOrNavigateTab(resolved, "today", "", "", "", false, false, true);
+          CreateOrNavigateTab(resolved, "today", "", "", custom_title, false,
+                              false, true, "", custom_title);
         }
       } else {
         const bool activate = (target != "background-tab");
-        CreateOrNavigateTab(resolved, "today", "", "", "", false, false, activate);
+        CreateOrNavigateTab(resolved, "today", "", "", custom_title, false,
+                            false, activate, "", custom_title);
       }
     }
     DismissOverlay();
@@ -8919,7 +9652,21 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
 
   if (channel == "velvy:activate-tab" && !args.empty() && args[0].is_string()) {
     if (auto* t = FindTabById(args[0].GetString())) {
+      content::WebContents* old_right_wc = nullptr;
+      if (!is_private_window_ && !t->space_id.empty() &&
+          t->space_id != active_space_id_) {
+        CleanupTransientUiForSpaceChange(&old_right_wc);
+        active_space_id_ = t->space_id;
+        store->mutable_config().Set("activeSpaceId", active_space_id_);
+        store->Save();
+      }
       WakeTab(*t, true);
+      if (old_right_wc && !old_right_wc->IsBeingDestroyed() &&
+          old_right_wc != GetActiveTabWebContents() &&
+          old_right_wc != GetSplitRightTabWebContents() &&
+          old_right_wc->GetVisibility() != content::Visibility::HIDDEN) {
+        old_right_wc->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+      }
     }
     reply_ok();
     return;
@@ -9292,12 +10039,16 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   if (channel == "velvy:expand-glance") {
     bool in_split = (!args.empty() && args[0].is_bool() && args[0].GetBool());
     std::string url = glance_url_;
+    std::string sp = !glance_space_id_.empty() ? glance_space_id_ : active_space_id_;
     CloseGlance();
     if (!url.empty()) {
       if (in_split) {
+        if (!is_private_window_ && !sp.empty() && sp != active_space_id_) {
+          SwitchToSpace(sp, /*broadcast_all=*/false);
+        }
         OpenSplitView(url);
       } else {
-        CreateOrNavigateTab(url, "today", "", "", "", false, false, true);
+        CreateOrNavigateTab(url, "today", "", "", "", false, false, true, sp);
       }
     }
     reply_ok();
@@ -9368,7 +10119,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
           bool find_next =
               (args.size() >= 3 && args[2].is_bool()) ? args[2].GetBool() : false;
           finder->StartFinding(base::UTF8ToUTF16(query), forward, false,
-                               /*find_match=*/true, false);
+                               /*find_match=*/true, /*scroll_to_match=*/true);
           (void)find_next;
         }
       }
@@ -9377,7 +10128,9 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     return;
   }
   if (channel == "velvy:stop-find") {
-    if (auto* wc = GetFocusedTabWebContents()) {
+    if (observed_find_helper_) {
+      observed_find_helper_->StopFinding(find_in_page::SelectionAction::kClear);
+    } else if (auto* wc = GetFocusedTabWebContents()) {
       if (auto* finder = find_in_page::FindTabHelper::FromWebContents(wc)) {
         finder->StopFinding(find_in_page::SelectionAction::kClear);
       }
@@ -9409,9 +10162,15 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     return;
   }
   if (channel == "velvy:clear-history" && !args.empty() && args[0].is_string()) {
-    store->ClearHistory(args[0].GetString());
+    const std::string range = args[0].GetString();
+    const int removed = store->ClearHistory(range);
+    if (range == "all") {
+      store->mutable_config().Set("recentUrls", base::ListValue());
+      store->Save();
+      BroadcastAllHosts();
+    }
     base::DictValue res;
-    res.Set("removed", 0);
+    res.Set("removed", removed);
     reply_ok(base::Value(std::move(res)));
     return;
   }
@@ -9522,6 +10281,33 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
   if (channel == "velvy:show-extension-menu" && !args.empty() &&
       args[0].is_string()) {
     ShowExtensionContextMenu(args[0].GetString());
+    reply_ok();
+    return;
+  }
+  if (channel == "velvy:update-extensions") {
+    Profile* profile = browser_view_->GetProfile()
+                           ? browser_view_->GetProfile()->GetOriginalProfile()
+                           : nullptr;
+    if (profile && !profile->ShutdownStarted()) {
+      if (auto* updater = extensions::ExtensionUpdater::Get(profile);
+          updater && updater->enabled()) {
+        extensions::ExtensionUpdater::CheckParams params;
+        params.install_immediately = true;
+        params.fetch_priority = extensions::DownloadFetchPriority::kForeground;
+        params.callback = base::BindOnce(
+            [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
+               int cid) {
+              if (!self) return;
+              BroadcastAllHosts();
+              if (self->ui_handlers_.count(h)) {
+                h->ResolveCall(cid, true, base::Value());
+              }
+            },
+            weak_factory_.GetWeakPtr(), handler, call_id);
+        updater->CheckNow(std::move(params));
+        return;
+      }
+    }
     reply_ok();
     return;
   }
@@ -9930,9 +10716,8 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     res.Set("ok", true);
     auto it = pending_password_saves_.find(req_id);
     if (it != pending_password_saves_.end()) {
-      auto pending = std::move(it->second);
-      pending_password_saves_.erase(it);
       if (action == "save") {
+        const PendingPasswordSave& pending = it->second;
         std::string user = payload.FindString("username")
                                ? *payload.FindString("username")
                                : pending.username;
@@ -9944,13 +10729,24 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
         std::string err;
         bool ok = vault->Upsert(in, &err);
         res.Set("ok", ok);
-        if (!ok) res.Set("error", err);
-        if (ok) RefreshInlinePasswordHelpers();
-      } else if (action == "never" && !is_private_window_) {
-        if (auto* ignored =
-                store->mutable_config().FindList("ignoredPasswordHosts")) {
-          ListAddUniqueString(*ignored, pending.host);
-          store->Save();
+        if (!ok) {
+          // Keep the pending password entry and modal open so the user can
+          // unlock the vault or fix the error without losing the credential.
+          res.Set("error", err);
+          reply_ok(base::Value(std::move(res)));
+          return;
+        }
+        pending_password_saves_.erase(it);
+        RefreshInlinePasswordHelpers();
+      } else {
+        PendingPasswordSave pending = std::move(it->second);
+        pending_password_saves_.erase(it);
+        if (action == "never" && !is_private_window_) {
+          if (auto* ignored =
+                  store->mutable_config().FindList("ignoredPasswordHosts")) {
+            ListAddUniqueString(*ignored, pending.host);
+            store->Save();
+          }
         }
       }
       DismissOverlay();
@@ -10033,8 +10829,16 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     bool peek_changed = false;
     bool scrollbars_changed = false;
     bool dns_changed = false;
+    bool ad_blocker_changed = false;
     for (auto [k, v] : patch) {
-      cfg.Set(k, v.Clone());
+      if ((k == "secureDns" || k == "adBlocker") && v.is_dict()) {
+        base::DictValue* target_dict = cfg.EnsureDict(k);
+        for (auto [sub_k, sub_v] : v.GetDict()) {
+          target_dict->Set(sub_k, sub_v.Clone());
+        }
+      } else {
+        cfg.Set(k, v.Clone());
+      }
       if (k == "theme") theme_changed = true;
       if (k == "windowBezel" || k == "windowBezelWidth" ||
           k == "sidebarWidth" || k == "sidebarCollapsed") {
@@ -10045,25 +10849,46 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
       }
       if (k == "showScrollbars") scrollbars_changed = true;
       if (k == "secureDns") dns_changed = true;
+      if (k == "adBlocker") ad_blocker_changed = true;
       if (k == "appIcon" && v.is_string()) {
         ApplyAppIcon(v.GetString(), GetBundleResourcesDir());
       }
     }
     store->Save();
-    if (theme_changed) ApplyThemeAndWindowAppearance();
+    if (theme_changed) {
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        if (h && !h->is_destroying_) h->ApplyThemeAndWindowAppearance();
+      }
+    }
     if (peek_changed) {
       for (VelvyBrowserHost* h : GetAllHosts()) {
-        h->SyncHoverPeekWatcher();
+        if (h && !h->is_destroying_) h->SyncHoverPeekWatcher();
       }
     }
     if (bezel_changed) {
       for (VelvyBrowserHost* h : GetAllHosts()) {
-        h->LayoutBrowserView();
+        if (h && !h->is_destroying_) h->LayoutBrowserView();
       }
     }
     if (scrollbars_changed) {
       for (VelvyBrowserHost* h : GetAllHosts()) {
-        h->ApplyScrollbarsToAllTabs();
+        if (h && !h->is_destroying_) h->ApplyScrollbarsToAllTabs();
+      }
+    }
+    if (ad_blocker_changed) {
+      auto* blocker = VelvyAdBlocker::GetInstance();
+      for (VelvyBrowserHost* h : GetAllHosts()) {
+        if (!h || h->is_destroying_) continue;
+        for (const auto& t : h->tabs_) {
+          if (t->web_contents && !t->is_sleeping) {
+            blocker->ApplyCosmetics(t->web_contents,
+                                    t->web_contents->GetLastCommittedURL());
+          }
+        }
+        if (h->glance_contents_) {
+          blocker->ApplyCosmetics(h->glance_contents_.get(),
+                                  h->glance_contents_->GetLastCommittedURL());
+        }
       }
     }
     if (dns_changed) secure_dns_error_ = store->ApplySecureDnsToLocalState();
@@ -10274,7 +11099,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     const bool from_detached =
         api_inspector_detached_web_view_ &&
         handler->GetWebContents() ==
-            api_inspector_detached_web_view_->GetWebContents();
+            api_inspector_detached_web_view_->web_contents();
     reply_ok();
     if (from_detached) {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -10298,7 +11123,7 @@ void VelvyBrowserHost::HandleInvoke(VelvyWebUIHandler* handler,
     const bool from_detached =
         api_inspector_detached_web_view_ &&
         handler->GetWebContents() ==
-            api_inspector_detached_web_view_->GetWebContents();
+            api_inspector_detached_web_view_->web_contents();
     reply_ok();
     if (from_detached && side != "detached") {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -10498,8 +11323,11 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
       [](content::WebContents* inspected_wc, const std::string& selector,
          const std::string& frame_url) {
         if (!inspected_wc || selector.empty()) return;
-        const std::string top_url = inspected_wc->GetVisibleURL().spec();
-        GURL top_gurl(top_url);
+        const GURL top_gurl =
+            inspected_wc->GetPrimaryMainFrame()
+                ? inspected_wc->GetPrimaryMainFrame()->GetLastCommittedURL()
+                : inspected_wc->GetLastCommittedURL();
+        const std::string top_url = top_gurl.spec();
         if (!top_gurl.is_valid() ||
             (!top_gurl.SchemeIs("http") && !top_gurl.SchemeIs("https"))) {
           return;
@@ -10524,6 +11352,14 @@ void VelvyBrowserHost::EnsureGlobalHooksRegistered() {
           const BrowserWindowInterface* bwi = host->browser_view_->browser();
           if (static_cast<const void*>(bwi) != browser_ptr) {
             continue;
+          }
+          if (host->inserting_placeholder_tab_) {
+            return "";
+          }
+          if (!host->pending_space_tab_id_.empty()) {
+            return host->pending_space_tab_id_ == "space-work"
+                       ? ""
+                       : host->pending_space_tab_id_;
           }
           std::string sp = host->MatchSpaceRoutingRule(url.spec());
           if (sp.empty()) {
@@ -11135,6 +11971,7 @@ VelvyBrowserHost::CreateVelvyPermissionPrompt(
 }
 
 void VelvyBrowserHost::OnPermissionPromptDestroyed(const std::string& req_id) {
+  if (is_destroying_) return;
   pending_permission_prompts_.erase(req_id);
   if (overlay_state_.has_value()) {
     const std::string* type = overlay_state_->FindString("type");
@@ -11567,6 +12404,30 @@ std::string BuildElementPickerScript(bool show_hud) {
       "})();";
 }
 
+bool IsValidPageModSelector(const std::string& raw) {
+  if (raw.empty() || raw.size() > 4096) return false;
+  if (raw.find_first_of("{};") != std::string::npos ||
+      raw.find("/*") != std::string::npos ||
+      raw.find("*/") != std::string::npos ||
+      raw.find("</") != std::string::npos) {
+    return false;
+  }
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '@') {
+      size_t backslashes = 0;
+      size_t j = i;
+      while (j > 0 && raw[j - 1] == '\\') {
+        ++backslashes;
+        --j;
+      }
+      if (backslashes % 2 == 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 void VelvyBrowserHost::ApplyPageModificationsToFrame(
@@ -11576,7 +12437,7 @@ void VelvyBrowserHost::ApplyPageModificationsToFrame(
   if (!wc || !rfh || !rfh->IsRenderFrameLive()) return;
   const bool is_main = (rfh == wc->GetPrimaryMainFrame());
   const std::string effective_top =
-      !top_url.empty() ? top_url : wc->GetVisibleURL().spec();
+      !top_url.empty() ? top_url : wc->GetLastCommittedURL().spec();
   const std::string top_host = NormalizeHost(effective_top);
   const std::string rfh_host =
       NormalizeHost(rfh->GetLastCommittedURL().spec());
@@ -11606,6 +12467,7 @@ void VelvyBrowserHost::ApplyPageModificationsToFrame(
               sel = sel.substr(sep + 3);
               if (sel.empty()) continue;
             }
+            if (!IsValidPageModSelector(sel)) continue;
             if (sel.find(">>>") != std::string::npos) {
               base::ListValue chain;
               size_t pos = 0;
@@ -11735,17 +12597,21 @@ void VelvyBrowserHost::ApplyPageModificationsToWebContents(
 }
 
 void VelvyBrowserHost::ApplyPageModificationsToAllTabs() {
-  for (const auto& t : tabs_) {
-    if (t->web_contents && !t->is_sleeping) {
-      const std::string live_url = t->web_contents->GetVisibleURL().spec();
-      ApplyPageModificationsToWebContents(
-          t->web_contents, !live_url.empty() ? live_url : t->url);
+  for (VelvyBrowserHost* h : GetAllHosts()) {
+    if (!h || h->is_destroying_) continue;
+    for (const auto& t : h->tabs_) {
+      if (t->web_contents && !t->is_sleeping) {
+        const std::string live_url = t->web_contents->GetLastCommittedURL().spec();
+        h->ApplyPageModificationsToWebContents(
+            t->web_contents, !live_url.empty() ? live_url : t->url);
+      }
     }
-  }
-  if (glance_contents_) {
-    const std::string live_url = glance_contents_->GetVisibleURL().spec();
-    ApplyPageModificationsToWebContents(
-        glance_contents_.get(), !live_url.empty() ? live_url : glance_url_);
+    if (h->glance_contents_) {
+      const std::string live_url = h->glance_contents_->GetLastCommittedURL().spec();
+      h->ApplyPageModificationsToWebContents(
+          h->glance_contents_.get(),
+          !live_url.empty() ? live_url : h->glance_url_);
+    }
   }
 }
 
@@ -11938,7 +12804,7 @@ void VelvyBrowserHost::DestroyDetachedApiInspectorWindow() {
   closing_detached_api_inspector_ = true;
   if (api_inspector_detached_web_view_) {
     if (content::WebContents* wc =
-            api_inspector_detached_web_view_->GetWebContents()) {
+            api_inspector_detached_web_view_->web_contents()) {
       wc->SetDelegate(nullptr);
       GetUiWebContentsRegistry().erase(wc);
     }
@@ -12045,12 +12911,13 @@ void VelvyBrowserHost::SetApiInspectorSizeRatio(double ratio) {
 
 void VelvyBrowserHost::BroadcastApiInspectorState(
     const base::DictValue& state) {
+  if (is_destroying_) return;
   content::WebContents* docked_wc =
-      api_inspector_web_view_ ? api_inspector_web_view_->GetWebContents()
+      api_inspector_web_view_ ? api_inspector_web_view_->web_contents()
                               : nullptr;
   content::WebContents* detached_wc =
       api_inspector_detached_web_view_
-          ? api_inspector_detached_web_view_->GetWebContents()
+          ? api_inspector_detached_web_view_->web_contents()
           : nullptr;
   for (VelvyWebUIHandler* h : ui_handlers_) {
     content::WebContents* wc = h->GetWebContents();
@@ -12077,6 +12944,17 @@ void VelvyBrowserHost::CancelElementPickerInAllFrames(
               base::NullCallback(), kVelvyIsolatedWorldId);
         }
       });
+}
+
+void VelvyBrowserHost::CancelActiveElementPicker() {
+  if (!element_picker_active_) return;
+  element_picker_active_ = false;
+  element_picker_generation_ += 1;
+  element_picker_poll_timer_.Stop();
+  if (element_picker_wc_) {
+    CancelElementPickerInAllFrames(element_picker_wc_.get());
+    element_picker_wc_.reset();
+  }
 }
 
 void VelvyBrowserHost::StartElementPickerForWebContents(
@@ -12141,19 +13019,8 @@ bool VelvyBrowserHost::AddPageModificationSelector(
     const std::string& raw_selector) {
   std::string trimmed =
       std::string(base::TrimWhitespaceASCII(raw_selector, base::TRIM_ALL));
-  if (trimmed.empty() || trimmed.size() > 4096 || is_private_window_) {
+  if (is_private_window_ || !IsValidPageModSelector(trimmed)) {
     return false;
-  }
-  if (trimmed.find_first_of("{};") != std::string::npos ||
-      trimmed.find("/*") != std::string::npos ||
-      trimmed.find("*/") != std::string::npos ||
-      trimmed.find("</") != std::string::npos) {
-    return false;
-  }
-  for (size_t i = 0; i < trimmed.size(); ++i) {
-    if (trimmed[i] == '@' && (i == 0 || trimmed[i - 1] != '\\')) {
-      return false;
-    }
   }
   const std::string top_host = NormalizeHost(top_url);
   if (top_host.empty()) return false;
@@ -12220,23 +13087,30 @@ void VelvyBrowserHost::PollElementPickerResult() {
 
 void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
                                                   const std::string& url) {
-  if (!wc || !wc->GetPrimaryMainFrame()) return;
-  GURL parsed(url);
+  if (!wc) return;
+  content::RenderFrameHost* rfh = wc->GetPrimaryMainFrame();
+  if (!rfh || rfh->GetLastCommittedOrigin().opaque()) return;
+  const GURL parsed = rfh->GetLastCommittedURL();
   if (!parsed.is_valid() ||
       (!parsed.SchemeIs("http") && !parsed.SchemeIs("https"))) {
     return;
   }
+  const std::string committed_url = parsed.spec();
+  (void)url;
 
   auto* vault = VelvyPasswordStore::GetInstance();
   const bool locked = vault->IsLocked();
   base::ListValue creds_json;
   if (!locked) {
-    for (const auto& entry : vault->FindForPageUrl(url)) {
+    for (const auto& entry : vault->FindForPageUrl(committed_url)) {
       base::DictValue d;
       d.Set("id", entry.id);
       d.Set("username", entry.username);
       d.Set("password", entry.password);
       d.Set("host", entry.host);
+      d.Set("requireHttps",
+            base::StartsWith(entry.origin, "https://",
+                             base::CompareCase::INSENSITIVE_ASCII));
       creds_json.Append(std::move(d));
     }
   }
@@ -12245,7 +13119,7 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
 
   const std::string js =
       "(() => {"
-      "  const HOST = window.location.hostname.toLowerCase();"
+      "  const HOST = window.location.host.toLowerCase();"
       "  const ORIGIN = window.location.origin.toLowerCase();"
       "  window.__velvyPwState = { creds: " + creds_serialized + ", locked: " +
       std::string(locked ? "true" : "false") + ", host: HOST, origin: ORIGIN };"
@@ -12294,6 +13168,8 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
       "      card.appendChild(btn);"
       "    } else {"
       "      for (const c of st.creds) {"
+      "        if (!c.host || window.location.host.toLowerCase() !== String(c.host).toLowerCase()) continue;"
+      "        if (c.requireHttps && window.location.protocol !== 'https:') continue;"
       "        const btn = document.createElement('button');"
       "        btn.type = 'button';"
       "        btn.style.cssText = 'width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;padding:7px 9px;border:none;border-radius:8px;background:transparent;color:#f4f4f8;font-size:12px;cursor:pointer;';"
@@ -12307,6 +13183,8 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
       "        btn.appendChild(left); btn.appendChild(right);"
       "        btn.onmousedown = (e) => {"
       "          e.preventDefault();"
+      "          if (window.location.host.toLowerCase() !== String(c.host).toLowerCase()) { removePop(); return; }"
+      "          if (c.requireHttps && window.location.protocol !== 'https:') { removePop(); return; }"
       "          const u = findUserInput(pw);"
       "          if (u && c.username) setVal(u, c.username);"
       "          setVal(pw, c.password);"
@@ -12321,8 +13199,7 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
       "  const captureFromPw = (pw) => {"
       "    if (!pw || !pw.value || pw.value.length < 1) return;"
       "    const u = findUserInput(pw);"
-      "    const st = window.__velvyPwState || { host: HOST, origin: ORIGIN };"
-      "    window.__velvyCapturedLogin = { host: st.host, origin: st.origin, username: u ? (u.value || '').trim() : '', password: pw.value };"
+      "    window.__velvyCapturedLogin = { host: window.location.host.toLowerCase(), origin: window.location.origin.toLowerCase(), username: u ? (u.value || '').trim() : '', password: pw.value };"
       "  };"
       "  const bindInputs = () => {"
       "    const list = findPwInputs();"
@@ -12349,7 +13226,7 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
       "  return window.__velvyHasPasswordForm;"
       "})();";
 
-  wc->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
+  rfh->ExecuteJavaScriptInIsolatedWorld(
       base::UTF8ToUTF16(js),
       base::BindOnce(
           [](base::WeakPtr<VelvyBrowserHost> self, content::WebContents* target,
@@ -12368,9 +13245,17 @@ void VelvyBrowserHost::InjectInlinePasswordHelper(content::WebContents* wc,
 }
 
 void VelvyBrowserHost::RefreshInlinePasswordHelpers() {
-  for (const auto& t : tabs_) {
-    if (t->web_contents && !t->is_sleeping && !t->url.empty()) {
-      InjectInlinePasswordHelper(t->web_contents, t->url);
+  for (VelvyBrowserHost* h : GetAllHosts()) {
+    if (!h || h->is_destroying_) continue;
+    for (const auto& t : h->tabs_) {
+      if (t->web_contents && !t->is_sleeping &&
+          t->web_contents->GetPrimaryMainFrame()) {
+        const GURL committed =
+            t->web_contents->GetPrimaryMainFrame()->GetLastCommittedURL();
+        if (committed.is_valid()) {
+          h->InjectInlinePasswordHelper(t->web_contents, committed.spec());
+        }
+      }
     }
   }
 }
@@ -12378,22 +13263,38 @@ void VelvyBrowserHost::RefreshInlinePasswordHelpers() {
 void VelvyBrowserHost::PollPasswordCaptureOnActiveTab() {
   if (is_private_window_ || overlay_state_.has_value()) return;
   TabRecord* tab = GetFocusedTab();
-  if (!tab || !tab->has_password_form || tab->is_sleeping ||
-      !tab->web_contents || !tab->web_contents->GetPrimaryMainFrame()) {
+  if (!tab || tab->is_sleeping || !tab->web_contents ||
+      !tab->web_contents->GetPrimaryMainFrame()) {
     return;
   }
+  content::RenderFrameHost* rfh = tab->web_contents->GetPrimaryMainFrame();
+  if (rfh->GetLastCommittedOrigin().opaque()) return;
+  const GURL committed = rfh->GetLastCommittedURL();
+  if (!committed.is_valid() ||
+      (!committed.SchemeIs("http") && !committed.SchemeIs("https"))) {
+    return;
+  }
+  const std::string tab_id = tab->id;
+  const std::string committed_url = committed.spec();
 
-  tab->web_contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
+  rfh->ExecuteJavaScriptInIsolatedWorld(
       u"(() => {"
-      u"  const out = {};"
+      u"  const out = { hasForm: !!window.__velvyHasPasswordForm };"
       u"  if (window.__velvyUnlockRequested) { out.unlock = true; window.__velvyUnlockRequested = false; }"
       u"  if (window.__velvyCapturedLogin) { out.captured = window.__velvyCapturedLogin; window.__velvyCapturedLogin = null; }"
-      u"  return (out.unlock || out.captured) ? out : null;"
+      u"  return out;"
       u"})()",
       base::BindOnce(
-          [](base::WeakPtr<VelvyBrowserHost> self, base::Value res) {
+          [](base::WeakPtr<VelvyBrowserHost> self, std::string tid,
+             std::string committed_spec, base::Value res) {
             if (!self || !res.is_dict()) return;
             const auto& d = res.GetDict();
+            const bool has_form = d.FindBool("hasForm").value_or(false);
+            if (auto* t = self->FindTabById(tid);
+                t && t->has_password_form != has_form) {
+              t->has_password_form = has_form;
+              self->ScheduleSnapshotBroadcast();
+            }
             if (d.FindBool("unlock").value_or(false)) {
               base::DictValue ov;
               ov.Set("type", "settings");
@@ -12403,23 +13304,34 @@ void VelvyBrowserHost::PollPasswordCaptureOnActiveTab() {
             }
             const auto* cap = d.FindDict("captured");
             if (!cap) return;
-            const std::string* host = cap->FindString("host");
-            const std::string* origin = cap->FindString("origin");
             const std::string* password = cap->FindString("password");
             const std::string username =
                 cap->FindString("username") ? *cap->FindString("username") : "";
-            if (!host || !origin || !password || password->empty()) return;
+            if (!password || password->empty()) return;
+
+            // Derive authoritative host & origin from the browser's committed
+            // primary main frame URL rather than trusting renderer strings.
+            auto trusted_target =
+                VelvyPasswordStore::NormalizeCredentialTarget(committed_spec);
+            if (!trusted_target.has_value()) return;
+            const std::string& host = trusted_target->host;
+            const std::string& origin = trusted_target->origin;
+            if (const std::string* cap_origin = cap->FindString("origin");
+                cap_origin && !cap_origin->empty() &&
+                base::ToLowerASCII(*cap_origin) != origin) {
+              return;
+            }
 
             auto* store = VelvyConfigStore::GetInstance();
             if (ListContainsString(
-                    store->config().FindList("ignoredPasswordHosts"), *host)) {
+                    store->config().FindList("ignoredPasswordHosts"), host)) {
               return;
             }
 
             auto* vault = VelvyPasswordStore::GetInstance();
             std::string existing_id;
             if (!vault->IsLocked()) {
-              for (const auto& e : vault->FindForPageUrl(*origin)) {
+              for (const auto& e : vault->FindForPageUrl(origin)) {
                 if (base::ToLowerASCII(e.username) ==
                     base::ToLowerASCII(username)) {
                   if (e.password == *password) {
@@ -12433,8 +13345,8 @@ void VelvyBrowserHost::PollPasswordCaptureOnActiveTab() {
 
             const std::string req_id = VelvyConfigStore::GenerateId("pwsave");
             PendingPasswordSave p;
-            p.host = *host;
-            p.origin = *origin;
+            p.host = host;
+            p.origin = origin;
             p.username = username;
             p.password = *password;
             p.existing_id = existing_id;
@@ -12443,21 +13355,28 @@ void VelvyBrowserHost::PollPasswordCaptureOnActiveTab() {
             base::DictValue ov;
             ov.Set("type", "password-save-prompt");
             ov.Set("requestId", req_id);
-            ov.Set("host", *host);
-            ov.Set("origin", *origin);
+            ov.Set("host", host);
+            ov.Set("origin", origin);
             ov.Set("username", username);
             ov.Set("passwordLength", static_cast<int>(password->size()));
             ov.Set("isUpdate", !existing_id.empty());
             if (!existing_id.empty()) ov.Set("existingId", existing_id);
             self->ShowOverlayState(std::move(ov));
           },
-          weak_factory_.GetWeakPtr()),
+          weak_factory_.GetWeakPtr(), tab_id, committed_url),
       kVelvyIsolatedWorldId);
 }
 
 void VelvyBrowserHost::FetchSearchSuggestions(VelvyWebUIHandler* handler,
                                               int call_id,
                                               const std::string& raw_query) {
+  // Always resolve any superseded in-flight suggestion request cleanly so the
+  // renderer never accumulates leaked unsettled Promises.
+  if (pending_suggestions_cancel_) {
+    std::move(pending_suggestions_cancel_).Run();
+  }
+  suggestions_loader_.reset();
+
   auto reply_empty = [&]() {
     if (ui_handlers_.count(handler)) {
       handler->ResolveCall(call_id, true, base::Value(base::ListValue()));
@@ -12473,7 +13392,9 @@ void VelvyBrowserHost::FetchSearchSuggestions(VelvyWebUIHandler* handler,
 
   std::string q(base::TrimWhitespaceASCII(raw_query, base::TRIM_ALL));
   if (q.size() < 2 || q.size() > 200 || q.find("://") != std::string::npos ||
-      q.front() == ':' || q.front() == '>' || q.front() == '@' ||
+      q.find("//") != std::string::npos || q.find(':') != std::string::npos ||
+      q.find('\\') != std::string::npos || q.find('@') != std::string::npos ||
+      q.front() == '>' ||
       (q.find(' ') == std::string::npos &&
        (q.find('.') != std::string::npos ||
         base::StartsWith(q, "localhost", base::CompareCase::INSENSITIVE_ASCII)))) {
@@ -12483,6 +13404,10 @@ void VelvyBrowserHost::FetchSearchSuggestions(VelvyWebUIHandler* handler,
 
   const std::string* eng_ptr = cfg.FindString("searchEngine");
   const std::string eng = eng_ptr ? *eng_ptr : "google";
+  if (eng == "custom" || eng == "perplexity") {
+    reply_empty();
+    return;
+  }
   const std::string enc = base::EscapeQueryParamValue(q, true);
   std::string endpoint;
   if (eng == "duckduckgo") {
@@ -12513,6 +13438,14 @@ void VelvyBrowserHost::FetchSearchSuggestions(VelvyWebUIHandler* handler,
   req->method = "GET";
   req->credentials_mode = network::mojom::CredentialsMode::kOmit;
 
+  pending_suggestions_cancel_ = base::BindOnce(
+      [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h, int cid) {
+        if (self && self->ui_handlers_.count(h)) {
+          h->ResolveCall(cid, true, base::Value(base::ListValue()));
+        }
+      },
+      weak_factory_.GetWeakPtr(), handler, call_id);
+
   suggestions_loader_ = network::SimpleURLLoader::Create(
       std::move(req), MISSING_TRAFFIC_ANNOTATION);
   suggestions_loader_->SetTimeoutDuration(base::Milliseconds(2500));
@@ -12521,6 +13454,9 @@ void VelvyBrowserHost::FetchSearchSuggestions(VelvyWebUIHandler* handler,
       base::BindOnce(
           [](base::WeakPtr<VelvyBrowserHost> self, VelvyWebUIHandler* h,
              int cid, std::optional<std::string> body) {
+            if (self) {
+              self->pending_suggestions_cancel_.Reset();
+            }
             base::ListValue out;
             if (body.has_value() && !body->empty()) {
               if (auto parsed = base::JSONReader::Read(
@@ -12557,14 +13493,22 @@ void VelvyBrowserHost::ClearSiteBrowsingData(const std::string& url_or_host,
       space_id.empty() ? active_space_id_ : space_id;
   auto filter = content::BrowsingDataFilterBuilder::Create(
       content::BrowsingDataFilterBuilder::Mode::kDelete);
-  filter->AddRegisterableDomain(host);
+  // BrowsingDataFilterBuilder::AddRegisterableDomain requires an eTLD+1
+  // registerable domain, IP address, or intranet hostname (passing a subdomain
+  // violates Chromium's DCHECK and silently matches zero data).
+  std::string registerable_domain =
+      net::registry_controlled_domains::GetDomainAndRegistry(
+          host, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
+  if (registerable_domain.empty()) registerable_domain = host;
+  filter->AddRegisterableDomain(registerable_domain);
   filter->SetStoragePartitionConfig(
       GetStoragePartitionConfigForSpace(target_space));
   profile->GetBrowsingDataRemover()->RemoveWithFilter(
       base::Time(), base::Time::Max(),
       content::BrowsingDataRemover::DATA_TYPE_CACHE |
           content::BrowsingDataRemover::DATA_TYPE_COOKIES |
-          content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE,
+          content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE |
+          content::BrowsingDataRemover::DATA_TYPE_DEVICE_BOUND_SESSIONS,
       content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB,
       std::move(filter));
 }
@@ -12581,7 +13525,9 @@ void VelvyBrowserHost::ClearStoragePartitionForSpace(
   uint64_t mask = content::BrowsingDataRemover::DATA_TYPE_CACHE;
   if (scope == "all") {
     mask |= content::BrowsingDataRemover::DATA_TYPE_COOKIES |
-            content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE;
+            content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE |
+            content::BrowsingDataRemover::DATA_TYPE_DEVICE_BOUND_SESSIONS |
+            content::BrowsingDataRemover::DATA_TYPE_PRIVACY_SANDBOX;
   }
   // Mode::kPreserve with no preserved origins deletes ALL data strictly within
   // this Space's StoragePartition, leaving every other Space untouched.

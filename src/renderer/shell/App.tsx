@@ -79,28 +79,36 @@ export const ShellApp: React.FC = () => {
   }
 
   const isPrivateWindow = snapshot.isPrivateWindow;
-  const activeSpace: SpaceConfig | undefined = isPrivateWindow
-    ? {
-        id: 'private',
-        name: 'Private',
-        icon: '🕶️',
-        accentColor: '#9333ea',
-        partition: snapshot.activePartition,
-        isolatedSession: true,
-        favorites: [],
-        pinned: [],
-        bookmarks: []
-      }
-    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-      snapshot.config.spaces[0];
+  const activeSpace: SpaceConfig | undefined =
+    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+    (isPrivateWindow
+      ? {
+          id: snapshot.activeSpaceId || 'space-private',
+          name: 'Private',
+          icon: '🕶️',
+          accentColor: '#9333ea',
+          partition: snapshot.activePartition,
+          isolatedSession: true,
+          favorites: [],
+          pinned: [],
+          bookmarks: []
+        }
+      : snapshot.config.spaces[0]);
 
   if (!activeSpace) {
     return null;
   }
 
   const spaceTabs = snapshot.tabs.filter((t) => t.spaceId === activeSpace.id);
-  const leftTab = spaceTabs.find((t) => t.id === snapshot.activeTabId) || null;
-  const rightTab = spaceTabs.find((t) => t.id === snapshot.splitRightTabId) || null;
+  const leftTab =
+    spaceTabs.find((t) => t.id === snapshot.activeTabId && !t.isSleeping) || null;
+  const rightTab =
+    spaceTabs.find(
+      (t) =>
+        t.id === snapshot.splitRightTabId &&
+        !t.isSleeping &&
+        t.id !== leftTab?.id
+    ) || null;
   const accent = activeSpace.accentColor || '#6366f1';
 
   const isLight = snapshot.resolvedTheme === 'light';

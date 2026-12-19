@@ -89,20 +89,19 @@ class VelvyUpdater {
   void OnManifestFetched(
       scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
       bool allow_api_fallback,
-      base::OnceCallback<void(base::DictValue)> callback,
       std::optional<std::string> body);
   void FetchGithubApiFallback(
       scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
-      bool manifest_failed,
-      base::OnceCallback<void(base::DictValue)> callback);
+      bool manifest_failed);
   void OnGithubApiFetched(
       scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
       bool manifest_failed,
-      base::OnceCallback<void(base::DictValue)> callback,
       std::optional<std::string> body);
   void OnDownloadProgress(uint64_t current);
-  void OnDownloadComplete(base::OnceCallback<void(base::DictValue)> callback,
-                          base::FilePath path);
+  void OnDownloadComplete(uint64_t expected_nonce, base::FilePath path);
+  void ResolvePendingCheckCallback();
+  void ResolvePendingDownloadCallback();
+  void CleanupDownloadedZip();
   void CleanupStagedDir();
   void NotifyChanged();
   void LoadTechLibrariesFromDisk();
@@ -118,6 +117,7 @@ class VelvyUpdater {
   int64_t downloaded_bytes_ = 0;
   int64_t total_bytes_ = 0;
   std::string error_;
+  base::FilePath downloaded_zip_dir_;
   base::FilePath downloaded_zip_path_;
   base::FilePath staged_dir_;
   base::FilePath staged_app_path_;
@@ -126,6 +126,8 @@ class VelvyUpdater {
 
   std::unique_ptr<network::SimpleURLLoader> manifest_loader_;
   std::unique_ptr<network::SimpleURLLoader> download_loader_;
+  base::OnceCallback<void(base::DictValue)> pending_check_callback_;
+  base::OnceCallback<void(base::DictValue)> pending_download_callback_;
 
   // Live tech stack state
   std::string tech_stack_checked_at_;

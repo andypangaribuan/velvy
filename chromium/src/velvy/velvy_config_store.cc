@@ -2,7 +2,9 @@
 
 #include "velvy/host/velvy_config_store.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -195,6 +197,22 @@ void VelvyConfigStore::EnsureConfigDefaults(base::DictValue& cfg) {
       cfg.Set(key, val.Clone());
     }
   }
+  // Ensure nested dictionaries contain all default sub-keys even after partial
+  // updates or schema upgrades.
+  for (const char* nested_key : {"secureDns", "adBlocker"}) {
+    const base::DictValue* def_sub = defaults.FindDict(nested_key);
+    if (!def_sub) continue;
+    base::DictValue* cur_sub = cfg.FindDict(nested_key);
+    if (!cur_sub) {
+      cfg.Set(nested_key, def_sub->Clone());
+    } else {
+      for (auto [sub_k, sub_v] : *def_sub) {
+        if (!cur_sub->Find(sub_k)) {
+          cur_sub->Set(sub_k, sub_v.Clone());
+        }
+      }
+    }
+  }
   auto* spaces = cfg.FindList("spaces");
   if (!spaces || spaces->empty()) {
     cfg.Set("spaces", defaults.FindList("spaces")->Clone());
@@ -350,13 +368,31 @@ bool VelvyConfigStore::AtomicWritePrivateJson(const base::FilePath& target,
   }
   serialized.push_back('\n');
 
-  base::FilePath tmp = target.AddExtensionASCII(".tmp");
-  if (!base::WriteFile(tmp, serialized)) {
+  base::FilePath dir = target.DirName();
+  if (!base::DirectoryExists(dir)) {
+    base::CreateDirectory(dir);
+    chmod(dir.value().c_str(), 0700);
+  }
+
+  // Create randomized private temp file with O_EXCL and mode 0600 from birth
+  // so no world-readable window or symlink clobber is possible.
+  base::FilePath tmp = target.AddExtension(GenerateId("tmp"));
+  int fd = open(tmp.value().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) {
+    return false;
+  }
+  const bool wrote = base::WriteFileDescriptor(fd, serialized);
+  if (wrote) {
+    fsync(fd);
+  }
+  close(fd);
+  if (!wrote) {
+    unlink(tmp.value().c_str());
     return false;
   }
   chmod(tmp.value().c_str(), 0600);
-  if (!base::ReplaceFile(tmp, target, nullptr)) {
-    base::DeleteFile(tmp);
+  if (rename(tmp.value().c_str(), target.value().c_str()) != 0) {
+    unlink(tmp.value().c_str());
     return false;
   }
   chmod(target.value().c_str(), 0600);
@@ -508,11 +544,12 @@ void VelvyConfigStore::DeleteHistoryEntry(const std::string& id) {
   SaveHistory();
 }
 
-void VelvyConfigStore::ClearHistory(const std::string& range) {
+int VelvyConfigStore::ClearHistory(const std::string& range) {
+  const size_t before = history_.size();
   if (range == "all") {
     history_.clear();
     SaveHistory();
-    return;
+    return static_cast<int>(before);
   }
   base::Time cutoff = base::Time::Now();
   if (range == "hour") {
@@ -521,6 +558,8 @@ void VelvyConfigStore::ClearHistory(const std::string& range) {
     cutoff -= base::Hours(24);
   } else if (range == "week") {
     cutoff -= base::Days(7);
+  } else {
+    return 0;
   }
   history_.EraseIf([cutoff](const base::Value& v) {
     if (!v.is_dict()) return false;
@@ -533,6 +572,7 @@ void VelvyConfigStore::ClearHistory(const std::string& range) {
     return parsed >= cutoff;
   });
   SaveHistory();
+  return static_cast<int>(before - history_.size());
 }
 
 void VelvyConfigStore::RecordRecentUrl(const std::string& url,

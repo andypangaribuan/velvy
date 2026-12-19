@@ -25,7 +25,7 @@ import {
   SITE_PERMISSION_META_BY_ID,
   type CanonicalSitePermissionType
 } from '@shared/permissions';
-import { getSecureDnsProvider } from '@shared/dns';
+import { getSecureDnsProvider, normalizeSecureDnsConfig } from '@shared/dns';
 import {
   isHostBlockedForNewTabs,
   isInternalOrLocalHostname,
@@ -84,9 +84,9 @@ export const SiteInfoPopover: React.FC<{
   }, [state.url]);
 
   const isHttps = parsedUrl?.protocol === 'https:';
-  const hostnameOnly = parsedUrl?.hostname?.toLowerCase() ?? host.split(':')[0] ?? '';
-  const isLocalHost = Boolean(hostnameOnly && isInternalOrLocalHostname(hostnameOnly));
   const blockerHost = normalizeBlockerHost(state.url || host);
+  const hostnameOnly = parsedUrl?.hostname?.toLowerCase() ?? blockerHost ?? '';
+  const isLocalHost = Boolean(hostnameOnly && isInternalOrLocalHostname(hostnameOnly));
 
   const effectivePermissions = useMemo(
     () => getEffectiveSitePermissions(snapshot),
@@ -102,8 +102,13 @@ export const SiteInfoPopover: React.FC<{
   const deniedCount = hostPermissions.filter((r) => r.decision === 'deny').length;
 
   const pinnedCert = useMemo(
-    () => snapshot.config.trustedCerts.find((c) => c.host.toLowerCase() === host),
-    [snapshot.config.trustedCerts, host]
+    () =>
+      snapshot.config.trustedCerts.find(
+        (c) =>
+          c.host.toLowerCase() === host ||
+          Boolean(blockerHost && c.host.toLowerCase() === blockerHost)
+      ),
+    [snapshot.config.trustedCerts, host, blockerHost]
   );
 
   const activeTab = useMemo(() => {
@@ -125,13 +130,13 @@ export const SiteInfoPopover: React.FC<{
 
   const blockNewTabsGlobal = snapshot.config.blockNewTabsGlobal ?? false;
   const isNewTabsBlocked = isHostBlockedForNewTabs(
-    host,
+    blockerHost || host,
     blockNewTabsGlobal,
     snapshot.blockNewTabsHosts,
     snapshot.blockNewTabsAllowedHosts
   );
 
-  const secureDns = snapshot.config.secureDns;
+  const secureDns = normalizeSecureDnsConfig(snapshot.config.secureDns);
   const secureDnsProvider = getSecureDnsProvider(secureDns.provider);
 
   // Position cleanly directly below the URL bar Tune button, clamped inside viewport
@@ -553,22 +558,31 @@ export const SiteInfoPopover: React.FC<{
                       <div className="min-w-0">
                         <div className="text-[11.5px] font-medium text-white/90">Ad Blocker</div>
                         <div className="text-[10px] text-white/45 truncate">
-                          {adBlockerPaused
-                            ? 'Paused on this site'
-                            : `${activeTab?.blockedCount ?? 0} blocked on page`}
+                          {snapshot.isPrivateWindow
+                            ? 'Per-site toggle disabled in Private Window'
+                            : adBlockerPaused
+                              ? 'Paused on this site'
+                              : `${activeTab?.blockedCount ?? 0} blocked on page`}
                         </div>
                       </div>
                     </div>
                     <button
                       type="button"
                       role="switch"
+                      disabled={snapshot.isPrivateWindow}
                       aria-checked={!adBlockerPaused}
                       aria-label={`Toggle Ad Blocker on ${host}`}
+                      title={
+                        snapshot.isPrivateWindow
+                          ? 'Per-site Ad Blocker exceptions are disabled in Private Windows'
+                          : undefined
+                      }
                       onClick={() => {
+                        if (snapshot.isPrivateWindow) return;
                         setNeedsReload(true);
                         void window.velvy.toggleAdBlockerForHost(state.url || host);
                       }}
-                      className={`relative w-8 h-4.5 rounded-full transition-colors shrink-0 ${
+                      className={`relative w-8 h-4.5 rounded-full transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                         !adBlockerPaused ? 'bg-emerald-600' : 'bg-[var(--velvy-switch-off)]'
                       }`}
                     >

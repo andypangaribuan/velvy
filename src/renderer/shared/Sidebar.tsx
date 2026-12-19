@@ -262,20 +262,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [snapshot.activeSpaceId, showBookmarks]);
 
   const isPrivateWindow = snapshot.isPrivateWindow;
-  const activeSpace: SpaceConfig | undefined = isPrivateWindow
-    ? {
-        id: 'private',
-        name: 'Private',
-        icon: '🕶️',
-        accentColor: '#9333ea',
-        partition: snapshot.activePartition,
-        isolatedSession: true,
-        favorites: [],
-        pinned: [],
-        bookmarks: []
-      }
-    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-      snapshot.config.spaces[0];
+  const activeSpace: SpaceConfig | undefined =
+    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+    (isPrivateWindow
+      ? {
+          id: snapshot.activeSpaceId || 'space-private',
+          name: 'Private',
+          icon: '🕶️',
+          accentColor: '#9333ea',
+          partition: snapshot.activePartition,
+          isolatedSession: true,
+          favorites: [],
+          pinned: [],
+          bookmarks: []
+        }
+      : snapshot.config.spaces[0]);
 
   if (!activeSpace) {
     return null;
@@ -719,7 +720,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {!isRenaming &&
           (() => {
-            const siteHost = normalizeSiteHost(rt?.url || item.url);
+            const siteHost = normalizeBlockerHost(rt?.url || item.url);
             if (!siteHost) return null;
             const blockedPopups = rt?.blockedPopupsCount ?? 0;
             const isBlocked = blockNewTabsGlobal
@@ -970,7 +971,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {!isRenaming &&
           (() => {
-            const siteHost = normalizeSiteHost(tab.url);
+            const siteHost = normalizeBlockerHost(tab.url);
             if (!siteHost) return null;
             const blockedPopups = tab.blockedPopupsCount ?? 0;
             const isBlocked = blockNewTabsGlobal
@@ -1163,7 +1164,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       const allowedCount = hostPerms.filter((r) => r.decision === 'allow').length;
                       const deniedCount = hostPerms.filter((r) => r.decision === 'deny').length;
                       const isHttps = focusedTab.url.startsWith('https://');
-                      const isLocal = isInternalOrLocalHostname(siteHost.split(':')[0] ?? '');
+                      const isLocal = isInternalOrLocalHostname(
+                        normalizeBlockerHost(focusedTab.url) || ''
+                      );
                       const isSiteInfoOpen =
                         snapshot.overlay?.type === 'site-info' &&
                         snapshot.overlay.host === siteHost;
@@ -1281,7 +1284,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     (focusedTab.url.startsWith('http://') ||
                       focusedTab.url.startsWith('https://')) &&
                     (() => {
-                      const siteHost = normalizeSiteHost(focusedTab.url);
+                      const siteHost = normalizeBlockerHost(focusedTab.url);
                       if (!siteHost) return null;
                       const isBlocked = blockNewTabsGlobal
                         ? !allowedNewTabHostSet.has(siteHost)
@@ -1527,6 +1530,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           onClick={async () => {
+                            setBookmarkFilter('');
                             const newId = await window.velvy.createBookmarkFolder(
                               activeSpace.id,
                               'New Folder',
@@ -1635,7 +1639,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           void window.velvy.addBookmark(activeSpace.id, {
                             title: focusedTab.customTitle || focusedTab.title || focusedTab.url,
                             url: focusedTab.url,
-                            iconUrl: focusedTab.favicon
+                            iconUrl: focusedTab.favicon,
+                            ...(focusedTab.customTitle ? { customTitle: focusedTab.customTitle } : {})
                           })
                         }
                         className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-xs text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 transition-colors"
@@ -1923,6 +1928,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                             <button
                                               onClick={async (e) => {
                                                 e.stopPropagation();
+                                                setBookmarkFilter('');
                                                 const newId =
                                                   await window.velvy.createBookmarkFolder(
                                                     activeSpace.id,
@@ -2085,7 +2091,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                   : e.metaKey && !e.shiftKey
                                     ? 'background-tab'
                                     : 'new-tab';
-                                void window.velvy.openUrl(bm.url, target);
+                                void window.velvy.openUrl(bm.url, target, bm.customTitle);
                               }}
                               onContextMenu={(e) => {
                                 e.preventDefault();

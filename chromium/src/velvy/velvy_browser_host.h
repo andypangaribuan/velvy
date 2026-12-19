@@ -222,6 +222,7 @@ class VelvyBrowserHost
     std::string space_id;
     std::string url;
     std::string title;
+    std::string custom_title;
     bool app_mode = false;
   };
 
@@ -257,6 +258,10 @@ class VelvyBrowserHost
   void OpenFindBar();
   void ToggleSidebar();
   void ToggleSplitView();
+  void EnsureValidActiveTabForSpace(const std::string& space_id);
+  void CleanupTransientUiForSpaceChange(
+      content::WebContents** out_old_right_wc = nullptr);
+  void SwitchToSpace(const std::string& space_id, bool broadcast_all = false);
   void CycleSpace(int delta);
   void CloseFocusedTabOrPane();
   void ReloadFocusedTab(bool bypass_cache);
@@ -295,10 +300,11 @@ class VelvyBrowserHost
                                   bool app_mode,
                                   bool keep_alive,
                                   bool activate,
-                                  const std::string& space_id_override = "");
+                                  const std::string& space_id_override = "",
+                                  const std::string& custom_title = "");
   void WakeTab(TabRecord& tab, bool activate);
   void SleepTab(const std::string& tab_id);
-  void CloseTabById(const std::string& tab_id);
+  void CloseTabById(const std::string& tab_id, bool record_closed = true);
   void MoveTabToSpace(const std::string& tab_id, const std::string& dest_sp);
   void RehomeTabToSpacePartition(const std::string& tab_id,
                                  const std::string& target_url);
@@ -325,7 +331,8 @@ class VelvyBrowserHost
                                 const std::string& tab_id);
   std::string GetOpenInSplitViewMenuLabel(const std::string& space_id,
                                           const std::string& target_tab_id) const;
-  void OpenSplitView(const std::string& tab_id_or_url);
+  void OpenSplitView(const std::string& tab_id_or_url,
+                     const std::string& custom_title = "");
   void CloseSplitView(const std::string& pane);
   void SwapSplitPanes();
   void OpenFavoriteItem(const std::string& space_id,
@@ -461,6 +468,7 @@ class VelvyBrowserHost
   void StartElementPickerOnFocusedTab();
   void StartElementPickerForWebContents(content::WebContents* wc);
   void CancelElementPickerInAllFrames(content::WebContents* wc);
+  void CancelActiveElementPicker();
   void OnElementPickerFrameResult(uint64_t generation,
                                   std::string top_url,
                                   bool is_main_frame,
@@ -581,6 +589,7 @@ class VelvyBrowserHost
 
   // Glance state
   bool glance_active_ = false;
+  std::string glance_space_id_;
   std::string glance_url_;
   std::string glance_title_;
   std::string glance_favicon_;
@@ -602,6 +611,7 @@ class VelvyBrowserHost
   base::RepeatingTimer element_picker_poll_timer_;
   base::RepeatingTimer password_capture_poll_timer_;
   std::unique_ptr<network::SimpleURLLoader> suggestions_loader_;
+  base::OnceClosure pending_suggestions_cancel_;
   std::string last_hover_url_;
 
   // Private-window memory-only popup-blocker & site permission overrides

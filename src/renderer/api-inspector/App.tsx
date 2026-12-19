@@ -230,12 +230,21 @@ export const ApiInspectorApp: React.FC = () => {
 
   useEffect(() => {
     let alive = true;
-    void window.velvy.getApiInspectorState().then((initial) => {
-      if (alive && initial) setState(initial);
-    });
+    let receivedLiveUpdate = false;
     const unsub = window.velvy.onApiInspectorUpdated((next) => {
+      receivedLiveUpdate = true;
       setState(next);
     });
+    void window.velvy
+      .getApiInspectorState()
+      .then((initial) => {
+        if (alive && !receivedLiveUpdate && initial && initial.open) {
+          setState(initial);
+        }
+      })
+      .catch(() => {
+        // ignore transient startup bridge errors
+      });
     return () => {
       alive = false;
       unsub();
@@ -256,14 +265,23 @@ export const ApiInspectorApp: React.FC = () => {
 
   const entries = state?.entries ?? [];
 
-  // Prune stale body cache when entries are cleared or switched
+  // Clear cached bodies whenever the inspected tab changes
+  useEffect(() => {
+    bodyCacheRef.current.clear();
+    setSelectedId(null);
+    setBodyResult(null);
+    setBodyLoading(false);
+  }, [state?.tabId]);
+
+  // Prune stale body cache when entries are cleared
   useEffect(() => {
     if (entries.length === 0) {
       bodyCacheRef.current.clear();
       setSelectedId(null);
       setBodyResult(null);
+      setBodyLoading(false);
     }
-  }, [entries.length, state?.tabId]);
+  }, [entries.length]);
 
   const counts = useMemo(() => {
     let http = 0;
@@ -307,7 +325,11 @@ export const ApiInspectorApp: React.FC = () => {
       (selectedEntry.kind === 'sse' && selectedEntry.messages.length === 0));
 
   useEffect(() => {
-    if (!needsBodyFetch || !selectedEntry) return;
+    if (!needsBodyFetch || !selectedEntry) {
+      setBodyResult(null);
+      setBodyLoading(false);
+      return;
+    }
     if (selectedEntry.state === 'pending') {
       setBodyResult(null);
       setBodyLoading(false);
@@ -323,12 +345,25 @@ export const ApiInspectorApp: React.FC = () => {
     let active = true;
     setBodyResult(null);
     setBodyLoading(true);
-    void window.velvy.getApiInspectorResponseBody(selectedEntry.id).then((res) => {
-      if (!active) return;
-      bodyCacheRef.current.set(cacheKey, res);
-      setBodyResult(res);
-      setBodyLoading(false);
-    });
+    void window.velvy
+      .getApiInspectorResponseBody(selectedEntry.id)
+      .then((res) => {
+        if (!active) return;
+        if (!res.error) {
+          bodyCacheRef.current.set(cacheKey, res);
+        }
+        setBodyResult(res);
+        setBodyLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setBodyResult({
+          body: '',
+          base64Encoded: false,
+          error: err instanceof Error ? err.message : 'Failed to load response body.'
+        });
+        setBodyLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -377,7 +412,10 @@ export const ApiInspectorApp: React.FC = () => {
         // ignore if pointer capture is unavailable
       }
       const dockSide = state.dockSide;
-      const startRatio = state.sizeRatio;
+      const startRatio =
+        typeof state.sizeRatio === 'number' && Number.isFinite(state.sizeRatio)
+          ? state.sizeRatio
+          : 0.36;
       const startX = e.screenX;
       const startY = e.screenY;
       const panelDim = dockSide === 'bottom' ? window.innerHeight : window.innerWidth;

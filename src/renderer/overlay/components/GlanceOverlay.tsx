@@ -21,8 +21,7 @@ import {
   getDisplayHost,
   isHostBlockedForNewTabs,
   isInternalOrLocalHostname,
-  normalizeBlockerHost,
-  normalizeSiteHost
+  normalizeBlockerHost
 } from '@shared/url';
 
 interface Props {
@@ -234,7 +233,7 @@ export const GlanceOverlay: React.FC<Props> = ({
               })()}
             {(glance.url.startsWith('http://') || glance.url.startsWith('https://')) &&
               (() => {
-                const siteHost = normalizeSiteHost(glance.url);
+                const siteHost = normalizeBlockerHost(glance.url);
                 if (!siteHost) return null;
                 const isBlocked = isHostBlockedForNewTabs(
                   siteHost,

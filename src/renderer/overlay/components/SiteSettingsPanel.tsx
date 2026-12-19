@@ -141,19 +141,21 @@ export const SiteSettingsPanel: React.FC<{
       const allowedCount = perms.filter((p) => p.decision === 'allow').length;
       const deniedCount = perms.filter((p) => p.decision === 'deny').length;
       const blockerHost = normalizeBlockerHost(host);
+      const effectiveRuleHost = blockerHost || host;
       const hasNewTabOverride = blockNewTabsGlobal
-        ? allowedNewTabsSet.has(host)
-        : blockedNewTabsSet.has(host);
+        ? allowedNewTabsSet.has(effectiveRuleHost)
+        : blockedNewTabsSet.has(effectiveRuleHost);
 
       list.push({
         host,
         permissions: perms,
         allowedCount,
         deniedCount,
-        hasPinnedCert: certMap.has(host),
+        hasPinnedCert: certMap.has(host) || Boolean(blockerHost && certMap.has(blockerHost)),
         adBlockerPaused: Boolean(blockerHost && adBlockerPausedSet.has(blockerHost)),
         hasNewTabOverride,
-        hiddenElementsCount: pageModMap.get(host) ?? 0,
+        hiddenElementsCount:
+          pageModMap.get(host) ?? (blockerHost ? pageModMap.get(blockerHost) : undefined) ?? 0,
         isCurrentTab: activeFocusedTab?.host === host
       });
     }
@@ -254,19 +256,21 @@ export const SiteSettingsPanel: React.FC<{
     const deniedCount = hostPerms.filter((r) => r.decision === 'deny').length;
     const isCurrentTab = activeFocusedTab?.host === cleanHost;
     const isHttpsTab = Boolean(isCurrentTab && activeFocusedTab?.tab.url.startsWith('https://'));
-    const hostnameOnly = cleanHost.split(':')[0] ?? cleanHost;
-    const isLocalHost = isInternalOrLocalHostname(hostnameOnly);
     const blockerHost = normalizeBlockerHost(cleanHost);
+    const hostnameOnly = blockerHost || cleanHost;
+    const isLocalHost = isInternalOrLocalHostname(hostnameOnly);
     const adBlocker = snapshot.config.adBlocker;
     const adBlockerPaused = Boolean(blockerHost && adBlockerPausedSet.has(blockerHost));
     const isNewTabsBlocked = isHostBlockedForNewTabs(
-      cleanHost,
+      blockerHost || cleanHost,
       blockNewTabsGlobal,
       snapshot.blockNewTabsHosts,
       snapshot.blockNewTabsAllowedHosts
     );
-    const pinnedCert = certMap.get(cleanHost);
-    const hiddenElementsCount = pageModMap.get(cleanHost) ?? 0;
+    const pinnedCert =
+      certMap.get(cleanHost) ?? (blockerHost ? certMap.get(blockerHost) : undefined);
+    const hiddenElementsCount =
+      pageModMap.get(cleanHost) ?? (blockerHost ? pageModMap.get(blockerHost) : undefined) ?? 0;
 
     const visibleCatalog = SITE_PERMISSION_CATALOG.filter((meta) => {
       const rule = permById.get(meta.id);
@@ -538,9 +542,11 @@ export const SiteSettingsPanel: React.FC<{
                       ? 'Automatically bypassed on localhost and private LAN hosts.'
                       : !adBlocker.enabled
                         ? 'Built-in blocker is disabled globally (Chrome Extension mode).'
-                        : adBlockerPaused
-                          ? 'Paused on this website.'
-                          : 'Actively blocking ads and trackers on this website.'}
+                        : snapshot.isPrivateWindow
+                          ? 'Per-site exceptions are disabled in Private Windows.'
+                          : adBlockerPaused
+                            ? 'Paused on this website.'
+                            : 'Actively blocking ads and trackers on this website.'}
                   </p>
                 </div>
               </div>
@@ -548,10 +554,19 @@ export const SiteSettingsPanel: React.FC<{
                 <button
                   type="button"
                   role="switch"
+                  disabled={snapshot.isPrivateWindow}
                   aria-checked={!adBlockerPaused}
                   aria-label={`Enable Ad Blocker on ${cleanHost}`}
-                  onClick={() => void window.velvy.toggleAdBlockerForHost(cleanHost)}
-                  className={`relative w-9 h-5 rounded-full transition-colors shrink-0 ${
+                  title={
+                    snapshot.isPrivateWindow
+                      ? 'Per-site Ad Blocker exceptions are disabled in Private Windows'
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (snapshot.isPrivateWindow) return;
+                    void window.velvy.toggleAdBlockerForHost(cleanHost);
+                  }}
+                  className={`relative w-9 h-5 rounded-full transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                     !adBlockerPaused ? 'bg-emerald-600' : 'bg-[var(--velvy-switch-off)]'
                   }`}
                 >

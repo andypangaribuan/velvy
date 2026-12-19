@@ -20,6 +20,7 @@
 #include "base/strings/string_util.h"
 #include "base/strings/string_view_util.h"
 #include "crypto/aead.h"
+#include "crypto/secure_util.h"
 #include "url/gurl.h"
 #include "velvy/host/velvy_config_store.h"
 #include "velvy/host/velvy_mac_utils.h"
@@ -31,6 +32,27 @@ namespace {
 constexpr char kVaultAad[] = "velvy-chromium-vault-v1";
 constexpr size_t kGcmNonceBytes = 12;
 
+void SecureZeroString(std::string& s) {
+  if (!s.empty()) {
+    crypto::SecureZeroBuffer(base::as_writable_byte_span(s));
+  }
+  s.clear();
+}
+
+void SecureZeroBytes(std::vector<uint8_t>& v) {
+  if (!v.empty()) {
+    crypto::SecureZeroBuffer(base::as_writable_byte_span(v));
+  }
+  v.clear();
+}
+
+void SecureZeroEntries(std::vector<StoredPasswordEntry>& list) {
+  for (auto& e : list) {
+    SecureZeroString(e.password);
+  }
+  list.clear();
+}
+
 bool AtomicWritePrivateFile(const base::FilePath& target,
                             const std::string& content) {
   base::FilePath dir = target.DirName();
@@ -40,7 +62,7 @@ bool AtomicWritePrivateFile(const base::FilePath& target,
   }
   base::FilePath tmp =
       target.AddExtension(VelvyConfigStore::GenerateId("tmp"));
-  int fd = open(tmp.value().c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  int fd = open(tmp.value().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
   if (fd < 0) {
     return false;
   }
@@ -103,7 +125,7 @@ std::vector<std::vector<std::string>> ParseCsv(const std::string& input) {
         field.push_back(c);
       }
     } else {
-      if (c == '"') {
+      if (c == '"' && field.empty()) {
         in_quotes = true;
       } else if (c == ',') {
         row.push_back(std::move(field));
@@ -238,12 +260,8 @@ bool VelvyPasswordStore::IsLocked() const {
 }
 
 void VelvyPasswordStore::WipeKeyMemory() {
-  std::fill(master_key_.begin(), master_key_.end(), 0);
-  master_key_.clear();
-  for (auto& e : entries_) {
-    std::fill(e.password.begin(), e.password.end(), '\0');
-  }
-  entries_.clear();
+  SecureZeroBytes(master_key_);
+  SecureZeroEntries(entries_);
 }
 
 void VelvyPasswordStore::Lock() {
@@ -284,6 +302,7 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
 
   std::string raw_json;
   if (!base::ReadFileToString(vault_path_, &raw_json)) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out = "Unable to read encrypted password vault file.";
     }
@@ -293,6 +312,7 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
   auto parsed = base::JSONReader::ReadDict(
       raw_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   if (!parsed.has_value()) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out = "Password vault file is malformed JSON.";
     }
@@ -302,6 +322,7 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
   const std::string* nonce_b64 = parsed->FindString("nonce");
   const std::string* cipher_b64 = parsed->FindString("ciphertext");
   if (!nonce_b64 || !cipher_b64) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out = "Password vault file is missing encryption fields.";
     }
@@ -312,6 +333,7 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
   auto cipher = base::Base64Decode(*cipher_b64);
   if (!nonce.has_value() || !cipher.has_value() ||
       nonce->size() != kGcmNonceBytes) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out = "Password vault payload is corrupted.";
     }
@@ -322,6 +344,7 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
       crypto::aead::AES_256_GCM, master_key_, *cipher, *nonce,
       base::as_byte_span(std::string_view(kVaultAad)));
   if (!plaintext.has_value()) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out =
           "Failed to decrypt password vault (Keychain key mismatch or tampered file).";
@@ -332,9 +355,10 @@ bool VelvyPasswordStore::UnlockWithKeychain(std::string* error_out) {
   std::string plain_str(base::as_string_view(*plaintext));
   auto list_val = base::JSONReader::ReadList(
       plain_str, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
-  std::fill(plain_str.begin(), plain_str.end(), '\0');
-  std::fill(plaintext->begin(), plaintext->end(), 0);
+  SecureZeroString(plain_str);
+  SecureZeroBytes(*plaintext);
   if (!list_val.has_value()) {
+    WipeKeyMemory();
     if (error_out) {
       *error_out = "Decrypted vault payload is malformed.";
     }
@@ -392,7 +416,7 @@ bool VelvyPasswordStore::PersistEncrypted(std::string* error_out) {
   std::vector<uint8_t> cipher = crypto::aead::Seal(
       crypto::aead::AES_256_GCM, master_key_, base::as_byte_span(plain_json),
       nonce, base::as_byte_span(std::string_view(kVaultAad)));
-  std::fill(plain_json.begin(), plain_json.end(), '\0');
+  SecureZeroString(plain_json);
   if (cipher.empty()) {
     if (error_out) *error_out = "Failed to encrypt password vault.";
     return false;
@@ -501,7 +525,12 @@ bool VelvyPasswordStore::Upsert(const base::DictValue& input,
       input.FindString("id") ? *input.FindString("id") : "";
   const std::string now = VelvyConfigStore::CurrentIsoTimestamp();
 
-  // Ensure unlocked state is marked true before writing first entry.
+  // Snapshot prior in-memory state so a failed PersistEncrypted() rolls back
+  // cleanly without leaving phantom unsaved entries or unlocked state.
+  std::vector<StoredPasswordEntry> backup_entries = entries_;
+  const bool prev_unlocked = unlocked_;
+  const bool prev_explicitly_locked = explicitly_locked_;
+
   unlocked_ = true;
   explicitly_locked_ = false;
 
@@ -544,7 +573,15 @@ bool VelvyPasswordStore::Upsert(const base::DictValue& input,
     entries_.insert(entries_.begin(), std::move(fresh));
   }
 
-  return PersistEncrypted(error_out);
+  if (!PersistEncrypted(error_out)) {
+    SecureZeroEntries(entries_);
+    entries_ = std::move(backup_entries);
+    unlocked_ = prev_unlocked;
+    explicitly_locked_ = prev_explicitly_locked;
+    return false;
+  }
+  SecureZeroEntries(backup_entries);
+  return true;
 }
 
 bool VelvyPasswordStore::Delete(const std::string& id, std::string* error_out) {
@@ -552,6 +589,7 @@ bool VelvyPasswordStore::Delete(const std::string& id, std::string* error_out) {
     if (error_out) *error_out = "Password vault is locked.";
     return false;
   }
+  std::vector<StoredPasswordEntry> backup_entries = entries_;
   auto prev_size = entries_.size();
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                 [&id](const StoredPasswordEntry& e) {
@@ -559,9 +597,16 @@ bool VelvyPasswordStore::Delete(const std::string& id, std::string* error_out) {
                                 }),
                  entries_.end());
   if (entries_.size() == prev_size) {
+    SecureZeroEntries(backup_entries);
     return false;
   }
-  return PersistEncrypted(error_out);
+  if (!PersistEncrypted(error_out)) {
+    SecureZeroEntries(entries_);
+    entries_ = std::move(backup_entries);
+    return false;
+  }
+  SecureZeroEntries(backup_entries);
+  return true;
 }
 
 bool VelvyPasswordStore::ExportCsv(const base::FilePath& path,
@@ -598,7 +643,15 @@ bool VelvyPasswordStore::ImportCsv(const base::FilePath& path,
     if (error_out) *error_out = "Unable to read CSV file.";
     return false;
   }
+  // Strip UTF-8 BOM if exported by Excel/1Password/Chrome.
+  if (content.size() >= 3 &&
+      static_cast<unsigned char>(content[0]) == 0xEF &&
+      static_cast<unsigned char>(content[1]) == 0xBB &&
+      static_cast<unsigned char>(content[2]) == 0xBF) {
+    content.erase(0, 3);
+  }
   auto rows = ParseCsv(content);
+  SecureZeroString(content);
   if (rows.size() < 2) {
     if (error_out) *error_out = "CSV file contains no password rows.";
     return false;
@@ -617,6 +670,10 @@ bool VelvyPasswordStore::ImportCsv(const base::FilePath& path,
     if (error_out) *error_out = "CSV header must include url and password columns.";
     return false;
   }
+
+  std::vector<StoredPasswordEntry> backup_entries = entries_;
+  const bool prev_unlocked = unlocked_;
+  const bool prev_explicitly_locked = explicitly_locked_;
 
   int imported = 0;
   int skipped = 0;
@@ -674,8 +731,13 @@ bool VelvyPasswordStore::ImportCsv(const base::FilePath& path,
   }
 
   if (imported > 0 && !PersistEncrypted(error_out)) {
+    SecureZeroEntries(entries_);
+    entries_ = std::move(backup_entries);
+    unlocked_ = prev_unlocked;
+    explicitly_locked_ = prev_explicitly_locked;
     return false;
   }
+  SecureZeroEntries(backup_entries);
   if (count_out) *count_out = imported;
   if (skipped_out) *skipped_out = skipped;
   return true;

@@ -104,15 +104,16 @@ export const TabSwitcherModal: React.FC<Props> = ({
   const lastStepNonceRef = useRef<number>(stepNonce ?? 0);
   const queryEditedRef = useRef(false);
 
-  const activeSpace = snapshot.isPrivateWindow
-    ? {
-        id: 'private',
-        name: 'Private',
-        icon: '🕶️',
-        accentColor: '#9333ea'
-      }
-    : snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
-      snapshot.config.spaces[0];
+  const activeSpace =
+    snapshot.config.spaces.find((s) => s.id === snapshot.activeSpaceId) ||
+    (snapshot.isPrivateWindow
+      ? {
+          id: snapshot.activeSpaceId || 'space-private',
+          name: 'Private',
+          icon: '🕶️',
+          accentColor: '#9333ea'
+        }
+      : snapshot.config.spaces[0]);
 
   const compiledFilter = useMemo(() => compileRegexFilter(query), [query]);
 

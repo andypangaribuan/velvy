@@ -388,9 +388,14 @@ export function sanitizeBookmarkNodes(raw: unknown, depth = 0): BookmarkNode[] {
       });
     } else if (typeof obj.url === 'string' && obj.url.trim()) {
       const url = obj.url.trim();
+      const customTitle =
+        typeof obj.customTitle === 'string' && obj.customTitle.trim()
+          ? obj.customTitle.trim()
+          : undefined;
       out.push({
         id,
         title: title || url,
+        ...(customTitle ? { customTitle } : {}),
         url,
         iconUrl: typeof obj.iconUrl === 'string' && obj.iconUrl.trim() ? obj.iconUrl : undefined,
         createdAt

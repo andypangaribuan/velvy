@@ -1572,6 +1572,236 @@ try {
     `parts=${workTabPartition}/${personalTabPartition}, blank=${blankNoopenerSession?.ls}@${blankNoopenerPartition}, popup=${oauthPopupSession?.ls}, extWelcome=${extEmptySpaceSession?.ls}@${extEmptySpaceId === welcomeIsoSpaceId}, move=${movedTabSession?.ls}@${movedTabPartition}, chrome2web=${chromeToWebSession?.ls}@${chromeToWebPartition}`
   );
 
+  // 18f. Work Space Reopen & Cross-Space Partition Leak Guards:
+  //   (1) Exact user repro: Work has work-acct, Personal has personal-acct, switch to Work,
+  //       close ALL Work tabs (so TabStripModel falls back to Personal's tab while Work is on
+  //       WelcomeCanvas), then reopen in Work via new-tab, Cmd+Shift+T (reopenClosedTab), and
+  //       current-tab -> every reopened tab MUST stay in default partition (work-acct, never personal-acct).
+  //   (2) moveTabToSpace from Personal -> Work while viewing Personal MUST re-home to default partition.
+  //   (3) Work Favorite when a spaceRoutingRules rule routes the host to Personal MUST still open in
+  //       Work's default partition (never Personal's isolated partition).
+  const readSessionAtUrl = async (targetUrl) => {
+    let target = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(120);
+      const list = await fetchTargets(CDP_PORT);
+      target = list.find((t) => t.url === targetUrl);
+      if (target) break;
+    }
+    if (!target) return null;
+    const cdp = new CdpClient(target.webSocketDebuggerUrl);
+    try {
+      await cdp.connect();
+      for (let i = 0; i < 25; i++) {
+        const res = await cdp.eval('window.__velvySession || null');
+        if (res) return res;
+        await sleep(100);
+      }
+      return null;
+    } finally {
+      cdp.close();
+    }
+  };
+  const closeAllWorkTabs = async () => {
+    const s = await shell.eval('window.velvy.getSnapshot()');
+    for (const t of s.tabs.filter((x) => x.spaceId === 'space-work')) {
+      await shell.eval(`window.velvy.closeTab(${JSON.stringify(t.id)})`);
+      await sleep(80);
+    }
+    await sleep(150);
+  };
+
+  let workReopenNewSession = null;
+  let workReopenNewPart = '';
+  let workReopenClosedSession = null;
+  let workReopenClosedPart = '';
+  let workReopenCurrentSession = null;
+  let workReopenCurrentPart = '';
+  let movePersToWorkSession = null;
+  let movePersToWorkPart = '';
+  let movePersToWorkSpace = '';
+  let workFavVsRuleSession = null;
+  let workFavVsRulePart = '';
+  let workFavVsRuleSpace = '';
+
+  {
+    const snapOrig18f = await shell.eval('window.velvy.getSnapshot()');
+    const origRoutingRules = snapOrig18f.config.spaceRoutingRules || [];
+
+    // Ensure Personal has an awake tab in TabStripModel, then switch to Work and close all Work tabs
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(120);
+    await openAndReadSession(shell, '/session-check?tag=pers-keep-awake');
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(120);
+    await closeAllWorkTabs();
+
+    // (1a) Reopen via new-tab while Work is empty (0 Work tabs) and Personal is open
+    const reopenNewUrl = `${baseUrl}/session-check?tag=work-reopen-new`;
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(reopenNewUrl)}, 'new-tab')`);
+    workReopenNewSession = await readSessionAtUrl(reopenNewUrl);
+    const snapAfterNew = await shell.eval('window.velvy.getSnapshot()');
+    const newRec = snapAfterNew.tabs.find((t) => t.url === reopenNewUrl);
+    workReopenNewPart = newRec?.storagePartition || '';
+
+    // (1b) Close that Work tab (back to 0 Work tabs) -> Cmd+Shift+T (reopenClosedTab)
+    await closeAllWorkTabs();
+    await shell.eval(`window.velvy.reopenClosedTab('space-work')`);
+    workReopenClosedSession = await readSessionAtUrl(reopenNewUrl);
+    const snapAfterClosed = await shell.eval('window.velvy.getSnapshot()');
+    const closedRec = snapAfterClosed.tabs.find((t) => t.url === reopenNewUrl);
+    workReopenClosedPart = closedRec?.storagePartition || '';
+
+    // (1c) Close Work tabs again (0 Work tabs) -> openUrl(..., 'current-tab')
+    await closeAllWorkTabs();
+    const reopenCurUrl = `${baseUrl}/session-check?tag=work-reopen-current`;
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(reopenCurUrl)}, 'current-tab')`);
+    workReopenCurrentSession = await readSessionAtUrl(reopenCurUrl);
+    const snapAfterCur = await shell.eval('window.velvy.getSnapshot()');
+    const curRec = snapAfterCur.tabs.find((t) => t.url === reopenCurUrl);
+    workReopenCurrentPart = curRec?.storagePartition || '';
+
+    // (2) moveTabToSpace from Personal -> Work while STILL viewing Personal
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(120);
+    const moveBackUrl = `${baseUrl}/session-check?tag=move-pers-to-work`;
+    await openAndReadSession(shell, '/session-check?tag=move-pers-to-work');
+    const snapBeforeMoveBack = await shell.eval('window.velvy.getSnapshot()');
+    const persTabToMove = snapBeforeMoveBack.tabs.find((t) => t.url === moveBackUrl);
+    if (persTabToMove) {
+      await shell.eval(`window.velvy.moveTabToSpace(${JSON.stringify(persTabToMove.id)}, 'space-work')`);
+      await sleep(700);
+      movePersToWorkSession = await readSessionAtUrl(moveBackUrl);
+      const snapAfterMoveBack = await shell.eval('window.velvy.getSnapshot()');
+      const movedBackRec = snapAfterMoveBack.tabs.find((t) => t.id === persTabToMove.id);
+      movePersToWorkPart = movedBackRec?.storagePartition || '';
+      movePersToWorkSpace = movedBackRec?.spaceId || '';
+    }
+
+    // (3) Work Favorite when a spaceRoutingRules rule routes 127.0.0.1 to space-personal
+    const favUrl = `${baseUrl}/session-check?tag=work-fav-vs-rule`;
+    await shell.eval(`window.velvy.saveFavorite(${JSON.stringify({
+      spaceId: 'space-work',
+      title: 'Work Mail Fav',
+      url: favUrl,
+      keepAlive: false
+    })})`);
+    await sleep(150);
+    const snapWithFav = await shell.eval('window.velvy.getSnapshot()');
+    const workSpaceCfg = snapWithFav.config.spaces.find((s) => s.id === 'space-work');
+    const workFav = workSpaceCfg?.favorites?.find((f) => f.url === favUrl);
+    await shell.eval(`window.velvy.updateSettings(${JSON.stringify({
+      spaceRoutingRules: [...origRoutingRules, { id: 'rule-18f-test', pattern: '127.0.0.1', spaceId: 'space-personal' }]
+    })})`);
+    await sleep(150);
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(120);
+    await closeAllWorkTabs();
+    if (workFav) {
+      await shell.eval(`window.velvy.openFavorite('space-work', ${JSON.stringify(workFav.id)}, false)`);
+      workFavVsRuleSession = await readSessionAtUrl(favUrl);
+      const snapAfterFav = await shell.eval('window.velvy.getSnapshot()');
+      const favTabRec = snapAfterFav.tabs.find((t) => t.url === favUrl);
+      workFavVsRulePart = favTabRec?.storagePartition || '';
+      workFavVsRuleSpace = favTabRec?.spaceId || '';
+      await shell.eval(`window.velvy.deleteFavorite('space-work', ${JSON.stringify(workFav.id)})`);
+    }
+    await shell.eval(`window.velvy.updateSettings(${JSON.stringify({ spaceRoutingRules: origRoutingRules })})`);
+    await sleep(150);
+  }
+
+  record(
+    '18f. Work Space close-and-reopen, Personal->Work moveTabToSpace & Work Favorite vs routing rule stay isolated',
+    Boolean(
+      workReopenNewSession?.serverCookie?.includes('velvy_acct=work-acct') &&
+        !workReopenNewSession?.serverCookie?.includes('personal-acct') &&
+        workReopenNewSession?.ls === 'work-acct' &&
+        workReopenNewPart === 'default' &&
+        workReopenClosedSession?.serverCookie?.includes('velvy_acct=work-acct') &&
+        !workReopenClosedSession?.serverCookie?.includes('personal-acct') &&
+        workReopenClosedPart === 'default' &&
+        workReopenCurrentSession?.serverCookie?.includes('velvy_acct=work-acct') &&
+        !workReopenCurrentSession?.serverCookie?.includes('personal-acct') &&
+        workReopenCurrentPart === 'default' &&
+        movePersToWorkSpace === 'space-work' &&
+        movePersToWorkPart === 'default' &&
+        movePersToWorkSession?.serverCookie?.includes('velvy_acct=work-acct') &&
+        !movePersToWorkSession?.serverCookie?.includes('personal-acct') &&
+        workFavVsRuleSpace === 'space-work' &&
+        workFavVsRulePart === 'default' &&
+        workFavVsRuleSession?.serverCookie?.includes('velvy_acct=work-acct') &&
+        !workFavVsRuleSession?.serverCookie?.includes('personal-acct')
+    ),
+    `reopenNew=${workReopenNewSession?.ls}@${workReopenNewPart}, reopenClosed=${workReopenClosedSession?.ls}@${workReopenClosedPart}, reopenCur=${workReopenCurrentSession?.ls}@${workReopenCurrentPart}, moveBack=${movePersToWorkSession?.ls}@${movePersToWorkSpace}/${movePersToWorkPart}, favVsRule=${workFavVsRuleSession?.ls}@${workFavVsRuleSpace}/${workFavVsRulePart}`
+  );
+
+  // 18g. view-source: stays inside isolated Space, subdomain clearSiteData avoids DCHECK,
+  //      and deleteSpace purges tabs, closed-tab stack & spaceRoutingRules atomically.
+  let viewSourcePart = '';
+  let viewSourceSpace = '';
+  let clearSubdomainOk = false;
+  let deleteSpaceClean = false;
+  {
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(150);
+    const vsUrl = `view-source:${baseUrl}/session-check?tag=vs-pers`;
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(vsUrl)}, 'new-tab')`);
+    await sleep(600);
+    const snapVs = await shell.eval('window.velvy.getSnapshot()');
+    const vsTab = snapVs.tabs.find((t) => t.id === snapVs.activeTabId);
+    viewSourcePart = vsTab?.storagePartition || '';
+    viewSourceSpace = vsTab?.spaceId || '';
+    if (vsTab?.id) {
+      await shell.eval(`window.velvy.closeTab(${JSON.stringify(vsTab.id)})`);
+      await sleep(150);
+    }
+
+    // Subdomain clearSiteData must convert to eTLD+1 cleanly without DCHECK/crash
+    try {
+      await shell.eval(`window.velvy.clearSiteData('sub.example.com', 'space-personal')`);
+      clearSubdomainOk = proc.exitCode === null;
+    } catch {
+      clearSubdomainOk = false;
+    }
+
+    // Create a temporary Space, add a tab & routing rule pointing to it, then delete it
+    const beforeSpaces = (await shell.eval('window.velvy.getSnapshot()')).config.spaces.map((s) => s.id);
+    await shell.eval(
+      `window.velvy.createSpace({ name: 'Temp Audit Space', icon: '🧪', accent: '#10b981' })`
+    );
+    await sleep(200);
+    const snapCreated = await shell.eval('window.velvy.getSnapshot()');
+    const tempSpace = snapCreated.config.spaces.find((s) => !beforeSpaces.includes(s.id));
+    if (tempSpace) {
+      const origRules = snapCreated.config.spaceRoutingRules || [];
+      await shell.eval(
+        `window.velvy.updateSettings(${JSON.stringify({
+          spaceRoutingRules: [...origRules, { id: 'tmp-del-rule', pattern: 'tmp-del.internal', spaceId: tempSpace.id }]
+        })})`
+      );
+      await shell.eval(`window.velvy.switchSpace(${JSON.stringify(tempSpace.id)})`);
+      await sleep(150);
+      await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/session-check?tag=temp-del`)}, 'new-tab')`);
+      await sleep(500);
+      await shell.eval(`window.velvy.deleteSpace(${JSON.stringify(tempSpace.id)})`);
+      await sleep(300);
+      const snapDeleted = await shell.eval('window.velvy.getSnapshot()');
+      deleteSpaceClean =
+        snapDeleted.activeSpaceId !== tempSpace.id &&
+        !snapDeleted.config.spaces.some((s) => s.id === tempSpace.id) &&
+        !snapDeleted.tabs.some((t) => t.spaceId === tempSpace.id) &&
+        !(snapDeleted.config.spaceRoutingRules || []).some((r) => r.spaceId === tempSpace.id);
+    }
+  }
+  record(
+    '18g. view-source stays isolated, subdomain clearSiteData safe & deleteSpace cleans tabs/rules',
+    viewSourceSpace === 'space-personal' &&
+      viewSourcePart === 'velvy-space:space-personal' &&
+      clearSubdomainOk &&
+      deleteSpaceClean,
+    `vs=${viewSourceSpace}/${viewSourcePart}, clearSub=${clearSubdomainOk}, delSpace=${deleteSpaceClean}`
+  );
+
   // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
   loginCdp.close();
   shell.close();

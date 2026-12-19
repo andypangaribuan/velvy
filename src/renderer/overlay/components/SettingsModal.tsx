@@ -65,6 +65,7 @@ import {
 import {
   getSecureDnsProvider,
   MAX_CUSTOM_DOH_TEMPLATES,
+  normalizeSecureDnsConfig,
   parseCustomDohTemplates,
   resolveHostResolverConfig,
   SECURE_DNS_PROVIDERS
@@ -556,7 +557,10 @@ export const SettingsModal: React.FC<{
   );
   const bezelWidthTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingBezelWidthRef = useRef<number | null>(null);
-  const persistedSecureDns = snapshot.config.secureDns ?? DEFAULT_SECURE_DNS_CONFIG;
+  const persistedSecureDns = normalizeSecureDnsConfig(
+    snapshot.config.secureDns,
+    DEFAULT_SECURE_DNS_CONFIG
+  );
   const [customDnsDraft, setCustomDnsDraft] = useState(persistedSecureDns.customTemplates);
   const lastEnabledDnsModeRef = useRef<Exclude<SecureDnsMode, 'off'>>(
     persistedSecureDns.mode === 'secure' ? 'secure' : 'automatic'
@@ -588,6 +592,7 @@ export const SettingsModal: React.FC<{
   const [copiedUpdates, setCopiedUpdates] = useState(false);
   const [showHiddenEngineTools, setShowHiddenEngineTools] = useState(false);
   const [confirmReplaceApp, setConfirmReplaceApp] = useState(false);
+  const [installError, setInstallError] = useState<string | null>(null);
   const [passwordEditorState, setPasswordEditorState] = useState<{ passwordId?: string } | null>(
     null
   );
@@ -1167,12 +1172,15 @@ export const SettingsModal: React.FC<{
     const cleanedCustomUrl = /^https?:\/\//i.test(customSearchUrl.trim())
       ? customSearchUrl.trim()
       : '';
+    // Private windows carry only the synthetic `space-private` Space in
+    // `snapshot.config.spaces`, so never overwrite persisted Space routing rules
+    // from inside a Private window.
     await window.velvy.updateSettings({
       autoSleepMinutes: normalizedSleepMinutes,
       searchEngine,
       customSearchUrl: cleanedCustomUrl,
       defaultAppModePatterns: parsedPatterns,
-      spaceRoutingRules: cleanedRules,
+      ...(snapshot.isPrivateWindow ? {} : { spaceRoutingRules: cleanedRules }),
       shortcuts: overrides
     });
     if (!isMountedRef.current) return;
@@ -2889,6 +2897,11 @@ export const SettingsModal: React.FC<{
                       </div>
                     </div>
                   </div>
+                  {snapshot.isPrivateWindow ? (
+                    <div className="text-[11px] text-white/50">
+                      Open a standard browser window to import or export Space bookmarks.
+                    </div>
+                  ) : (
                   <div className="flex flex-wrap items-center gap-2">
                     <select
                       value={transferSpaceId}
@@ -2958,6 +2971,7 @@ export const SettingsModal: React.FC<{
                       Export HTML…
                     </button>
                   </div>
+                  )}
                   {bookmarksTransferNotice && (
                     <div
                       className={`px-2.5 py-1.5 rounded-lg text-[11px] border ${
@@ -5118,12 +5132,38 @@ export const SettingsModal: React.FC<{
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => void window.velvy.installAppUpdate()}
+                                  onClick={async () => {
+                                    setInstallError(null);
+                                    try {
+                                      const res = await window.velvy.installAppUpdate();
+                                      if (!isMountedRef.current) return;
+                                      if (!res.ok) {
+                                        setConfirmReplaceApp(false);
+                                        setInstallError(
+                                          res.error || 'Failed to start update installer.'
+                                        );
+                                      }
+                                    } catch (err) {
+                                      if (!isMountedRef.current) return;
+                                      setConfirmReplaceApp(false);
+                                      setInstallError(
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Failed to start update installer.'
+                                      );
+                                    }
+                                  }}
                                   className="px-3 py-1 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-medium transition-colors"
                                 >
                                   Confirm Replace &amp; Reopen
                                 </button>
                               </div>
+                            </div>
+                          )}
+                          {installError && (
+                            <div className="flex items-start gap-1.5 text-[11px] text-rose-200 px-2.5 py-1.5 rounded-lg bg-rose-500/12 border border-rose-400/30">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                              <span>{installError}</span>
                             </div>
                           )}
                         </div>

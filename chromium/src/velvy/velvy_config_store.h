@@ -43,7 +43,7 @@ class VelvyConfigStore {
                           const std::string& space_id);
   base::DictValue QueryHistory(const std::string& query, int limit) const;
   void DeleteHistoryEntry(const std::string& id);
-  void ClearHistory(const std::string& range);
+  int ClearHistory(const std::string& range);
 
   // Recent URLs helper (also stored inside config.json).
   void RecordRecentUrl(const std::string& url, const std::string& title);

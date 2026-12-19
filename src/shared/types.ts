@@ -36,6 +36,7 @@ export interface BookmarkEntry {
   id: string;
   type?: 'bookmark';
   title: string;
+  customTitle?: string;
   url: string;
   iconUrl?: string;
   createdAt: string;

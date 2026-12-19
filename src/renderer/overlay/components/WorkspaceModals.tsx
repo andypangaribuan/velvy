@@ -183,16 +183,18 @@ export const FavoriteEditorModal: React.FC<{
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
     if (!url.trim()) return;
-    void window.velvy.saveFavorite({
-      spaceId: state.spaceId,
-      id: existing?.id,
-      title: title.trim() || url.trim(),
-      url: url.trim(),
-      customIcon: customIcon.trim() || undefined,
-      appMode,
-      keepAlive,
-      preventAutoSleep
-    });
+    void window.velvy
+      .saveFavorite({
+        spaceId: state.spaceId,
+        id: existing?.id,
+        title: title.trim() || url.trim(),
+        url: url.trim(),
+        customIcon: customIcon.trim() || undefined,
+        appMode,
+        keepAlive,
+        preventAutoSleep
+      })
+      .then(() => window.velvy.hideOverlay());
   };
 
   return (
@@ -483,20 +485,24 @@ export const SpaceEditorModal: React.FC<{
   const onSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
     if (existing) {
-      void window.velvy.updateSpace({
-        id: existing.id,
-        name: name.trim() || existing.name,
-        icon: icon.trim() || '⚡',
-        accentColor,
-        isolatedSession: true
-      });
+      void window.velvy
+        .updateSpace({
+          id: existing.id,
+          name: name.trim() || existing.name,
+          icon: icon.trim() || '⚡',
+          accentColor,
+          isolatedSession: true
+        })
+        .then(() => window.velvy.hideOverlay());
     } else {
-      void window.velvy.createSpace({
-        name: name.trim() || 'New Space',
-        icon: icon.trim() || '⚡',
-        accentColor,
-        isolatedSession: true
-      });
+      void window.velvy
+        .createSpace({
+          name: name.trim() || 'New Space',
+          icon: icon.trim() || '⚡',
+          accentColor,
+          isolatedSession: true
+        })
+        .then(() => window.velvy.hideOverlay());
     }
   };
 

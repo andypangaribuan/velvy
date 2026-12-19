@@ -3,10 +3,12 @@
 #include "velvy/host/velvy_updater.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <unordered_map>
 #include <utility>
 
+#include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
@@ -134,13 +136,41 @@ bool IsValidSha256Hex(const std::string& raw) {
   return true;
 }
 
+bool IsSafeVersionString(const std::string& raw) {
+  if (raw.empty() || raw.size() > 64 || raw.find("..") != std::string::npos) {
+    return false;
+  }
+  for (char c : raw) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                    (c >= 'A' && c <= 'Z') || c == '.' || c == '-' ||
+                    c == '+' || c == '_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
 bool IsTrustedReleaseDownloadUrl(const std::string& raw) {
   GURL u(raw);
   if (!u.is_valid() || !u.SchemeIs("https")) return false;
-  std::string h = base::ToLowerASCII(u.host());
-  return h == "github.com" || h == "objects.githubusercontent.com" ||
-         h == "release-assets.githubusercontent.com" ||
-         base::EndsWith(h, ".githubusercontent.com");
+  const std::string h = base::ToLowerASCII(u.host());
+  if (h == "github.com") {
+    return base::StartsWith(u.path(), "/andypangaribuan/velvy/releases/",
+                            base::CompareCase::INSENSITIVE_ASCII);
+  }
+  return h == "objects.githubusercontent.com" ||
+         h == "release-assets.githubusercontent.com";
+}
+
+std::string ComputeStreamingSha256Hex(const base::FilePath& file_path) {
+  base::File f(file_path, base::File::FLAG_OPEN | base::File::FLAG_READ);
+  if (!f.IsValid()) {
+    return "";
+  }
+  std::array<uint8_t, crypto::hash::kSha256Size> digest{};
+  if (!crypto::hash::HashFile(crypto::hash::kSha256, &f, digest)) {
+    return "";
+  }
+  return base::ToLowerASCII(base::HexEncode(digest));
 }
 
 }  // namespace
@@ -156,7 +186,33 @@ VelvyUpdater::VelvyUpdater() {
 }
 VelvyUpdater::~VelvyUpdater() {
   if (!installing_update_) {
+    CleanupDownloadedZip();
     CleanupStagedDir();
+  }
+}
+
+void VelvyUpdater::ResolvePendingCheckCallback() {
+  if (pending_check_callback_) {
+    auto cb = std::move(pending_check_callback_);
+    std::move(cb).Run(BuildStateDict());
+  }
+}
+
+void VelvyUpdater::ResolvePendingDownloadCallback() {
+  if (pending_download_callback_) {
+    auto cb = std::move(pending_download_callback_);
+    std::move(cb).Run(BuildStateDict());
+  }
+}
+
+void VelvyUpdater::CleanupDownloadedZip() {
+  if (!downloaded_zip_path_.empty()) {
+    base::DeleteFile(downloaded_zip_path_);
+    downloaded_zip_path_.clear();
+  }
+  if (!downloaded_zip_dir_.empty()) {
+    base::DeletePathRecursively(downloaded_zip_dir_);
+    downloaded_zip_dir_.clear();
   }
 }
 
@@ -277,6 +333,10 @@ void VelvyUpdater::CheckForUpdates(
     if (callback) std::move(callback).Run(BuildStateDict());
     return;
   }
+  manifest_loader_.reset();
+  ResolvePendingCheckCallback();
+  pending_check_callback_ = std::move(callback);
+
   status_ = "checking";
   error_.clear();
   NotifyChanged();
@@ -298,15 +358,13 @@ void VelvyUpdater::CheckForUpdates(
   manifest_loader_->DownloadToString(
       raw_factory,
       base::BindOnce(&VelvyUpdater::OnManifestFetched, base::Unretained(this),
-                     std::move(loader_factory), /*allow_api_fallback=*/true,
-                     std::move(callback)),
+                     std::move(loader_factory), /*allow_api_fallback=*/true),
       512 * 1024);
 }
 
 void VelvyUpdater::OnManifestFetched(
     scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     bool allow_api_fallback,
-    base::OnceCallback<void(base::DictValue)> callback,
     std::optional<std::string> body) {
   manifest_loader_.reset();
   checked_at_ = VelvyConfigStore::CurrentIsoTimestamp();
@@ -314,14 +372,14 @@ void VelvyUpdater::OnManifestFetched(
   if (!body.has_value() || body->empty()) {
     if (allow_api_fallback && loader_factory) {
       FetchGithubApiFallback(std::move(loader_factory),
-                             /*manifest_failed=*/true, std::move(callback));
+                             /*manifest_failed=*/true);
       return;
     }
     status_ = "error";
     available_.reset();
     error_ = "Could not reach GitHub Releases. Please check your connection.";
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -330,28 +388,28 @@ void VelvyUpdater::OnManifestFetched(
   if (!parsed.has_value()) {
     if (allow_api_fallback && loader_factory) {
       FetchGithubApiFallback(std::move(loader_factory),
-                             /*manifest_failed=*/true, std::move(callback));
+                             /*manifest_failed=*/true);
       return;
     }
     status_ = "error";
     error_ = "Invalid update manifest returned from GitHub Releases.";
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
   const std::string* ver = parsed->FindString("version");
-  if (!ver || ver->empty()) {
+  if (!ver || ver->empty() || !IsSafeVersionString(*ver)) {
     if (allow_api_fallback && loader_factory) {
       FetchGithubApiFallback(std::move(loader_factory),
-                             /*manifest_failed=*/true, std::move(callback));
+                             /*manifest_failed=*/true);
       return;
     }
     status_ = "up-to-date";
     available_.reset();
     error_.clear();
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -402,12 +460,12 @@ void VelvyUpdater::OnManifestFetched(
     }
     const bool can_replace = CanSelfReplaceAppBundle(nullptr);
     rel.can_auto_install =
-        can_replace && !rel.zip_url.empty() && rel.sha256.size() == 64;
+        can_replace && !rel.zip_url.empty() && IsValidSha256Hex(rel.sha256);
     available_ = std::move(rel);
     status_ = "available";
     error_.clear();
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -415,8 +473,7 @@ void VelvyUpdater::OnManifestFetched(
   // Releases API once so fresh releases aren't hidden by GitHub's /latest
   // redirect edge cache.
   if (allow_api_fallback && loader_factory) {
-    FetchGithubApiFallback(std::move(loader_factory), /*manifest_failed=*/false,
-                           std::move(callback));
+    FetchGithubApiFallback(std::move(loader_factory), /*manifest_failed=*/false);
     return;
   }
 
@@ -424,13 +481,12 @@ void VelvyUpdater::OnManifestFetched(
   status_ = "up-to-date";
   error_.clear();
   NotifyChanged();
-  if (callback) std::move(callback).Run(BuildStateDict());
+  ResolvePendingCheckCallback();
 }
 
 void VelvyUpdater::FetchGithubApiFallback(
     scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
-    bool manifest_failed,
-    base::OnceCallback<void(base::DictValue)> callback) {
+    bool manifest_failed) {
   auto req = std::make_unique<network::ResourceRequest>();
   req->url = GURL(kGitHubApiLatestUrl);
   req->method = "GET";
@@ -448,15 +504,13 @@ void VelvyUpdater::FetchGithubApiFallback(
   manifest_loader_->DownloadToString(
       raw_factory,
       base::BindOnce(&VelvyUpdater::OnGithubApiFetched, base::Unretained(this),
-                     std::move(loader_factory), manifest_failed,
-                     std::move(callback)),
+                     std::move(loader_factory), manifest_failed),
       512 * 1024);
 }
 
 void VelvyUpdater::OnGithubApiFetched(
     scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     bool manifest_failed,
-    base::OnceCallback<void(base::DictValue)> callback,
     std::optional<std::string> body) {
   int http_code = 0;
   if (manifest_loader_ && manifest_loader_->ResponseInfo() &&
@@ -471,7 +525,7 @@ void VelvyUpdater::OnGithubApiFetched(
     status_ = "up-to-date";
     error_.clear();
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -490,7 +544,7 @@ void VelvyUpdater::OnGithubApiFetched(
       error_.clear();
     }
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -505,7 +559,7 @@ void VelvyUpdater::OnGithubApiFetched(
       error_.clear();
     }
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -515,7 +569,7 @@ void VelvyUpdater::OnGithubApiFetched(
     status_ = "up-to-date";
     error_.clear();
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -523,12 +577,12 @@ void VelvyUpdater::OnGithubApiFetched(
   if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V')) ver.erase(0, 1);
 
   const std::string cur = GetAppBundleVersion();
-  if (CompareSemVer(ver, cur) <= 0) {
+  if (!IsSafeVersionString(ver) || CompareSemVer(ver, cur) <= 0) {
     available_.reset();
     status_ = "up-to-date";
     error_.clear();
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingCheckCallback();
     return;
   }
 
@@ -577,8 +631,7 @@ void VelvyUpdater::OnGithubApiFetched(
     manifest_loader_->DownloadToString(
         raw_factory,
         base::BindOnce(&VelvyUpdater::OnManifestFetched, base::Unretained(this),
-                       std::move(loader_factory), /*allow_api_fallback=*/false,
-                       std::move(callback)),
+                       std::move(loader_factory), /*allow_api_fallback=*/false),
         512 * 1024);
     return;
   }
@@ -602,20 +655,42 @@ void VelvyUpdater::OnGithubApiFetched(
   status_ = "available";
   error_.clear();
   NotifyChanged();
-  if (callback) std::move(callback).Run(BuildStateDict());
+  ResolvePendingCheckCallback();
 }
 
 void VelvyUpdater::DownloadUpdate(
     scoped_refptr<network::SharedURLLoaderFactory> loader_factory,
     base::OnceCallback<void(base::DictValue)> callback) {
   if (!loader_factory || !available_.has_value() ||
-      available_->zip_url.empty()) {
+      !available_->can_auto_install ||
+      !IsValidSha256Hex(available_->sha256) ||
+      !IsTrustedReleaseDownloadUrl(available_->zip_url)) {
     status_ = "error";
-    error_ = "No downloadable release archive available.";
+    error_ =
+        "Verified release archive with SHA-256 checksum is unavailable for auto-install.";
     NotifyChanged();
     if (callback) std::move(callback).Run(BuildStateDict());
     return;
   }
+
+  ++local_stage_nonce_;
+  download_loader_.reset();
+  ResolvePendingDownloadCallback();
+  CleanupDownloadedZip();
+  CleanupStagedDir();
+
+  base::FilePath dl_dir;
+  if (!base::CreateNewTempDirectory("velvy-dl-", &dl_dir)) {
+    status_ = "error";
+    error_ = "Failed to create secure temporary download directory.";
+    NotifyChanged();
+    if (callback) std::move(callback).Run(BuildStateDict());
+    return;
+  }
+  downloaded_zip_dir_ = dl_dir;
+  const base::FilePath dest = dl_dir.Append("update.zip");
+  const uint64_t nonce = local_stage_nonce_;
+  pending_download_callback_ = std::move(callback);
 
   status_ = "downloading";
   progress_ = 0;
@@ -624,12 +699,6 @@ void VelvyUpdater::DownloadUpdate(
   error_.clear();
   NotifyChanged();
 
-  base::FilePath temp_dir;
-  base::GetTempDir(&temp_dir);
-  base::FilePath dest =
-      temp_dir.Append("velvy-update-" + available_->version + ".zip");
-  base::DeleteFile(dest);
-
   auto req = std::make_unique<network::ResourceRequest>();
   req->url = GURL(available_->zip_url);
   req->method = "GET";
@@ -637,6 +706,7 @@ void VelvyUpdater::DownloadUpdate(
   req->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
   req->headers.SetHeader("User-Agent", "Velvy/" + GetAppBundleVersion());
 
+  constexpr int64_t kMaxUpdateZipBytes = 512LL * 1024LL * 1024LL;
   download_loader_ = network::SimpleURLLoader::Create(
       std::move(req), MISSING_TRAFFIC_ANNOTATION);
   download_loader_->SetOnDownloadProgressCallback(
@@ -645,8 +715,8 @@ void VelvyUpdater::DownloadUpdate(
   download_loader_->DownloadToFile(
       loader_factory.get(),
       base::BindOnce(&VelvyUpdater::OnDownloadComplete, base::Unretained(this),
-                     std::move(callback)),
-      dest);
+                     nonce),
+      dest, kMaxUpdateZipBytes);
 }
 
 void VelvyUpdater::OnDownloadProgress(uint64_t current) {
@@ -658,25 +728,39 @@ void VelvyUpdater::OnDownloadProgress(uint64_t current) {
   NotifyChanged();
 }
 
-void VelvyUpdater::OnDownloadComplete(
-    base::OnceCallback<void(base::DictValue)> callback,
-    base::FilePath path) {
+void VelvyUpdater::OnDownloadComplete(uint64_t expected_nonce,
+                                      base::FilePath path) {
   const GURL final_url =
       download_loader_ ? download_loader_->GetFinalURL() : GURL();
   download_loader_.reset();
-  if (final_url.is_valid() && !IsTrustedReleaseDownloadUrl(final_url.spec())) {
+  if (expected_nonce != local_stage_nonce_) {
     if (!path.empty()) base::DeleteFile(path);
+    ResolvePendingDownloadCallback();
+    return;
+  }
+  if (!final_url.is_valid() || !IsTrustedReleaseDownloadUrl(final_url.spec())) {
+    if (!path.empty()) base::DeleteFile(path);
+    CleanupDownloadedZip();
     status_ = "error";
-    error_ = "Blocked untrusted redirect host during update download.";
+    error_ = "Blocked untrusted or unverified redirect host during update download.";
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingDownloadCallback();
     return;
   }
   if (path.empty() || !base::PathExists(path)) {
+    CleanupDownloadedZip();
     status_ = "error";
     error_ = "Update download failed.";
     NotifyChanged();
-    if (callback) std::move(callback).Run(BuildStateDict());
+    ResolvePendingDownloadCallback();
+    return;
+  }
+  if (!available_.has_value() || !IsValidSha256Hex(available_->sha256)) {
+    CleanupDownloadedZip();
+    status_ = "error";
+    error_ = "Missing verified SHA-256 digest — download rejected for security.";
+    NotifyChanged();
+    ResolvePendingDownloadCallback();
     return;
   }
 
@@ -684,33 +768,43 @@ void VelvyUpdater::OnDownloadComplete(
   progress_ = 100;
   NotifyChanged();
 
-  if (available_.has_value() && !available_->sha256.empty()) {
-    std::string bytes;
-    if (!base::ReadFileToString(path, &bytes)) {
-      base::DeleteFile(path);
-      status_ = "error";
-      error_ = "Unable to read downloaded archive for SHA-256 verification.";
-      NotifyChanged();
-      if (callback) std::move(callback).Run(BuildStateDict());
-      return;
-    }
-    auto digest = crypto::hash::Sha256(bytes);
-    std::string hex = base::ToLowerASCII(base::HexEncode(digest));
-    if (hex != available_->sha256) {
-      base::DeleteFile(path);
-      status_ = "error";
-      error_ = "SHA-256 checksum mismatch — download rejected for security.";
-      NotifyChanged();
-      if (callback) std::move(callback).Run(BuildStateDict());
-      return;
-    }
-  }
-
-  downloaded_zip_path_ = path;
-  status_ = "ready";
-  error_.clear();
-  NotifyChanged();
-  if (callback) std::move(callback).Run(BuildStateDict());
+  const std::string expected_sha = available_->sha256;
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+      base::BindOnce(&ComputeStreamingSha256Hex, path),
+      base::BindOnce(
+          [](VelvyUpdater* self, uint64_t nonce, base::FilePath zip_path,
+             std::string expected_hex, std::string actual_hex) {
+            if (nonce != self->local_stage_nonce_) {
+              base::DeleteFile(zip_path);
+              self->ResolvePendingDownloadCallback();
+              return;
+            }
+            if (actual_hex.empty()) {
+              self->CleanupDownloadedZip();
+              self->status_ = "error";
+              self->error_ =
+                  "Unable to read downloaded archive for SHA-256 verification.";
+              self->NotifyChanged();
+              self->ResolvePendingDownloadCallback();
+              return;
+            }
+            if (actual_hex != expected_hex) {
+              self->CleanupDownloadedZip();
+              self->status_ = "error";
+              self->error_ =
+                  "SHA-256 checksum mismatch — download rejected for security.";
+              self->NotifyChanged();
+              self->ResolvePendingDownloadCallback();
+              return;
+            }
+            self->downloaded_zip_path_ = zip_path;
+            self->status_ = "ready";
+            self->error_.clear();
+            self->NotifyChanged();
+            self->ResolvePendingDownloadCallback();
+          },
+          base::Unretained(this), expected_nonce, path, expected_sha));
 }
 
 void VelvyUpdater::PrepareLocalUpdate(
@@ -762,10 +856,8 @@ void VelvyUpdater::PrepareLocalUpdate(
   }
 
   download_loader_.reset();
-  if (!downloaded_zip_path_.empty()) {
-    base::DeleteFile(downloaded_zip_path_);
-    downloaded_zip_path_.clear();
-  }
+  ResolvePendingDownloadCallback();
+  CleanupDownloadedZip();
   CleanupStagedDir();
 
   base::FilePath staging_dir;
@@ -860,10 +952,7 @@ void VelvyUpdater::PrepareLocalUpdate(
 base::DictValue VelvyUpdater::CancelDownload() {
   ++local_stage_nonce_;
   download_loader_.reset();
-  if (!downloaded_zip_path_.empty()) {
-    base::DeleteFile(downloaded_zip_path_);
-    downloaded_zip_path_.clear();
-  }
+  CleanupDownloadedZip();
   CleanupStagedDir();
   const bool was_local =
       available_.has_value() && available_->release_url.empty();
@@ -876,13 +965,24 @@ base::DictValue VelvyUpdater::CancelDownload() {
   total_bytes_ = 0;
   error_.clear();
   NotifyChanged();
+  ResolvePendingDownloadCallback();
   return BuildStateDict();
 }
 
 base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
   base::DictValue res;
+  if (installing_update_ || status_ != "ready") {
+    res.Set("ok", false);
+    res.Set("error", installing_update_
+                         ? "Update installation is already in progress."
+                         : "No verified update package is ready to install.");
+    return res;
+  }
   std::string reason;
   if (!CanSelfReplaceAppBundle(&reason)) {
+    status_ = "error";
+    error_ = reason;
+    NotifyChanged();
     res.Set("ok", false);
     res.Set("error", reason);
     return res;
@@ -890,14 +990,20 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
 
   const bool has_staged_app =
       !staged_app_path_.empty() && base::DirectoryExists(staged_app_path_);
-  const bool has_zip =
-      !downloaded_zip_path_.empty() && base::PathExists(downloaded_zip_path_);
-  if (!has_staged_app && !has_zip) {
+  const bool has_verified_zip =
+      !downloaded_zip_path_.empty() && base::PathExists(downloaded_zip_path_) &&
+      available_.has_value() && available_->can_auto_install &&
+      IsValidSha256Hex(available_->sha256);
+  if (!has_staged_app && !has_verified_zip) {
+    status_ = "error";
+    error_ = "No verified update package ready to install.";
+    NotifyChanged();
     res.Set("ok", false);
-    res.Set("error", "No verified update package ready to install.");
+    res.Set("error", error_);
     return res;
   }
 
+  installing_update_ = true;
   status_ = "installing";
   NotifyChanged();
 
@@ -909,6 +1015,7 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
           : SpawnSelfUpdateHelper(downloaded_zip_path_, GetAppBundlePath(),
                                   &err);
   if (!spawned) {
+    installing_update_ = false;
     status_ = "error";
     error_ = err;
     NotifyChanged();
@@ -916,7 +1023,6 @@ base::DictValue VelvyUpdater::InstallDownloadedUpdate() {
     res.Set("error", err);
     return res;
   }
-  installing_update_ = true;
   res.Set("ok", true);
   return res;
 }
@@ -1061,7 +1167,8 @@ base::ListValue VelvyUpdater::BuildTechStackItems() const {
 
   std::string velvy_latest = latest_velvy_version_;
   std::string velvy_status = tech_velvy_status_;
-  if (velvy_status == "idle" && available_.has_value()) {
+  if (velvy_status == "idle" && available_.has_value() &&
+      CompareSemVer(available_->version, velvy_ver) > 0) {
     velvy_latest = available_->version;
     velvy_status = "update-available";
   }
@@ -1118,6 +1225,14 @@ void VelvyUpdater::CheckTechStackUpdates(
   const uint64_t gen = tech_check_generation_;
   tech_loaders_.clear();
   pending_tech_checks_ = 0;
+  if (tech_check_callback_) {
+    base::DictValue prev_res;
+    prev_res.Set("checkedAt", tech_stack_checked_at_);
+    prev_res.Set("items", BuildTechStackItems());
+    prev_res.Set("updatesCount", 0);
+    prev_res.Set("errorsCount", 0);
+    std::move(tech_check_callback_).Run(std::move(prev_res));
+  }
   tech_check_callback_ = std::move(callback);
 
   LoadTechLibrariesFromDisk();
@@ -1334,7 +1449,9 @@ void VelvyUpdater::CheckTechStackUpdates(
                             CompareSemVer(ver, cur) > 0 ? "update-available"
                                                         : "latest";
                         self->tech_velvy_error_.clear();
-                      } else if (self->available_.has_value()) {
+                      } else if (self->available_.has_value() &&
+                                 CompareSemVer(self->available_->version, cur) >
+                                     0) {
                         self->latest_velvy_version_ = self->available_->version;
                         self->tech_velvy_status_ = "update-available";
                         self->tech_velvy_error_.clear();

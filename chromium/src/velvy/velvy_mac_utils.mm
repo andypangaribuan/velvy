@@ -489,17 +489,39 @@ bool RunMacSubprocess(NSString* executable,
 }
 
 base::FilePath FindExtractedAppBundleInDir(const base::FilePath& dir) {
+  const base::FilePath abs_cur = base::MakeAbsoluteFilePath(GetAppBundlePath());
+  auto is_valid_candidate = [&](const base::FilePath& p) -> bool {
+    if (p.empty() || base::IsLink(p) || !base::DirectoryExists(p)) {
+      return false;
+    }
+    if (!abs_cur.empty()) {
+      base::FilePath abs_p = base::MakeAbsoluteFilePath(p);
+      if (!abs_p.empty() && abs_p == abs_cur) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   base::FilePath direct = dir.Append("Velvy.app");
-  if (base::DirectoryExists(direct)) {
+  if (is_valid_candidate(direct)) {
     return direct;
   }
   base::FileEnumerator e1(dir, false, base::FileEnumerator::DIRECTORIES);
   for (base::FilePath entry = e1.Next(); !entry.empty(); entry = e1.Next()) {
+    // Skip symlinks (e.g. DMG `Applications -> /Applications` alias) so we
+    // never traverse outside the extracted/mounted volume or match the running app!
+    if (base::IsLink(entry)) {
+      continue;
+    }
     if (base::ToLowerASCII(entry.Extension()) == ".app") {
-      return entry;
+      if (is_valid_candidate(entry)) {
+        return entry;
+      }
+      continue;
     }
     base::FilePath nested = entry.Append("Velvy.app");
-    if (base::DirectoryExists(nested)) {
+    if (is_valid_candidate(nested)) {
       return nested;
     }
   }

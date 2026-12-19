@@ -24,7 +24,8 @@ npm install
 | `./.taskfile check` | Runs `npm run typecheck && npm run build && npm run check:bridge` (TS 7 check, Vite 8 WebUI build, and 100% `IPC.*` bridge coverage audit). |
 | `./.taskfile compile` (`npm run chromium:compile`) | Fast incremental C++ Ninja compile + bundles `out/chromium-ui/` into `release/mac-arm64/Velvy.app` (skips `.dmg`/`.zip` packaging). |
 | `./.taskfile test` (`npm run chromium:test`) | Runs the full automated isolated Chromium regression suite (`chromium/tests/`, 3 suites / 54 checks, including the release-blocking Isolated Spaces checks `#18d`, `#18e`, `#19b`, `#20b`, `#21`) against `release/mac-arm64/Velvy.app` (supports `--offline` / `VELVY_OFFLINE=1`). |
-| `./.taskfile build` | Interactive release pipeline: checks latest GitHub release, prompts for next version, runs `check` → `chromium:build` (`.app` + `.dmg` + `.zip` + `latest.json` + `SHA256SUMS.txt`) → automated `chromium:test` gate → stages all 4 upload-ready files into `.github-release/`. |
+| `./.taskfile build` | Interactive release pipeline: checks latest GitHub release, prompts for next version & optional release notes, runs `check` → `chromium:build` (`.app` + `.dmg` + `.zip` + `latest.json` + `SHA256SUMS.txt`) → mandatory `chromium:test` gate → stages all 4 upload-ready files into `.github-release/`. |
+| `./.taskfile upload` | Pre-flight checks GitHub auth (`gh` CLI, `GITHUB_TOKEN`, or macOS Git Keychain), runs the full `./.taskfile build` + mandatory Isolated Spaces test gate (version & optional release notes prompt), then creates/updates the GitHub Release `v<ver>` and uploads all `.github-release/` files (with `latest.json` uploaded last). |
 | `npm run chromium:fetch` | Fetches or updates the pinned upstream Chromium checkout (`chromium/CHROMIUM_VERSION`) in `~/ark/velvy-chromium` and applies `chromium/patches/`. |
 | `npm run chromium:build` | Full non-interactive Chromium compile + `.dmg`/`.zip` packaging + release manifest generation into `release/`. |
 | `npm run tech` (`./tech-stack.sh`) | Prints exact pinned & packaged Chromium engine versions and UI toolchain versions. |
@@ -59,7 +60,7 @@ To build and stage a new release:
    - `Velvy-<ver>-arm64.zip`
    - `latest.json`
    - `SHA256SUMS.txt`
-2. Upload all 4 files from `.github-release/` to a GitHub Release with tag `v<ver>` (via the GitHub web UI or `gh release create v<ver> .github-release/*`), then commit the updated `package.json` and `package-lock.json`.
+2. Upload all 4 files from `.github-release/` to a GitHub Release with tag `v<ver>` (or run `./.taskfile upload` to build, pass the mandatory test gate, and publish directly to GitHub Releases in one step), then commit & push the updated `package.json` and `package-lock.json`.
 
 In-app updates verify SHA-256, validate `Info.plist` (`studio.supervise.velvy` + expected version), extract via `/usr/bin/ditto`, and atomically replace & relaunch `Velvy.app` (with automatic backup rollback on failure, or DMG fallback when running from a read-only/translocated location).
 

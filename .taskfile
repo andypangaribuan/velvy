@@ -13,6 +13,7 @@ function main {
     "compile  incremental C++ + UI compile (skips .dmg/.zip packaging)"
     "test     run automated Chromium regression tests (Velvy.app)"
     "build    build & test Chromium release into .github-release/"
+    "upload   build, test & upload .github-release/ to GitHub Release"
   )
 
   local selected="$1"
@@ -29,7 +30,8 @@ function main {
     compile) _compile ;;
     test|test-chromium) _test "$@" ;;
     build) _build "$@" ;;
-    *) echo "unknown option: $selected" ;;
+    upload) _upload "$@" ;;
+    *) echo "unknown option: $selected" >&2; return 1 ;;
   esac
 }
 
@@ -52,8 +54,8 @@ function _test {
 
 
 function _fetch_github_latest_version {
-  local owner="andypangaribuan"
-  local repo="velvy"
+  local owner="${_GH_OWNER:-andypangaribuan}"
+  local repo="${_GH_REPO:-velvy}"
   local tag=""
 
   # 1. Try GitHub Releases latest API (fast 6s timeout)
@@ -149,10 +151,11 @@ function _compare_semver {
 # Populates _RELEASE_NEXT_VER and _RELEASE_NOTES and bumps package.json if needed.
 function _prepare_release_version {
   local arg_version="${1:-}"
+  _resolve_github_repo
   local local_ver
   local_ver=$(node -p "require('./package.json').version" 2>/dev/null || echo "0.1.0")
 
-  echo "Checking latest release on GitHub (andypangaribuan/velvy)..."
+  echo "Checking latest release on GitHub (${_GH_OWNER}/${_GH_REPO})..."
   local gh_tag
   gh_tag=$(_fetch_github_latest_version)
   local gh_ver="${gh_tag#v}"
@@ -180,7 +183,11 @@ function _prepare_release_version {
 
   local input_ver="$arg_version"
   if [[ -z "$input_ver" ]]; then
-    read -r -p "Next version [${preferred_ver}]: " input_ver
+    if ! read -r -p "Next version [${preferred_ver}]: " input_ver; then
+      echo "" >&2
+      echo "Aborted." >&2
+      return 1
+    fi
   fi
   local next_ver="${input_ver:-$preferred_ver}"
   next_ver="${next_ver#v}"
@@ -192,7 +199,12 @@ function _prepare_release_version {
 
   if [[ -n "$gh_ver" && "$(_compare_semver "$next_ver" "$gh_ver")" != "1" ]]; then
     echo "Warning: v${next_ver} is not newer than GitHub latest (${gh_tag})."
-    read -r -p "Continue anyway? [y/N]: " confirm_old
+    local confirm_old=""
+    if ! read -r -p "Continue anyway? [y/N]: " confirm_old; then
+      echo "" >&2
+      echo "Aborted." >&2
+      return 1
+    fi
     if [[ ! "$confirm_old" =~ ^[Yy]$ ]]; then
       echo "Aborted."
       return 1
@@ -200,9 +212,14 @@ function _prepare_release_version {
   fi
 
   local release_notes="${VELVY_RELEASE_NOTES:-}"
-  if [[ -z "$release_notes" && -z "$arg_version" ]]; then
-    read -r -p "Release notes (optional, Enter for default): " release_notes
+  if [[ -z "${VELVY_RELEASE_NOTES+x}" && -t 0 ]]; then
+    if ! read -r -p "Release notes (optional, Enter for default): " release_notes; then
+      echo "" >&2
+      echo "Aborted." >&2
+      return 1
+    fi
   fi
+  release_notes=$(printf '%s' "$release_notes" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 
   echo ""
   if [[ "$next_ver" != "$local_ver" ]]; then
@@ -242,13 +259,446 @@ function _finalize_github_release {
   echo ""
   echo "Release v${next_ver} (Chromium arm64) ready in ${out_dir}/:"
   ls -lh "$out_dir"
+  if [[ "${_SKIP_MANUAL_PUBLISH_HINT:-0}" != "1" ]]; then
+    echo ""
+    echo "Publish steps:"
+    echo "  1. Upload all 4 files from ${out_dir}/ to GitHub Release tag v${next_ver}"
+    echo "     (or run: ./.taskfile upload ${next_ver})"
+    echo "  2. Commit version bump: git add package.json package-lock.json && git commit -m \"chore: release v${next_ver}\""
+    echo "  3. Local app bundle   : release/mac-arm64/Velvy.app"
+    echo "  4. First-time unsigned: xattr -cr /Applications/Velvy.app"
+  fi
+}
+
+
+function _resolve_github_repo {
+  _GH_OWNER="${VELVY_GITHUB_OWNER:-}"
+  _GH_REPO="${VELVY_GITHUB_REPO:-}"
+  if [[ -z "$_GH_OWNER" || -z "$_GH_REPO" ]]; then
+    local remote_url
+    remote_url=$(git remote get-url origin 2>/dev/null || true)
+    local parsed
+    parsed=$(node -e '
+      const u = (process.argv[1] || "").trim();
+      const m = /github\.com[:\/]([^\/]+)\/([^\/]+?)(?:\.git)?$/i.exec(u);
+      if (m) process.stdout.write(`${m[1]}|${m[2]}`);
+    ' "$remote_url")
+    if [[ -n "$parsed" ]]; then
+      IFS='|' read -r _GH_OWNER _GH_REPO <<< "$parsed"
+    fi
+  fi
+  _GH_OWNER="${_GH_OWNER:-andypangaribuan}"
+  _GH_REPO="${_GH_REPO:-velvy}"
+}
+
+
+function _resolve_github_token {
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    printf '%s' "$GH_TOKEN"
+    return 0
+  fi
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    printf '%s' "$GITHUB_TOKEN"
+    return 0
+  fi
+  local cred_out
+  cred_out=$(printf 'protocol=https\nhost=github.com\npath=%s/%s.git\n\n' "$_GH_OWNER" "$_GH_REPO" | GIT_TERMINAL_PROMPT=0 git -c credential.interactive=never credential fill 2>/dev/null || true)
+  if [[ -n "$cred_out" ]]; then
+    printf '%s\n' "$cred_out" | awk -F= '$1=="password"{sub(/^password=/,""); print; exit}'
+  fi
+}
+
+
+function _github_api_request {
+  local method="$1"
+  local url="$2"
+  local body_file="${3:-}"
+  local resp_file="$4"
+
+  local http_code=""
+  if [[ -n "$body_file" ]]; then
+    http_code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\nheader = "X-GitHub-Api-Version: 2022-11-28"\nheader = "User-Agent: Velvy-Release-Tool"\nheader = "Content-Type: application/json"\n' "$_GH_TOKEN" | \
+      curl -sS -K - -X "$method" --data-binary "@${body_file}" -o "$resp_file" -w "%{http_code}" "$url")
+  else
+    http_code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\nheader = "X-GitHub-Api-Version: 2022-11-28"\nheader = "User-Agent: Velvy-Release-Tool"\n' "$_GH_TOKEN" | \
+      curl -sS -K - -X "$method" -o "$resp_file" -w "%{http_code}" "$url")
+  fi
+  printf '%s' "$http_code"
+}
+
+
+function _check_github_upload_auth {
+  _GH_UPLOAD_MODE=""
+  _GH_TOKEN=""
+
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    _GH_UPLOAD_MODE="gh"
+    echo "  GitHub upload auth : OK (gh CLI)"
+    return 0
+  fi
+
+  _GH_TOKEN=$(_resolve_github_token)
+  if [[ -z "$_GH_TOKEN" ]]; then
+    echo "Error: GitHub authentication not found for uploading releases." >&2
+    echo "Authenticate using either option:" >&2
+    echo "  1. Install & sign in with GitHub CLI: brew install gh && gh auth login" >&2
+    echo "  2. Export a GitHub token with Contents write access: export GITHUB_TOKEN=<your_token>" >&2
+    return 1
+  fi
+
+  local tmp_resp
+  tmp_resp=$(mktemp)
+  local code
+  code=$(_github_api_request "GET" "https://api.github.com/repos/${_GH_OWNER}/${_GH_REPO}" "" "$tmp_resp")
+  local can_push
+  can_push=$(node -e '
+    const fs = require("fs");
+    try {
+      const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      process.stdout.write(d?.permissions?.push ? "1" : "0");
+    } catch { process.stdout.write("0"); }
+  ' "$tmp_resp")
+  rm -f "$tmp_resp"
+
+  if [[ "$code" != "200" || "$can_push" != "1" ]]; then
+    echo "Error: GitHub token verification failed for ${_GH_OWNER}/${_GH_REPO} (HTTP ${code}, push=${can_push})." >&2
+    echo "Ensure your token/keychain credential has repo / Contents write permission, or run: brew install gh && gh auth login" >&2
+    return 1
+  fi
+
+  _GH_UPLOAD_MODE="api"
+  echo "  GitHub upload auth : OK (GitHub REST API)"
+  return 0
+}
+
+
+function _collect_release_upload_files {
+  local out_dir=".github-release"
+  _UPLOAD_FILES=()
+  if [[ ! -d "$out_dir" ]]; then
+    echo "Error: ${out_dir}/ directory not found." >&2
+    return 1
+  fi
+
+  # Upload binaries & checksums first, and latest.json LAST so in-app updaters
+  # never observe latest.json before the .zip/.dmg assets finish uploading.
+  local f
+  for f in "$out_dir"/*; do
+    [[ -f "$f" ]] || continue
+    [[ "$(basename "$f")" == "latest.json" ]] && continue
+    _UPLOAD_FILES+=("$f")
+  done
+  if [[ -f "${out_dir}/latest.json" ]]; then
+    _UPLOAD_FILES+=("${out_dir}/latest.json")
+  fi
+
+  if [[ ${#_UPLOAD_FILES[@]} -eq 0 ]]; then
+    echo "Error: no release files found in ${out_dir}/." >&2
+    return 1
+  fi
+  return 0
+}
+
+
+function _upload_github_release_gh {
+  local next_ver="$1"
+  local release_notes="$2"
+  local tag="v${next_ver}"
+  local title="Velvy v${next_ver}"
+  local repo_slug="${_GH_OWNER}/${_GH_REPO}"
+
+  _collect_release_upload_files || return $?
+
+  local is_prerelease=0
+  [[ "$next_ver" == *-* ]] && is_prerelease=1
+
+  local is_draft=0
+  if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
+    local existing_draft
+    existing_draft=$(gh release view "$tag" --repo "$repo_slug" --json isDraft -q '.isDraft' 2>/dev/null || echo "false")
+    if [[ "$existing_draft" == "true" ]]; then
+      is_draft=1
+      echo "Draft release ${tag} already exists on GitHub — resuming asset uploads (--clobber)..."
+    else
+      echo "Release ${tag} already exists on GitHub — updating assets (--clobber)..."
+    fi
+    if [[ -n "$release_notes" ]]; then
+      gh release edit "$tag" --repo "$repo_slug" --title "$title" --notes "$release_notes" || return $?
+    fi
+    local f
+    for f in "${_UPLOAD_FILES[@]}"; do
+      echo "  Uploading $(basename "$f")..."
+      gh release upload "$tag" "$f" --clobber --repo "$repo_slug" || return $?
+    done
+    if [[ "$is_draft" == "1" ]]; then
+      echo "Publishing draft GitHub Release ${tag}..."
+      gh release edit "$tag" --draft=false --repo "$repo_slug" || return $?
+    fi
+  else
+    local create_args=("$tag" --repo "$repo_slug" --title "$title" --draft)
+    if [[ -n "$release_notes" ]]; then
+      create_args+=(--notes "$release_notes")
+    else
+      create_args+=(--generate-notes)
+    fi
+    if [[ "$is_prerelease" == "1" ]]; then
+      create_args+=(--prerelease)
+    fi
+    echo "Creating draft GitHub Release ${tag}..."
+    gh release create "${create_args[@]}" || return $?
+    local f
+    for f in "${_UPLOAD_FILES[@]}"; do
+      echo "  Uploading $(basename "$f")..."
+      gh release upload "$tag" "$f" --clobber --repo "$repo_slug" || return $?
+    done
+    echo "Publishing GitHub Release ${tag}..."
+    gh release edit "$tag" --draft=false --repo "$repo_slug" || return $?
+  fi
+
   echo ""
-  echo "Publish steps:"
-  echo "  1. Upload all 4 files from ${out_dir}/ to GitHub Release tag v${next_ver}"
-  echo "     (or run: gh release create v${next_ver} ${out_dir}/* --title \"Velvy v${next_ver}\" --generate-notes)"
-  echo "  2. Commit version bump: git add package.json package-lock.json && git commit -m \"chore: release v${next_ver}\""
-  echo "  3. Local app bundle   : release/mac-arm64/Velvy.app"
-  echo "  4. First-time unsigned: xattr -cr /Applications/Velvy.app"
+  echo "Published GitHub Release: https://github.com/${repo_slug}/releases/tag/${tag}"
+}
+
+
+function _upload_github_release_api {
+  local next_ver="$1"
+  local release_notes="$2"
+  local tag="v${next_ver}"
+  local title="Velvy v${next_ver}"
+  local repo_slug="${_GH_OWNER}/${_GH_REPO}"
+
+  _collect_release_upload_files || return $?
+
+  local tmp_resp
+  tmp_resp=$(mktemp)
+  local tmp_body
+  tmp_body=$(mktemp)
+
+  local existing_code
+  existing_code=$(_github_api_request "GET" "https://api.github.com/repos/${repo_slug}/releases/tags/${tag}" "" "$tmp_resp")
+  local release_id=""
+  local release_url=""
+  local is_draft=0
+
+  if [[ "$existing_code" == "200" ]]; then
+    release_id=$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d.id || ""));' "$tmp_resp")
+    release_url=$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d.html_url || ""));' "$tmp_resp")
+    echo "Release ${tag} already exists on GitHub (id=${release_id}) — updating assets..."
+    if [[ -n "$release_notes" ]]; then
+      node -e '
+        const fs = require("fs");
+        fs.writeFileSync(process.argv[1], JSON.stringify({ name: process.argv[2], body: process.argv[3] }));
+      ' "$tmp_body" "$title" "$release_notes"
+      local patch_code
+      patch_code=$(_github_api_request "PATCH" "https://api.github.com/repos/${repo_slug}/releases/${release_id}" "$tmp_body" "$tmp_resp")
+      if [[ "$patch_code" != "200" ]]; then
+        echo "Error: failed to update release notes for ${tag} (HTTP ${patch_code}):" >&2
+        cat "$tmp_resp" >&2
+        rm -f "$tmp_resp" "$tmp_body"
+        return 1
+      fi
+    fi
+  elif [[ "$existing_code" == "404" ]]; then
+    # GitHub's /releases/tags/{tag} omits draft releases; check recent releases to resume an existing draft.
+    local list_code
+    list_code=$(_github_api_request "GET" "https://api.github.com/repos/${repo_slug}/releases?per_page=30" "" "$tmp_resp")
+    if [[ "$list_code" == "200" ]]; then
+      local draft_match
+      draft_match=$(node -e '
+        const fs = require("fs");
+        try {
+          const list = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const hit = Array.isArray(list) ? list.find((r) => r && r.draft === true && r.tag_name === process.argv[2]) : null;
+          if (hit && hit.id) process.stdout.write(`${hit.id}|${hit.html_url || ""}`);
+        } catch {}
+      ' "$tmp_resp" "$tag")
+      if [[ -n "$draft_match" ]]; then
+        IFS='|' read -r release_id release_url <<< "$draft_match"
+        is_draft=1
+        echo "Resuming existing draft GitHub Release ${tag} (id=${release_id})..."
+        if [[ -n "$release_notes" ]]; then
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync(process.argv[1], JSON.stringify({ name: process.argv[2], body: process.argv[3] }));
+          ' "$tmp_body" "$title" "$release_notes"
+          local patch_code
+          patch_code=$(_github_api_request "PATCH" "https://api.github.com/repos/${repo_slug}/releases/${release_id}" "$tmp_body" "$tmp_resp")
+          if [[ "$patch_code" != "200" ]]; then
+            echo "Error: failed to update draft release notes for ${tag} (HTTP ${patch_code}):" >&2
+            cat "$tmp_resp" >&2
+            rm -f "$tmp_resp" "$tmp_body"
+            return 1
+          fi
+        fi
+      fi
+    fi
+
+    if [[ -z "$release_id" ]]; then
+      local target_branch=""
+      local cur_branch
+      cur_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+      if [[ -n "$cur_branch" && "$cur_branch" != "HEAD" ]] && \
+         git ls-remote --heads origin "$cur_branch" 2>/dev/null | grep -q "refs/heads/${cur_branch}$"; then
+        target_branch="$cur_branch"
+      fi
+
+      node -e '
+        const fs = require("fs");
+        const [outFile, tagName, title, notes, ver, targetBranch] = process.argv.slice(1);
+        const payload = {
+          tag_name: tagName,
+          name: title,
+          draft: true,
+          prerelease: ver.includes("-")
+        };
+        if (targetBranch) payload.target_commitish = targetBranch;
+        if (notes && notes.trim().length > 0) {
+          payload.body = notes;
+          payload.generate_release_notes = false;
+        } else {
+          payload.generate_release_notes = true;
+        }
+        fs.writeFileSync(outFile, JSON.stringify(payload));
+      ' "$tmp_body" "$tag" "$title" "$release_notes" "$next_ver" "$target_branch"
+
+      echo "Creating draft GitHub Release ${tag}..."
+      local create_code
+      create_code=$(_github_api_request "POST" "https://api.github.com/repos/${repo_slug}/releases" "$tmp_body" "$tmp_resp")
+      if [[ "$create_code" != "201" ]]; then
+        echo "Error: failed to create GitHub Release ${tag} (HTTP ${create_code}):" >&2
+        cat "$tmp_resp" >&2
+        rm -f "$tmp_resp" "$tmp_body"
+        return 1
+      fi
+      release_id=$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d.id || ""));' "$tmp_resp")
+      release_url=$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d.html_url || ""));' "$tmp_resp")
+      is_draft=1
+    fi
+  else
+    echo "Error: failed to query GitHub Release ${tag} (HTTP ${existing_code}):" >&2
+    cat "$tmp_resp" >&2
+    rm -f "$tmp_resp" "$tmp_body"
+    return 1
+  fi
+
+  if [[ -z "$release_id" ]]; then
+    echo "Error: missing GitHub release id for ${tag}." >&2
+    rm -f "$tmp_resp" "$tmp_body"
+    return 1
+  fi
+
+  # Refresh current assets list so any existing asset with the same filename is replaced cleanly.
+  local assets_code
+  assets_code=$(_github_api_request "GET" "https://api.github.com/repos/${repo_slug}/releases/${release_id}/assets?per_page=100" "" "$tmp_resp")
+  if [[ "$assets_code" != "200" ]]; then
+    echo "Error: failed to list assets for release ${tag} (HTTP ${assets_code}):" >&2
+    cat "$tmp_resp" >&2
+    rm -f "$tmp_resp" "$tmp_body"
+    return 1
+  fi
+  local assets_json
+  assets_json=$(cat "$tmp_resp")
+
+  local f
+  for f in "${_UPLOAD_FILES[@]}"; do
+    local fname
+    fname=$(basename "$f")
+    local existing_asset_id=""
+    if [[ -n "$assets_json" ]]; then
+      existing_asset_id=$(node -e '
+        try {
+          const list = JSON.parse(process.argv[1]);
+          const hit = Array.isArray(list) ? list.find((a) => a && a.name === process.argv[2]) : null;
+          if (hit && hit.id) process.stdout.write(String(hit.id));
+        } catch {}
+      ' "$assets_json" "$fname")
+    fi
+    if [[ -n "$existing_asset_id" ]]; then
+      echo "  Replacing existing asset ${fname}..."
+      local del_code
+      del_code=$(_github_api_request "DELETE" "https://api.github.com/repos/${repo_slug}/releases/assets/${existing_asset_id}" "" "$tmp_resp")
+      if [[ "$del_code" != "204" && "$del_code" != "404" ]]; then
+        echo "Error: failed to delete existing asset ${fname} (HTTP ${del_code}):" >&2
+        cat "$tmp_resp" >&2
+        rm -f "$tmp_resp" "$tmp_body"
+        return 1
+      fi
+    fi
+
+    local mime="application/octet-stream"
+    case "$fname" in
+      *.dmg) mime="application/x-apple-diskimage" ;;
+      *.zip) mime="application/zip" ;;
+      *.json) mime="application/json" ;;
+      *.txt) mime="text/plain" ;;
+    esac
+
+    local encoded_name
+    encoded_name=$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$fname")
+    local fsize_mb
+    fsize_mb=$(node -e 'const fs=require("fs"); process.stdout.write((fs.statSync(process.argv[1]).size / (1024 * 1024)).toFixed(1));' "$f")
+    echo "  Uploading ${fname} (${fsize_mb} MB)..."
+
+    local up_code
+    up_code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\nheader = "X-GitHub-Api-Version: 2022-11-28"\nheader = "User-Agent: Velvy-Release-Tool"\nheader = "Content-Type: %s"\n' "$_GH_TOKEN" "$mime" | \
+      curl --progress-bar -K - -X POST --data-binary "@${f}" -o "$tmp_resp" -w "%{http_code}" \
+      "https://uploads.github.com/repos/${repo_slug}/releases/${release_id}/assets?name=${encoded_name}")
+    if [[ "$up_code" != "201" ]]; then
+      echo "Error: failed to upload ${fname} (HTTP ${up_code}):" >&2
+      cat "$tmp_resp" >&2
+      rm -f "$tmp_resp" "$tmp_body"
+      return 1
+    fi
+  done
+
+  if [[ "$is_draft" == "1" ]]; then
+    echo "Publishing GitHub Release ${tag}..."
+    printf '{"draft":false}' > "$tmp_body"
+    local pub_code
+    pub_code=$(_github_api_request "PATCH" "https://api.github.com/repos/${repo_slug}/releases/${release_id}" "$tmp_body" "$tmp_resp")
+    if [[ "$pub_code" != "200" ]]; then
+      echo "Error: failed to publish draft release ${tag} (HTTP ${pub_code}):" >&2
+      cat "$tmp_resp" >&2
+      rm -f "$tmp_resp" "$tmp_body"
+      return 1
+    fi
+    release_url=$(node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d.html_url || ""));' "$tmp_resp")
+  fi
+
+  rm -f "$tmp_resp" "$tmp_body"
+  echo ""
+  echo "Published GitHub Release: ${release_url:-https://github.com/${repo_slug}/releases/tag/${tag}}"
+}
+
+
+function _upload {
+  _resolve_github_repo
+  echo "Verifying GitHub Release upload access (${_GH_OWNER}/${_GH_REPO})..."
+  _check_github_upload_auth || return $?
+
+  echo ""
+  local prev_skip="${_SKIP_MANUAL_PUBLISH_HINT:-0}"
+  _SKIP_MANUAL_PUBLISH_HINT=1
+  _build "$@"
+  local build_rc=$?
+  _SKIP_MANUAL_PUBLISH_HINT="$prev_skip"
+  if [[ "$build_rc" -ne 0 ]]; then
+    return "$build_rc"
+  fi
+
+  echo ""
+  echo "Uploading .github-release/ artifacts to GitHub Release v${_RELEASE_NEXT_VER}..."
+  if [[ "$_GH_UPLOAD_MODE" == "gh" ]]; then
+    _upload_github_release_gh "$_RELEASE_NEXT_VER" "$_RELEASE_NOTES" || return $?
+  else
+    _upload_github_release_api "$_RELEASE_NEXT_VER" "$_RELEASE_NOTES" || return $?
+  fi
+
+  echo ""
+  echo "Next steps:"
+  echo "  1. Commit version bump (if changed): git add package.json package-lock.json && git commit -m \"chore: release v${_RELEASE_NEXT_VER}\" && git push"
+  echo "  2. Local app bundle   : release/mac-arm64/Velvy.app"
+  echo "  3. First-time unsigned: xattr -cr /Applications/Velvy.app"
 }
 
 
@@ -260,13 +710,15 @@ function _build {
   _prepare_release_version "${1:-}" || return $?
 
   echo "Building Velvy Chromium macOS arm64 release (Velvy.app, .dmg, .zip, latest.json, SHA256SUMS.txt)..."
+  VELVY_GITHUB_OWNER="$_GH_OWNER" \
+  VELVY_GITHUB_REPO="$_GH_REPO" \
   VELVY_RELEASE_TAG="v${_RELEASE_NEXT_VER}" \
   VELVY_RELEASE_NOTES="$_RELEASE_NOTES" \
   npm run chromium:build || return $?
 
   echo ""
   echo "Running mandatory pre-release Chromium regression & Isolated Spaces gate against release/mac-arm64/Velvy.app..."
-  echo "(Includes release-blocking Isolated Spaces checks #18d, #18e, #19b, #20b & #21 for ALL Spaces)"
+  echo "(Includes release-blocking Isolated Spaces checks #18d, #18e, #18f, #19b, #20b & #21 for ALL Spaces)"
   npm run chromium:test || {
     echo "" >&2
     echo "RELEASE BLOCKED: Chromium regression / Isolated Spaces tests failed." >&2

@@ -146,8 +146,12 @@ export const chromiumVelvyApi: VelvyApi = {
   // Tabs & Navigation
   openUrl: (
     url: string,
-    target?: 'new-tab' | 'background-tab' | 'current-tab' | 'split-right'
-  ): Promise<void> => invokeNative(IPC.OPEN_URL, url, target),
+    target?: 'new-tab' | 'background-tab' | 'current-tab' | 'split-right',
+    customTitle?: string
+  ): Promise<void> =>
+    customTitle
+      ? invokeNative(IPC.OPEN_URL, url, target ?? 'new-tab', customTitle)
+      : invokeNative(IPC.OPEN_URL, url, target),
   activateTab: (tabId: string): Promise<void> => invokeNative(IPC.ACTIVATE_TAB, tabId),
   closeTab: (tabId: string): Promise<void> => invokeNative(IPC.CLOSE_TAB, tabId),
   reopenClosedTab: (spaceId?: string): Promise<void> =>
@@ -229,7 +233,13 @@ export const chromiumVelvyApi: VelvyApi = {
   // Bookmarks
   addBookmark: (
     spaceId: string,
-    input: { title: string; url: string; iconUrl?: string; parentId?: string | null }
+    input: {
+      title: string;
+      url: string;
+      iconUrl?: string;
+      parentId?: string | null;
+      customTitle?: string;
+    }
   ): Promise<void> => invokeNative(IPC.ADD_BOOKMARK, spaceId, input),
   updateBookmark: (
     spaceId: string,

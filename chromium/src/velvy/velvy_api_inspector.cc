@@ -332,10 +332,18 @@ void VelvyApiInspector::GetResponseBody(const std::string& request_id,
     std::move(callback).Run(std::move(err));
     return;
   }
+  // Reserve cmd_id and register the callback BEFORE DispatchProtocolMessage so
+  // even a synchronous response delivered inside DispatchProtocolMessage finds
+  // its callback cleanly.
+  const int cmd_id = next_cdp_id_++;
   base::DictValue params;
   params.Set("requestId", request_id);
-  const int cmd_id = SendCdpCommand("Network.getResponseBody", std::move(params));
-  if (cmd_id <= 0) {
+  base::DictValue msg;
+  msg.Set("id", cmd_id);
+  msg.Set("method", "Network.getResponseBody");
+  msg.Set("params", std::move(params));
+  std::string serialized;
+  if (!base::JSONWriter::Write(msg, &serialized)) {
     base::DictValue err;
     err.Set("body", "");
     err.Set("base64Encoded", false);
@@ -344,6 +352,7 @@ void VelvyApiInspector::GetResponseBody(const std::string& request_id,
     return;
   }
   pending_body_callbacks_[cmd_id] = std::move(callback);
+  agent_host_->DispatchProtocolMessage(this, base::as_byte_span(serialized));
 }
 
 void VelvyApiInspector::DispatchProtocolMessage(
@@ -532,7 +541,8 @@ void VelvyApiInspector::HandleCdpEvent(const std::string& method,
       pending_meta_order_.push_back(*req_id);
     }
     pending_meta_[*req_id] = std::move(meta);
-    while (pending_meta_.size() > kMaxPendingMeta &&
+    while ((pending_meta_.size() > kMaxPendingMeta ||
+            pending_meta_order_.size() > kMaxPendingMeta * 2) &&
            !pending_meta_order_.empty()) {
       pending_meta_.erase(pending_meta_order_.front());
       pending_meta_order_.pop_front();

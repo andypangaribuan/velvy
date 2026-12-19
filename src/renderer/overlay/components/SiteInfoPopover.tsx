@@ -514,12 +514,28 @@ export const SiteInfoPopover: React.FC<{
                 </div>
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span className="text-white/50">Session</span>
-                  <span className="text-white/85 truncate">
-                    {snapshot.isPrivateWindow
-                      ? 'Private (ephemeral)'
-                      : activeSpace
-                        ? `${activeSpace.icon} ${activeSpace.name}`
-                        : 'Default'}
+                  <span className="text-white/85 truncate flex items-center gap-1.5">
+                    <span className="truncate">
+                      {snapshot.isPrivateWindow
+                        ? 'Private (ephemeral)'
+                        : activeSpace
+                          ? `${activeSpace.icon} ${activeSpace.name}`
+                          : 'Default'}
+                    </span>
+                    {!snapshot.isPrivateWindow && activeTab?.storagePartition && (
+                      <span
+                        title={`Chromium storage partition: ${activeTab.storagePartition}`}
+                        className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-medium shrink-0 border ${
+                          activeTab.storagePartition.startsWith('velvy-space:')
+                            ? 'bg-emerald-500/15 border-emerald-400/25 text-emerald-300'
+                            : 'bg-white/[0.06] border-white/[0.10] text-white/60'
+                        }`}
+                      >
+                        {activeTab.storagePartition.startsWith('velvy-space:')
+                          ? 'Isolated'
+                          : 'Default'}
+                      </span>
+                    )}
                   </span>
                 </div>
               </div>

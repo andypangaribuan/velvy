@@ -424,6 +424,7 @@ export interface TabInfo {
   hasPasswordForm?: boolean;
   blockedCount?: number;
   blockedPopupsCount?: number;
+  storagePartition?: string;
   loadError?: string;
 }
 

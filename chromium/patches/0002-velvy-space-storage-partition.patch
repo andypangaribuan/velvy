@@ -1,7 +1,86 @@
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 99f0d3bb7e..895e0a4215 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -1446,7 +1446,13 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
+         base::FilePath(chrome::kReportingAndNelStoreFilename);
+ #endif  // BUILDFLAG(ENABLE_REPORTING)
+ 
+-    if (relative_partition_path.empty()) {  // This is the main partition.
++    const bool is_velvy_space_partition =
++        relative_partition_path.value().find(
++            FILE_PATH_LITERAL("velvy-space")) !=
++        base::FilePath::StringType::npos;
++    if (relative_partition_path.empty() || is_velvy_space_partition) {
++      // Main partition and Velvy persistent per-Space partitions both preserve
++      // session cookies identically across restarts.
+       network_context_params->restore_old_session_cookies =
+           profile_->ShouldRestoreOldSessionCookies();
+       network_context_params->persist_session_cookies =
+diff --git a/chrome/browser/signin/account_consistency_mode_manager.cc b/chrome/browser/signin/account_consistency_mode_manager.cc
+index c41ff73f9e..adcb20f4bb 100644
+--- a/chrome/browser/signin/account_consistency_mode_manager.cc
++++ b/chrome/browser/signin/account_consistency_mode_manager.cc
+@@ -264,6 +264,14 @@ bool AccountConsistencyModeManager::IsDiceEnabledForProfile(Profile* profile) {
+ // static
+ bool AccountConsistencyModeManager::IsDiceSignInAllowed(
+     ProfileAttributesEntry* entry) {
++  // Velvy isolates Google/web sessions per Space via fixed StoragePartitions
++  // and does not use Chrome browser Profile Sync. Disabling DICE prevents
++  // AccountReconcilor / DiceResponseHandler from syncing Google accounts or
++  // cookies across Spaces via Profile-wide IdentityManager.
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "velvy-classic-chrome")) {
++    return false;
++  }
+   // Sign in should only be allowed for OIDC profiles with 3P identities that
+   // are sync-ed to Google. Otherwise, we won't have a valid GAIA ID to sign in
+   // to.
+diff --git a/chrome/browser/signin/header_modification_delegate_impl.cc b/chrome/browser/signin/header_modification_delegate_impl.cc
+index 615c0d1a6a..721818ea8b 100644
+--- a/chrome/browser/signin/header_modification_delegate_impl.cc
++++ b/chrome/browser/signin/header_modification_delegate_impl.cc
+@@ -27,6 +27,7 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/security_principal.h"
+ #include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "google_apis/gaia/gaia_auth_util.h"
+ #include "net/base/schemeful_site.h"
+@@ -280,6 +281,15 @@ bool HeaderModificationDelegateImpl::ShouldIgnoreGuestWebViewRequest(
+     return true;
+   }
+ 
++  if (content::SiteInstance* si = contents->GetSiteInstance()) {
++    // Ignore Velvy isolated Space tabs (non-default StoragePartitions) so
++    // Profile-wide Google DICE, Mirror, Bound Session Credentials (DBSC), and
++    // RemoveLocalAccount headers never cross-contaminate Spaces.
++    if (!si->GetSecurityPrincipal().GetStoragePartitionConfig().is_default()) {
++      return true;
++    }
++  }
++
+   if (extensions::WebViewRendererState::GetInstance()->IsGuest(
+           contents->GetPrimaryMainFrame()->GetProcess()->GetDeprecatedID())) {
+     CHECK(contents->GetSiteInstance()->GetSecurityPrincipal().IsGuest());
+diff --git a/chrome/browser/ui/navigator/BUILD.gn b/chrome/browser/ui/navigator/BUILD.gn
+index f94b043006..0dd0388992 100644
+--- a/chrome/browser/ui/navigator/BUILD.gn
++++ b/chrome/browser/ui/navigator/BUILD.gn
+@@ -65,6 +65,7 @@ source_set("impl") {
+     "//content/public/browser",
+     "//ui/base",
+     "//url",
++    "//velvy/host:velvy_hooks",
+   ]
+ 
+   if (is_chromeos) {
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+index a0b70b9569..380ced1565 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -77,7 +77,10 @@
+@@ -77,10 +77,14 @@
  #include "content/public/browser/render_frame_host.h"
  #include "content/public/browser/render_process_host.h"
  #include "content/public/browser/render_view_host.h"
@@ -12,21 +91,66 @@ diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/u
  #include "content/public/browser/web_contents.h"
  #include "extensions/buildflags/buildflags.h"
  #include "third_party/blink/public/common/features_generated.h"
-@@ -593,6 +596,24 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
++#include "velvy/host/velvy_hooks.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+ #include "ui/base/mojom/window_open_disposition.mojom.h"
+@@ -577,7 +581,8 @@ Profile* GetSourceProfile(NavigateParams* params) {
+ 
+ std::unique_ptr<content::WebContents> CreateTargetContents(
+     const NavigateParams& params,
+-    const GURL& url) {
++    const GURL& url,
++    bool has_explicit_source) {
+   // Always create the new WebContents in a new SiteInstance (and therefore a
+   // new BrowsingInstance), *unless* there's a |params.opener|.
+   //
+@@ -593,6 +598,55 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
                      : tab_util::GetSiteInstanceForNewTab(
                            params.browser->GetProfile(), url);
  
-+  // Preserve Velvy's per-Space fixed StoragePartition for Cmd+Click and
-+  // `target="_blank" rel="noopener"` links opened from an isolated Space.
-+  if (!params.opener && params.source_contents &&
++  // Preserve Velvy's per-Space fixed StoragePartition for Cmd+Click,
++  // right-click "Open link in new tab", `target="_blank" rel="noopener"`,
++  // extension popup links (e.g. Bitwarden), and external macOS URL opens.
++  if (!params.opener && params.browser && params.browser->GetProfile() &&
++      !params.browser->GetProfile()->IsOffTheRecord() &&
 +      !url.SchemeIs("chrome") && !url.SchemeIs("chrome-extension") &&
 +      !url.SchemeIs("devtools") && !url.SchemeIs("chrome-untrusted") &&
 +      !url.SchemeIs("view-source")) {
-+    if (content::SiteInstance* src_si =
-+            params.source_contents->GetSiteInstance()) {
++    content::SiteInstance* src_si =
++        has_explicit_source
++            ? (params.source_site_instance
++                   ? params.source_site_instance.get()
++                   : (params.source_contents
++                          ? params.source_contents->GetSiteInstance()
++                          : nullptr))
++            : nullptr;
++    bool applied_space_partition = false;
++    bool source_is_default_web_tab = false;
++    if (src_si) {
 +      const content::StoragePartitionConfig& sp_cfg =
 +          src_si->GetSecurityPrincipal().GetStoragePartitionConfig();
 +      if (!sp_cfg.is_default() && sp_cfg.partition_domain() == "velvy-space") {
++        initial_site_instance_for_new_contents =
++            content::SiteInstance::CreateForFixedStoragePartition(
++                params.browser->GetProfile(), url, sp_cfg);
++        applied_space_partition = true;
++      } else if (sp_cfg.is_default()) {
++        if (src_si->GetSecurityPrincipal().SchemeIs("http") ||
++            src_si->GetSecurityPrincipal().SchemeIs("https")) {
++          source_is_default_web_tab = true;
++        }
++      }
++    }
++    if (!applied_space_partition && !source_is_default_web_tab) {
++      const std::string target_space =
++          velvy::VelvyHooks::ResolveTargetSpacePartition(
++              static_cast<const void*>(params.browser), url);
++      if (!target_space.empty()) {
++        const content::StoragePartitionConfig sp_cfg =
++            content::StoragePartitionConfig::Create(
++                params.browser->GetProfile(), "velvy-space", target_space,
++                /*in_memory=*/false);
 +        initial_site_instance_for_new_contents =
 +            content::SiteInstance::CreateForFixedStoragePartition(
 +                params.browser->GetProfile(), url, sp_cfg);
@@ -37,10 +161,78 @@ diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/u
    WebContents::CreateParams create_params(
        params.browser->GetProfile(), initial_site_instance_for_new_contents);
    create_params.main_frame_name = params.frame_name;
+@@ -827,6 +881,16 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+     }
+   }
+ 
++  // Remember whether the caller explicitly supplied a source tab/SiteInstance
++  // BEFORE falling back to TabStripModel's active WebContents. In Velvy, an
++  // isolated Space showing WelcomeCanvas has no active tab of its own, so
++  // TabStripModel's active WebContents may still belong to another Space (e.g.
++  // Work). Callers without an explicit source (extensions, external macOS URL
++  // opens) must resolve against the window's active Velvy Space instead.
++  const bool has_explicit_source =
++      (params->source_contents != nullptr ||
++       params->source_site_instance != nullptr);
++
+   // If no source WebContents was specified, we use the selected one from the
+   // target browser. This must happen before GetBrowserAndTabForDisposition()
+   // has a chance to replace |params->browser| with another one, but after the
+@@ -1081,7 +1145,7 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+       if (params->disposition !=
+           ui::mojom::WindowOpenDisposition::kCurrentTab) {
+         tab_to_insert = std::make_unique<tabs::TabModel>(
+-            CreateTargetContents(*params, params->url),
++            CreateTargetContents(*params, params->url, has_explicit_source),
+             params->browser->GetTabStripModel());
+         if (params->source_contents &&
+             ((params->tabstrip_add_types & AddTabTypes::ADD_INHERIT_OPENER) ||
+diff --git a/content/browser/browsing_instance.cc b/content/browser/browsing_instance.cc
+index 0ff18d968a..ba89e1a2eb 100644
+--- a/content/browser/browsing_instance.cc
++++ b/content/browser/browsing_instance.cc
+@@ -76,10 +76,15 @@ scoped_refptr<SiteInstanceImpl> BrowsingInstance::GetSiteInstanceForURL(
+ 
+   // Set the site of this new SiteInstance, which will register it with us.
+   // Some URLs should leave the SiteInstance's site unassigned, though if
+-  // `instance` is for a guest, we should always set the site to ensure that it
+-  // carries guest information contained within SiteInfo.
++  // `instance` is for a guest or a fixed StoragePartition (e.g. Velvy isolated
++  // Spaces opening `about:blank` with `rel="noopener"`), we must always assign
++  // the site so `BrowsingInstance::storage_partition_config_` and `SiteInfo`
++  // preserve the fixed StoragePartition across subsequent navigations.
+   if (SiteInstanceImpl::ShouldAssignSiteForUrlInfo(url_info) ||
+-      isolation_context_.is_guest()) {
++      isolation_context_.is_guest() ||
++      (is_fixed_storage_partition_ &&
++       (url_info.storage_partition_config.has_value() ||
++        storage_partition_config_.has_value()))) {
+     if (base::FeatureList::IsEnabled(features::kPrecomputeSiteInfo)) {
+       instance->SetSiteInfoAndOriginalUrl(site_info, url_info.url);
+     } else {
+diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/storage_partition_impl_map.cc
+index d0cf21e2fc..1f00ca9699 100644
+--- a/content/browser/storage_partition_impl_map.cc
++++ b/content/browser/storage_partition_impl_map.cc
+@@ -432,9 +432,12 @@ void StoragePartitionImplMap::GarbageCollect(
+   }
+ 
+   // Find the directory holding the StoragePartitions and delete everything in
+-  // there that isn't considered active.
++  // there that isn't considered active. Always preserve Velvy's per-Space
++  // isolated partitions (`Storage/ext/velvy-space/`) so uninstalling an
++  // extension or web app never wipes isolated Space logins on next launch.
+   base::FilePath storage_root = browser_context_->GetPath().Append(
+       GetStoragePartitionDomainPath(std::string()));
++  active_paths.insert(storage_root.Append(FILE_PATH_LITERAL("velvy-space")));
+   file_access_runner_->PostTaskAndReply(
+       FROM_HERE,
+       base::BindOnce(&BlockingGarbageCollect, storage_root, file_access_runner_,
 diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index 2765c3426c..689c5e0366 100644
 --- a/content/browser/web_contents/web_contents_impl.cc
 +++ b/content/browser/web_contents/web_contents_impl.cc
-@@ -5872,6 +5872,12 @@ FrameTree* WebContentsImpl::CreateNewWindow(
+@@ -5894,6 +5894,12 @@ FrameTree* WebContentsImpl::CreateNewWindow(
        // as long as they preserve the guest's StoragePartition.
        site_instance =
            SiteInstance::CreateForGuest(GetBrowserContext(), partition_config);
@@ -52,4 +244,83 @@ diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser
 +          GetBrowserContext(), params.target_url, partition_config);
      } else {
        site_instance = SiteInstance::Create(GetBrowserContext());
+     }
+diff --git a/content/browser/webid/request_service.cc b/content/browser/webid/request_service.cc
+index 0a38a1970a..982fa7bcf2 100644
+--- a/content/browser/webid/request_service.cc
++++ b/content/browser/webid/request_service.cc
+@@ -10,6 +10,9 @@
+ #include "base/types/expected.h"
+ #include "content/browser/devtools/devtools_instrumentation.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/browser/webid/disconnect_request.h"
+ #include "content/browser/webid/fake_identity_request_dialog_controller.h"
+ #include "content/browser/webid/flags.h"
+@@ -251,6 +254,19 @@ bool RequestService::InitiateTokenRequest(
+     const GURL& intercepted_url,
+     RequestTokenCallback callback) {
+   CHECK_EQ(idp_get_params.size(), 1u);
++  if (auto* si = render_frame_host().GetSiteInstance();
++      si && !si->GetSecurityPrincipal()
++                 .GetStoragePartitionConfig()
++                 .is_default()) {
++    // FedCM permission & IDP sign-in status storage is Profile-wide, not
++    // per-StoragePartition. Reject FedCM in isolated Velvy Spaces so sites
++    // cleanly fall back to standard isolated OAuth popups/redirects instead of
++    // reading Work Space IDP state.
++    std::move(callback).Run(blink::mojom::RequestTokenStatus::kError,
++                            std::nullopt, std::nullopt, /*error=*/nullptr,
++                            /*is_auto_selected=*/false);
++    return false;
++  }
+   scoped_refptr<Request> req = Request::Build(
+       &render_frame_host(), permission_delegate_, std::move(idp_get_params[0]),
+       requirement, navigation_handle, intercepted_url,
+@@ -760,6 +776,12 @@ void RequestService::SetIdpSigninStatus(
+   if (render_frame_host().IsNestedWithinFencedFrame()) {
+     return;
+   }
++  if (auto* si = render_frame_host().GetSiteInstance();
++      si && !si->GetSecurityPrincipal()
++                 .GetStoragePartitionConfig()
++                 .is_default()) {
++    return;
++  }
+   // We only allow setting the IDP signin status when the subresource is loaded
+   // from the same site as the document, and the document is same site with
+   // all ancestors. This is to protect from an RP embedding a tracker resource
+diff --git a/content/browser/webid/webid_utils.cc b/content/browser/webid/webid_utils.cc
+index 561da9eb5a..88947717d2 100644
+--- a/content/browser/webid/webid_utils.cc
++++ b/content/browser/webid/webid_utils.cc
+@@ -15,6 +15,9 @@
+ #include "content/browser/webid/request_page_data.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/security_principal.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
+ #include "content/public/browser/webid/federated_embedder_login_request.h"
+ #include "content/public/browser/webid/federated_identity_api_permission_context_delegate.h"
+@@ -101,6 +104,17 @@ void SetIdpSigninStatus(base::WeakPtr<BrowserContext> context,
+       return;
+     }
+ 
++    if (auto* rfh = frame_tree_node->current_frame_host()) {
++      if (auto* si = rfh->GetSiteInstance();
++          si && !si->GetSecurityPrincipal()
++                     .GetStoragePartitionConfig()
++                     .is_default()) {
++        // Do not mutate Profile-wide FedCM IDP sign-in status from isolated
++        // non-default StoragePartitions (Velvy Spaces).
++        return;
++      }
++    }
++
+     if (!IsSameSiteWithAncestors(idp_origin, frame_tree_node->parent())) {
+       return;
      }

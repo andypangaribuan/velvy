@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
-index b2a20a729e..72b4eeeadc 100644
+index 24b6bb0671..f158696b8d 100644
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
 @@ -1049,6 +1049,7 @@ source_set("core") {
@@ -11,7 +11,7 @@ index b2a20a729e..72b4eeeadc 100644
      ":bad_message",
      ":browser_about_handler",
 diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
-index 448c4bbef8..fe117078e8 100644
+index 4772cd2202..69a555e743 100644
 --- a/chrome/browser/app_controller_mac.mm
 +++ b/chrome/browser/app_controller_mac.mm
 @@ -2110,7 +2110,7 @@ - (IBAction)showPreferencesForProfile:(Profile*)profile {
@@ -24,7 +24,7 @@ index 448c4bbef8..fe117078e8 100644
      chrome::OpenOptionsWindow(profile);
    }
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 3e90c02af7..3d5102209c 100644
+index 9bf9d52971..a7e4cebcc6 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
 @@ -72,6 +72,7 @@
@@ -35,7 +35,15 @@ index 3e90c02af7..3d5102209c 100644
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/browsing_data/chrome_browsing_data_model_delegate.h"
  #include "chrome/browser/browsing_data/chrome_browsing_data_remover_constants.h"
-@@ -4087,6 +4088,11 @@ void ChromeContentBrowserClient::AllowCertificateError(
+@@ -386,6 +387,7 @@
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/security_principal.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/site_instance.h"
+ #include "content/public/browser/site_isolation_mode.h"
+ #include "content/public/browser/site_isolation_policy.h"
+@@ -4088,6 +4090,11 @@ void ChromeContentBrowserClient::AllowCertificateError(
      return;
    }
  
@@ -47,7 +55,26 @@ index 3e90c02af7..3d5102209c 100644
    std::move(callback).Run(content::CERTIFICATE_REQUEST_RESULT_TYPE_DENY);
    return;
  }
-@@ -6370,6 +6376,11 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+@@ -6314,10 +6321,16 @@ std::unique_ptr<blink::URLLoaderThrottle> CreateGoogleURLLoaderThrottle(
+ #if BUILDFLAG(IS_ANDROID)
+     const std::string& client_data_header,
+ #endif
+-    Profile* profile) {
++    Profile* profile,
++    bool is_default_partition) {
+ #if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
++  // BoundSessionCookieRefreshService operates exclusively on the Profile's
++  // default StoragePartition. Never attach it to non-default isolated Velvy
++  // Space StoragePartitions.
+   BoundSessionCookieRefreshService* bound_session_cookie_refresh_service =
+-      BoundSessionCookieRefreshServiceFactory::GetForProfile(profile);
++      is_default_partition
++          ? BoundSessionCookieRefreshServiceFactory::GetForProfile(profile)
++          : nullptr;
+   std::unique_ptr<BoundSessionRequestThrottledHandler>
+       bound_session_request_throttled_handler;
+   std::vector<chrome::mojom::BoundSessionThrottlerParamsPtr>
+@@ -6371,6 +6384,11 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
  
    std::vector<std::unique_ptr<blink::URLLoaderThrottle>> result;
  
@@ -59,7 +86,48 @@ index 3e90c02af7..3d5102209c 100644
    CHECK(browser_context, base::NotFatalUntil::M163);
    Profile* profile = Profile::FromBrowserContext(browser_context);
    CHECK(profile, base::NotFatalUntil::M163);
-@@ -7122,6 +7133,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+@@ -6428,11 +6446,18 @@ ChromeContentBrowserClient::CreateURLLoaderThrottles(
+       GetClientDataHeader(frame_tree_node_id);
+ #endif
+ 
++  bool is_default_partition = true;
++  if (content::WebContents* wc = wc_getter.Run()) {
++    if (content::SiteInstance* si = wc->GetSiteInstance()) {
++      is_default_partition =
++          si->GetSecurityPrincipal().GetStoragePartitionConfig().is_default();
++    }
++  }
+   if (auto google_throttle = CreateGoogleURLLoaderThrottle(
+ #if BUILDFLAG(IS_ANDROID)
+           client_data_header,
+ #endif
+-          profile);
++          profile, is_default_partition);
+       google_throttle) {
+     result.push_back(std::move(google_throttle));
+   }
+@@ -6520,11 +6545,19 @@ ChromeContentBrowserClient::CreateURLLoaderThrottlesForKeepAlive(
+       GetClientDataHeader(frame_tree_node_id);
+ #endif
+ 
++  bool is_default_partition = true;
++  if (content::WebContents* wc =
++          content::WebContents::FromFrameTreeNodeId(frame_tree_node_id)) {
++    if (content::SiteInstance* si = wc->GetSiteInstance()) {
++      is_default_partition =
++          si->GetSecurityPrincipal().GetStoragePartitionConfig().is_default();
++    }
++  }
+   if (auto google_throttle = CreateGoogleURLLoaderThrottle(
+ #if BUILDFLAG(IS_ANDROID)
+           client_data_header,
+ #endif
+-          profile);
++          profile, is_default_partition);
+       google_throttle) {
+     result.push_back(std::move(google_throttle));
+   }
+@@ -7123,6 +7156,8 @@ void ChromeContentBrowserClient::WillCreateURLLoaderFactory(
  #endif  // BUILDFLAG(ENABLE_GUEST_VIEW)
  
    if (type == URLLoaderFactoryType::kDocumentSubResource) {
@@ -68,7 +136,7 @@ index 3e90c02af7..3d5102209c 100644
      contextual_tasks::ContextualTasksSubresourceProxyingURLLoaderFactory::
          MaybeProxyRequest(browser_context, isolation_info, factory_builder);
    }
-@@ -7688,6 +7701,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
+@@ -7689,6 +7724,11 @@ ChromeContentBrowserClient::CreateLoginDelegate(
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -400,7 +468,7 @@ index 6917e720a4..f53e08aedc 100644
  
  bool AppMenuButton::IsDrawn() const {
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index 12c6d09eab..0ad673b059 100644
+index 27d2638697..0034441c0f 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
 @@ -222,6 +222,7 @@
@@ -430,7 +498,7 @@ index 12c6d09eab..0ad673b059 100644
    if (!ShouldDrawTabStrip()) {
      return false;
    }
-@@ -2941,6 +2947,9 @@ void BrowserView::DisableTabStripEditingForTesting() {
+@@ -2947,6 +2953,9 @@ void BrowserView::DisableTabStripEditingForTesting() {
  }
  
  bool BrowserView::IsToolbarVisible() const {
@@ -440,7 +508,7 @@ index 12c6d09eab..0ad673b059 100644
  #if BUILDFLAG(IS_MAC)
    // Immersive full screen makes it possible to display the toolbar when
    // kShowFullscreenToolbar is not set.
-@@ -3098,6 +3107,12 @@ void BrowserView::ShowAppMenu() {
+@@ -3104,6 +3113,12 @@ void BrowserView::ShowAppMenu() {
  
  content::KeyboardEventProcessingResult BrowserView::PreHandleKeyboardEvent(
      const NativeWebKeyboardEvent& event) {
@@ -453,7 +521,7 @@ index 12c6d09eab..0ad673b059 100644
    if ((event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) &&
        (event.GetType() != blink::WebInputEvent::Type::kKeyUp)) {
      return content::KeyboardEventProcessingResult::NOT_HANDLED;
-@@ -3210,6 +3225,9 @@ void BrowserView::HandleDragEnded() {
+@@ -3216,6 +3231,9 @@ void BrowserView::HandleDragEnded() {
  }
  
  bool BrowserView::HandleKeyboardEvent(const NativeWebKeyboardEvent& event) {
@@ -463,7 +531,7 @@ index 12c6d09eab..0ad673b059 100644
    if (browser_widget_->HandleKeyboardEvent(event)) {
      return true;
    }
-@@ -4520,6 +4538,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
+@@ -4536,6 +4554,9 @@ views::CloseRequestResult BrowserView::OnWindowCloseRequested() {
  }
  
  int BrowserView::NonClientHitTest(const gfx::Point& point) {
@@ -473,7 +541,7 @@ index 12c6d09eab..0ad673b059 100644
  #if BUILDFLAG(IS_MAC)
    // The top container while in immersive fullscreen on macOS lives in another
    // Widget (OverlayWidgetMac). This means that BrowserView does not need to
-@@ -4800,6 +4821,32 @@ void BrowserView::Layout(PassKey) {
+@@ -4816,6 +4837,32 @@ void BrowserView::Layout(PassKey) {
      did_first_layout_while_top_controls_are_sliding_ = false;
    }
  
@@ -506,7 +574,7 @@ index 12c6d09eab..0ad673b059 100644
    LayoutSuperclass<views::View>(this);
  
    // TODO(jamescook): Why was this in the middle of layout code?
-@@ -5074,6 +5121,10 @@ void BrowserView::AddedToWidget() {
+@@ -5090,6 +5137,10 @@ void BrowserView::AddedToWidget() {
    fallback_popup_anchor_ = std::make_unique<views::ViewSubregionAnchor>(
        kFallbackPopupAnchorElementId, *this);
  

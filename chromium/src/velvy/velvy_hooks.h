@@ -98,6 +98,10 @@ class VelvyHooks {
                                    const std::string& selector,
                                    const std::string& frame_url)>;
 
+  using TargetSpacePartitionResolver =
+      base::RepeatingCallback<std::string(const void* browser_ptr,
+                                          const GURL& url)>;
+
   using PermissionPromptFactory =
       base::RepeatingCallback<std::unique_ptr<permissions::PermissionPrompt>(
           content::WebContents* web_contents,
@@ -163,6 +167,15 @@ class VelvyHooks {
       content::WebContents* inspected_web_contents,
       const std::string& selector,
       const std::string& frame_url);
+
+  // Resolves the isolated Velvy Space partition name (e.g. "space-personal")
+  // for tabs opened via Navigate() from non-web sources (extension popups,
+  // chrome:// pages, macOS external links) in a given Browser window. Returns
+  // empty string for default "space-work" or Private (OTR) windows.
+  static void SetTargetSpacePartitionResolver(
+      TargetSpacePartitionResolver resolver);
+  static std::string ResolveTargetSpacePartition(const void* browser_ptr,
+                                                 const GURL& url);
 };
 
 }  // namespace velvy

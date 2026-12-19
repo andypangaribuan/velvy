@@ -1003,21 +1003,21 @@ void VelvyUpdater::LoadTechLibrariesFromDisk() {
     fallback("tailwindcss-vite", "@tailwindcss/vite", "@tailwindcss/vite", "ui",
              "Native Vite Tailwind v4 integration", "4.3.5", "npm");
     fallback("lucide-react", "Lucide React", "lucide-react", "ui",
-             "Vector icons for Sidebar, Modals & Controls", "1.89.0", "npm");
+             "Vector icons for Sidebar, Modals & Controls", "1.94.0", "npm");
     fallback("typescript", "TypeScript", "typescript", "toolchain",
-             "Strict static typing (TS 7 native compiler)", "7.0.2", "npm");
+             "Strict static typing (TS 7 native compiler)", "7.1.2", "npm");
     fallback("vite", "Vite", "vite", "toolchain",
-             "Shared WebUI bundler (Rolldown + Lightning CSS)", "8.4.2", "npm");
+             "Shared WebUI bundler (Rolldown + Lightning CSS)", "8.4.4", "npm");
     fallback("vite-plugin-react", "@vitejs/plugin-react",
              "@vitejs/plugin-react", "toolchain",
              "React JSX & Fast Refresh transform", "6.3.1", "npm");
     fallback("types-react", "@types/react", "@types/react", "toolchain",
-             "TypeScript type definitions for React", "19.3.3", "npm");
+             "TypeScript type definitions for React", "19.3.4", "npm");
     fallback("types-react-dom", "@types/react-dom", "@types/react-dom",
              "toolchain", "TypeScript type definitions for React DOM", "19.3.0",
              "npm");
     fallback("types-node", "@types/node", "@types/node", "toolchain",
-             "TypeScript type definitions for build & test scripts", "24.19.4",
+             "TypeScript type definitions for build & test scripts", "26.6.12",
              "npm");
   }
 

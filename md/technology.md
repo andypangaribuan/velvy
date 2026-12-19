@@ -8,11 +8,11 @@ Run `./tech-stack.sh` (or `npm run tech`) at any time to display the live instal
 
 | Category | Technology | Installed Version | Role in Velvy |
 | :--- | :--- | :--- | :--- |
-| **Browser Engine** | **Native Chromium (C++ / Blink / V8 / Chrome DevTools)** | `160.0.8195.19` | Direct macOS `arm64` native browser providing 100% Google Sign-In, native Chrome Web Store extensions, Widevine-capable media stack, `code-server`, `sftpgo`, ScreenCaptureKit, and Chrome DevTools. |
-| **Native Host** | **C++20 + Objective-C++ (`chromium/src/velvy/`)** | Native `views::WebView` + AppKit | Hosts `VelvyBrowserHost`, `chrome://velvy/*` WebUI, macOS vibrancy/traffic lights, Touch ID Keychain vault, native Ad Blocker, CDP Inspect API, and Self-Updater. |
-| **UI Framework** | **React** + **TypeScript 7** | `19.3.1` / `7.0.2` | Renders the Arc/Zen-inspired Shell, Overlay, and Inspect API WebUI views with strict native TS 7 typechecking. |
-| **Styling & Icons** | **Tailwind CSS v4** (`@tailwindcss/vite`) + **Lucide React** | `4.3.5` / `1.89.0` | Dark / Light / System macOS vibrancy UI and crisp vector iconography. |
-| **WebUI Bundler** | **Vite** (Rolldown + Lightning CSS) | `8.4.2` | Sub-second builds and `--watch` rebuilds into `out/chromium-ui/` for `shell.html`, `overlay.html`, and `api-inspector.html`. |
+| **Browser Engine** | **Native Chromium (C++ / Blink / V8 / Chrome DevTools)** | `160.0.8195.45` | Direct macOS `arm64` native browser providing 100% Google Sign-In, native Chrome Web Store extensions, Widevine-capable media stack, `code-server`, `sftpgo`, ScreenCaptureKit, and Chrome DevTools. |
+| **Native Host** | **C++23 + Objective-C++ (`chromium/src/velvy/`)** | Native `views::WebView` + AppKit | Hosts `VelvyBrowserHost`, `chrome://velvy/*` WebUI, macOS vibrancy/traffic lights, Touch ID Keychain vault, native Ad Blocker, CDP Inspect API, and Self-Updater. |
+| **UI Framework** | **React** + **TypeScript 7** | `19.3.1` / `7.1.2` | Renders the Arc/Zen-inspired Shell, Overlay, and Inspect API WebUI views with strict native TS 7 typechecking. |
+| **Styling & Icons** | **Tailwind CSS v4** (`@tailwindcss/vite`) + **Lucide React** | `4.3.5` / `1.94.0` | Dark / Light / System macOS vibrancy UI and crisp vector iconography. |
+| **WebUI Bundler** | **Vite** (Rolldown + Lightning CSS) | `8.4.4` | Sub-second builds and `--watch` rebuilds into `out/chromium-ui/` for `shell.html`, `overlay.html`, and `api-inspector.html`. |
 | **Build & Packaging** | **GN / Ninja (`depot_tools`) + `hdiutil` / `ditto`** | Apple Silicon `arm64` | Compiles native `Velvy.app` and packages `.dmg`, `.zip`, `latest.json`, and `SHA256SUMS.txt`. |
 
 ---
@@ -34,7 +34,13 @@ When packaged via `npm run chromium:build` (or `./.taskfile build`), `Velvy.app`
 
 ---
 
-## 4. Upgrading Chromium & Dependencies
+## 4. Upgrading Runtime Engine & Dependencies
 
-- **Chromium Engine**: Update `chromium/CHROMIUM_VERSION`, run `npm run chromium:fetch` to sync `~/ark/velvy-chromium/src` and reapply `chromium/patches/`, then compile with `npm run chromium:build` and verify with `npm run chromium:test`.
+- **Runtime Engine (`Chromium`, `Blink`, `V8`, `Velvy` host)**: Update `chromium/CHROMIUM_VERSION`, run `npm run chromium:fetch` to sync `~/ark/velvy-chromium/src` and reapply `chromium/patches/`, compile with `npm run chromium:compile` / `npm run chromium:build`, and verify with `./.taskfile test`.
+- **Mandatory Isolated Spaces Release Gate (NO-SHIP RULE)**: **Never deliver or publish an updated runtime engine if Isolated Spaces (Work, Personal, or any custom Space) has any bug or failing test.** Before shipping, complete the full checklist in `AGENTS.md` (Invariant #6) and `.agents/skills/velvy-verify/SKILL.md` (Section 5):
+  - [ ] DICE / `AccountReconcilor` disabled (`signin.allowed === false`) & `HeaderModificationDelegateImpl` + `CreateGoogleURLLoaderThrottle` (DBSC) bypass non-default `StoragePartition`s.
+  - [ ] FedCM (`SetIdpSigninStatus` & `InitiateTokenRequest`) isolated from Profile-wide IDP state in non-default `StoragePartition`s.
+  - [ ] `BrowsingInstance` (`about:blank` / `noopener`), `CreateNewWindow`, `CreateTargetContents` (`has_explicit_source` on WelcomeCanvas), COOP swaps, OAuth popups, and `VelvyBrowserHost` (`AdoptWebContents`, `MoveTabToSpace`, `RehomeTabToSpacePartition`) keep every Space locked to its own partition.
+  - [ ] `StoragePartitionImplMap::GarbageCollect` preserves `Storage/ext/velvy-space` and `ProfileNetworkContextService` persists session cookies for `velvy-space` partitions.
+  - [ ] `./.taskfile test` passes 100% — specifically Checks **#18d**, **#18e**, **#19b**, **#20b**, and **#21** (live `accounts.google.com` Google Sign-In in an isolated Space).
 - **UI Toolchain**: Update packages in `package.json`, run `./.taskfile check`, and inspect versions via `./tech-stack.sh`.

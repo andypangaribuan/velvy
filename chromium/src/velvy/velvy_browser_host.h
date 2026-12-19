@@ -294,13 +294,19 @@ class VelvyBrowserHost
                                   const std::string& title,
                                   bool app_mode,
                                   bool keep_alive,
-                                  bool activate);
+                                  bool activate,
+                                  const std::string& space_id_override = "");
   void WakeTab(TabRecord& tab, bool activate);
   void SleepTab(const std::string& tab_id);
   void CloseTabById(const std::string& tab_id);
+  void MoveTabToSpace(const std::string& tab_id, const std::string& dest_sp);
+  void RehomeTabToSpacePartition(const std::string& tab_id,
+                                 const std::string& target_url);
   void ReopenClosedTab(const std::string& space_id);
   void AdoptWebContents(content::WebContents* wc, bool activate);
   void OnTabContentsUpdated(content::WebContents* wc);
+  void OnTabDidStartNavigation(content::WebContents* wc,
+                               content::NavigationHandle* handle);
   void OnTabDidFinishNavigation(content::WebContents* wc,
                                 const std::string& url);
 
@@ -491,7 +497,8 @@ class VelvyBrowserHost
   void FetchSearchSuggestions(VelvyWebUIHandler* handler,
                               int call_id,
                               const std::string& query);
-  void ClearSiteBrowsingData(const std::string& url_or_host);
+  void ClearSiteBrowsingData(const std::string& url_or_host,
+                             const std::string& space_id = "");
   void ClearSpaceBrowsingData(const std::string& scope);
   void ClearStoragePartitionForSpace(const std::string& space_id,
                                      const std::string& scope);

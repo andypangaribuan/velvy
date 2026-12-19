@@ -264,19 +264,15 @@ function _build {
   VELVY_RELEASE_NOTES="$_RELEASE_NOTES" \
   npm run chromium:build || return $?
 
-  if [[ "${VELVY_SKIP_TESTS:-0}" != "1" ]]; then
-    echo ""
-    echo "Running automated Chromium regression tests against release/mac-arm64/Velvy.app..."
-    npm run chromium:test || {
-      echo "" >&2
-      echo "Error: Chromium regression tests failed — release NOT staged into .github-release/." >&2
-      echo "Fix the failing checks above and re-run, or bypass explicitly with VELVY_SKIP_TESTS=1." >&2
-      return 1
-    }
-  else
-    echo ""
-    echo "Skipping Chromium regression tests (VELVY_SKIP_TESTS=1)."
-  fi
+  echo ""
+  echo "Running mandatory pre-release Chromium regression & Isolated Spaces gate against release/mac-arm64/Velvy.app..."
+  echo "(Includes release-blocking Isolated Spaces checks #18d, #18e, #19b, #20b & #21 for ALL Spaces)"
+  npm run chromium:test || {
+    echo "" >&2
+    echo "RELEASE BLOCKED: Chromium regression / Isolated Spaces tests failed." >&2
+    echo "Per release policy, an updated build MUST NOT be delivered into .github-release/ until all checks pass." >&2
+    return 1
+  }
 
   _finalize_github_release "$_RELEASE_NEXT_VER"
 }

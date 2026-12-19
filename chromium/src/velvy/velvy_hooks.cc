@@ -22,6 +22,7 @@ struct HookStorage {
   VelvyHooks::ContextMenuProvider post_inspect_context_menu_provider;
   VelvyHooks::ContextMenuExecutor context_menu_executor;
   VelvyHooks::DevToolsRemoveElementHandler devtools_remove_element_handler;
+  VelvyHooks::TargetSpacePartitionResolver target_space_partition_resolver;
 };
 
 HookStorage& Storage() {
@@ -203,6 +204,21 @@ void VelvyHooks::RemoveElementFromDevTools(
     Storage().devtools_remove_element_handler.Run(inspected_web_contents,
                                                   selector, frame_url);
   }
+}
+
+// static
+void VelvyHooks::SetTargetSpacePartitionResolver(
+    TargetSpacePartitionResolver resolver) {
+  Storage().target_space_partition_resolver = std::move(resolver);
+}
+
+// static
+std::string VelvyHooks::ResolveTargetSpacePartition(const void* browser_ptr,
+                                                    const GURL& url) {
+  if (!Storage().target_space_partition_resolver) {
+    return "";
+  }
+  return Storage().target_space_partition_resolver.Run(browser_ptr, url);
 }
 
 }  // namespace velvy

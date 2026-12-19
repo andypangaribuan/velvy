@@ -99,6 +99,9 @@ const server = http.createServer((req, res) => {
     const parsed = new URL(req.url, 'http://127.0.0.1');
     const setVal = parsed.searchParams.get('set') || '';
     const tag = parsed.searchParams.get('tag') || 'default';
+    if (parsed.searchParams.get('coop') === '1') {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    }
     if (setVal) {
       res.setHeader('Set-Cookie', `velvy_acct=${encodeURIComponent(setVal)}; Path=/; Max-Age=86400`);
     }
@@ -107,6 +110,8 @@ const server = http.createServer((req, res) => {
       <body style="background:#111;color:#fff;padding:24px;font-family:monospace">
         <div id="server-cookie">${serverCookie.replace(/</g, '&lt;')}</div>
         <a id="noopener-link" href="/session-check?tag=noopener" target="_blank" rel="noopener" style="display:inline-block;padding:8px 14px;background:#4f46e5;color:#fff">Open Noopener</a>
+        <a id="blank-noopener-link" href="about:blank" target="_blank" rel="noopener" style="display:inline-block;padding:8px 14px;background:#0ea5e9;color:#fff">Open Blank Noopener</a>
+        <button id="oauth-popup-btn" onclick="window.open('/session-check?tag=oauth-popup','velvy_oauth','width=480,height=560')" style="display:inline-block;padding:8px 14px;background:#10b981;color:#fff">OAuth Popup</button>
         <script>
           const setVal = ${JSON.stringify(setVal)};
           if (setVal) localStorage.setItem('velvy_ls', setVal);
@@ -1153,6 +1158,74 @@ try {
     noopenerSpaceId = noTab?.spaceId || '';
   }
 
+  // (c2) COOP (Cross-Origin-Opener-Policy: same-origin) BrowsingInstance swap
+  // inside Personal Space must preserve Personal's fixed StoragePartition.
+  const personalCoop = await openAndReadSession(shell, '/session-check?coop=1&tag=personal-coop');
+
+  // (c3) Opening a URL from a Chrome Extension (`chrome.tabs.create`) while
+  // Personal Space is active must land in Personal's isolated StoragePartition
+  // (never Work's default partition!).
+  let extPersonalSession = null;
+  let extPersonalSpaceId = '';
+  {
+    const ext2Dir = path.join(env.tmpRoot, 'velvy-space-opener-ext');
+    fs.mkdirSync(ext2Dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ext2Dir, 'manifest.json'),
+      JSON.stringify({
+        manifest_version: 3,
+        name: 'Velvy Space Opener Test',
+        version: '1.0.0',
+        permissions: ['tabs'],
+        action: { default_popup: 'popup.html' }
+      })
+    );
+    fs.writeFileSync(
+      path.join(ext2Dir, 'popup.html'),
+      `<!doctype html><html><body><script src="popup.js"></script></body></html>`
+    );
+    fs.writeFileSync(
+      path.join(ext2Dir, 'popup.js'),
+      `chrome.tabs.create({ url: ${JSON.stringify(`${baseUrl}/session-check?tag=ext-personal`)} });`
+    );
+    const ext2Inst = await shell.eval(
+      `window.velvy.installUnpackedExtension(${JSON.stringify(ext2Dir)})`,
+      false,
+      10000
+    );
+    if (ext2Inst?.ok && ext2Inst.id) {
+      await sleep(300);
+      await shell.eval(`window.velvy.triggerExtensionAction(${JSON.stringify(ext2Inst.id)})`);
+      let extTabTarget = null;
+      for (let i = 0; i < 30; i++) {
+        await sleep(150);
+        const list = await fetchTargets(CDP_PORT);
+        extTabTarget = list.find((t) => t.url === `${baseUrl}/session-check?tag=ext-personal`);
+        if (extTabTarget) break;
+      }
+      if (extTabTarget) {
+        const eCdp = new CdpClient(extTabTarget.webSocketDebuggerUrl);
+        try {
+          await eCdp.connect();
+          for (let i = 0; i < 20; i++) {
+            extPersonalSession = await eCdp.eval('window.__velvySession || null');
+            if (extPersonalSession) break;
+            await sleep(100);
+          }
+        } finally {
+          eCdp.close();
+        }
+      }
+      const snapAfterExt = await shell.eval('window.velvy.getSnapshot()');
+      const extTabRec = snapAfterExt.tabs.find(
+        (t) => t.url === `${baseUrl}/session-check?tag=ext-personal`
+      );
+      extPersonalSpaceId = extTabRec?.spaceId || '';
+      await shell.eval(`window.velvy.uninstallExtension(${JSON.stringify(ext2Inst.id)})`);
+      await sleep(200);
+    }
+  }
+
   // (d) Create a 3rd Space (even passing isolatedSession:false must force isolatedSession:true)
   await shell.eval(
     `window.velvy.createSpace({ name: 'Client', icon: '🧪', accentColor: '#f59e0b', isolatedSession: false })`
@@ -1182,7 +1255,7 @@ try {
   await sleep(200);
 
   record(
-    '18d. Per-Space isolated StoragePartitions (Work/Personal/Client, rel="noopener" & scoped clearSpaceData)',
+    '18d. Per-Space isolated StoragePartitions (Work/Personal/Client, rel="noopener", COOP, ext-popup & clearSpaceData)',
     Boolean(
       workSet?.docCookie?.includes('velvy_acct=work-acct') &&
         workSet?.ls === 'work-acct' &&
@@ -1194,6 +1267,11 @@ try {
         noopenerSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
         noopenerSession?.ls === 'personal-acct' &&
         noopenerSpaceId === 'space-personal' &&
+        personalCoop?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        personalCoop?.ls === 'personal-acct' &&
+        extPersonalSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        extPersonalSession?.ls === 'personal-acct' &&
+        extPersonalSpaceId === 'space-personal' &&
         clientSpace?.isolatedSession === true &&
         clientBefore &&
         !clientBefore.serverCookie.includes('acct') &&
@@ -1207,7 +1285,291 @@ try {
         personalStillIntact?.serverCookie?.includes('velvy_acct=personal-acct') &&
         personalStillIntact?.ls === 'personal-acct'
     ),
-    `work=${workStillIntact?.ls}, personal=${personalStillIntact?.ls}, noopener=${noopenerSession?.ls}@${noopenerSpaceId}, clientCleared=${clientAfterClear?.ls === null}`
+    `work=${workStillIntact?.ls}, personal=${personalStillIntact?.ls}, noopener=${noopenerSession?.ls}@${noopenerSpaceId}, coop=${personalCoop?.ls}, ext=${extPersonalSession?.ls}@${extPersonalSpaceId}, clientCleared=${clientAfterClear?.ls === null}`
+  );
+
+  // 18e. Deep Space Isolation Regression Guards:
+  //   (1) about:blank target="_blank" rel="noopener" from Personal -> navigated to /session-check
+  //   (2) OAuth-style window.open(..., 'width=480,height=560') popup from Personal
+  //   (3) Extension chrome.tabs.create while an isolated Space is on WelcomeCanvas (0 tabs) & Work is active in TabStripModel
+  //   (4) moveTabToSpace from Work -> Personal re-homes WebContents into Personal's fixed partition
+  //   (5) In-place navigation from chrome://version -> http:// inside Personal re-homes into Personal's fixed partition
+  //   (6) Live TabInfo.storagePartition metadata ('default' vs 'velvy-space:space-personal')
+  let blankNoopenerSession = null;
+  let blankNoopenerSpaceId = '';
+  let blankNoopenerPartition = '';
+  let oauthPopupSession = null;
+  let extEmptySpaceSession = null;
+  let extEmptySpaceId = '';
+  let welcomeIsoSpaceId = '';
+  let movedTabSession = null;
+  let movedTabPartition = '';
+  let chromeToWebSession = null;
+  let chromeToWebPartition = '';
+  let workTabPartition = '';
+  let personalTabPartition = '';
+  {
+    const snapParts = await shell.eval('window.velvy.getSnapshot()');
+    const workPartTab = snapParts.tabs.find(
+      (t) => t.spaceId === 'space-work' && !t.isSleeping && t.url.includes('/session-check')
+    );
+    const persPartTab = snapParts.tabs.find(
+      (t) => t.spaceId === 'space-personal' && !t.isSleeping && t.url.includes('/session-check')
+    );
+    workTabPartition = workPartTab?.storagePartition || '';
+    personalTabPartition = persPartTab?.storagePartition || '';
+
+    // (1) about:blank rel="noopener" from Personal
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(150);
+    if (personalStillIntact?.wsUrl) {
+      const beforeIds = new Set((await fetchTargets(CDP_PORT)).map((t) => t.id));
+      const pCdp = new CdpClient(personalStillIntact.wsUrl);
+      try {
+        await pCdp.connect();
+        await pCdp.send('Runtime.evaluate', {
+          expression: `document.getElementById('blank-noopener-link').click()`,
+          userGesture: true
+        });
+      } finally {
+        pCdp.close();
+      }
+      let blankTarget = null;
+      for (let i = 0; i < 30; i++) {
+        await sleep(120);
+        const list = await fetchTargets(CDP_PORT);
+        blankTarget = list.find((t) => t.type === 'page' && !beforeIds.has(t.id) && t.url === 'about:blank');
+        if (blankTarget) break;
+      }
+      if (blankTarget) {
+        const bCdp = new CdpClient(blankTarget.webSocketDebuggerUrl);
+        try {
+          await bCdp.connect();
+          await bCdp.send('Page.navigate', { url: `${baseUrl}/session-check?tag=blank-noopener` });
+          for (let i = 0; i < 30; i++) {
+            await sleep(120);
+            try {
+              const s = await bCdp.eval('window.__velvySession || null');
+              if (s) {
+                blankNoopenerSession = s;
+                break;
+              }
+            } catch {}
+          }
+        } finally {
+          bCdp.close();
+        }
+        const snapBlank = await shell.eval('window.velvy.getSnapshot()');
+        const bTab = snapBlank.tabs.find((t) => t.url.includes('tag=blank-noopener'));
+        blankNoopenerSpaceId = bTab?.spaceId || '';
+        blankNoopenerPartition = bTab?.storagePartition || '';
+      }
+
+      // (2) OAuth-style popup window (width=480,height=560) from Personal
+      const pCdp2 = new CdpClient(personalStillIntact.wsUrl);
+      try {
+        await pCdp2.connect();
+        await pCdp2.send('Runtime.evaluate', {
+          expression: `document.getElementById('oauth-popup-btn').click()`,
+          userGesture: true
+        });
+      } finally {
+        pCdp2.close();
+      }
+      let popTarget = null;
+      for (let i = 0; i < 30; i++) {
+        await sleep(120);
+        const list = await fetchTargets(CDP_PORT);
+        popTarget = list.find((t) => t.type === 'page' && t.url.includes('tag=oauth-popup'));
+        if (popTarget) break;
+      }
+      if (popTarget) {
+        const oCdp = new CdpClient(popTarget.webSocketDebuggerUrl);
+        try {
+          await oCdp.connect();
+          for (let i = 0; i < 20; i++) {
+            oauthPopupSession = await oCdp.eval('window.__velvySession || null');
+            if (oauthPopupSession) break;
+            await sleep(100);
+          }
+          await oCdp.send('Page.close').catch(() => {});
+        } finally {
+          oCdp.close();
+        }
+      }
+    }
+
+    // (3) Extension chrome.tabs.create while an isolated Space is on WelcomeCanvas (0 tabs)
+    //     and Work's web tab is still the active tab in Chromium's TabStripModel!
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(150);
+    await shell.eval(
+      `window.velvy.createSpace({ name: 'WelcomeIso', icon: '🔒', accentColor: '#0ea5e9', isolatedSession: true })`
+    );
+    await sleep(200);
+    const snapWelcomeIso = await shell.eval('window.velvy.getSnapshot()');
+    welcomeIsoSpaceId = snapWelcomeIso.activeSpaceId;
+    {
+      const ext3Dir = path.join(env.tmpRoot, 'velvy-welcome-iso-ext');
+      fs.mkdirSync(ext3Dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ext3Dir, 'manifest.json'),
+        JSON.stringify({
+          manifest_version: 3,
+          name: 'Velvy Welcome Iso Opener',
+          version: '1.0.0',
+          permissions: ['tabs'],
+          action: { default_popup: 'popup.html' }
+        })
+      );
+      fs.writeFileSync(
+        path.join(ext3Dir, 'popup.html'),
+        `<!doctype html><html><body><script src="popup.js"></script></body></html>`
+      );
+      fs.writeFileSync(
+        path.join(ext3Dir, 'popup.js'),
+        `chrome.tabs.create({ url: ${JSON.stringify(`${baseUrl}/session-check?tag=ext-empty-space`)} });`
+      );
+      const ext3Inst = await shell.eval(
+        `window.velvy.installUnpackedExtension(${JSON.stringify(ext3Dir)})`,
+        false,
+        10000
+      );
+      if (ext3Inst?.ok && ext3Inst.id) {
+        await sleep(300);
+        await shell.eval(`window.velvy.triggerExtensionAction(${JSON.stringify(ext3Inst.id)})`);
+        let extTarget = null;
+        for (let i = 0; i < 30; i++) {
+          await sleep(150);
+          const list = await fetchTargets(CDP_PORT);
+          extTarget = list.find((t) => t.url === `${baseUrl}/session-check?tag=ext-empty-space`);
+          if (extTarget) break;
+        }
+        if (extTarget) {
+          const eCdp = new CdpClient(extTarget.webSocketDebuggerUrl);
+          try {
+            await eCdp.connect();
+            for (let i = 0; i < 20; i++) {
+              extEmptySpaceSession = await eCdp.eval('window.__velvySession || null');
+              if (extEmptySpaceSession) break;
+              await sleep(100);
+            }
+          } finally {
+            eCdp.close();
+          }
+        }
+        const snapAfterExt3 = await shell.eval('window.velvy.getSnapshot()');
+        const extRec3 = snapAfterExt3.tabs.find(
+          (t) => t.url === `${baseUrl}/session-check?tag=ext-empty-space`
+        );
+        extEmptySpaceId = extRec3?.spaceId || '';
+        await shell.eval(`window.velvy.uninstallExtension(${JSON.stringify(ext3Inst.id)})`);
+        await sleep(200);
+      }
+    }
+    await shell.eval(`window.velvy.deleteSpace(${JSON.stringify(welcomeIsoSpaceId)})`);
+    await sleep(200);
+
+    // (4) moveTabToSpace from Work -> Personal must re-home WebContents into Personal's partition
+    await shell.eval(`window.velvy.switchSpace('space-work')`);
+    await sleep(150);
+    await shell.eval(`window.velvy.openUrl(${JSON.stringify(`${baseUrl}/session-check?tag=move-work-to-pers`)}, 'new-tab')`);
+    await sleep(500);
+    const snapBeforeMove = await shell.eval('window.velvy.getSnapshot()');
+    const moveTabRec = snapBeforeMove.tabs.find((t) => t.url.includes('tag=move-work-to-pers'));
+    if (moveTabRec) {
+      await shell.eval(`window.velvy.moveTabToSpace(${JSON.stringify(moveTabRec.id)}, 'space-personal')`);
+      await sleep(700);
+      const listAfterMove = await fetchTargets(CDP_PORT);
+      const movedTarget = listAfterMove.find((t) => t.url.includes('tag=move-work-to-pers'));
+      if (movedTarget) {
+        const mCdp = new CdpClient(movedTarget.webSocketDebuggerUrl);
+        try {
+          await mCdp.connect();
+          for (let i = 0; i < 20; i++) {
+            movedTabSession = await mCdp.eval('window.__velvySession || null');
+            if (movedTabSession) break;
+            await sleep(100);
+          }
+        } finally {
+          mCdp.close();
+        }
+      }
+      const snapAfterMove = await shell.eval('window.velvy.getSnapshot()');
+      const movedRec = snapAfterMove.tabs.find((t) => t.id === moveTabRec.id);
+      movedTabPartition = movedRec?.storagePartition || '';
+    }
+
+    // (5) In-place navigation from chrome://version -> http:// inside Personal must re-home partition!
+    await shell.eval(`window.velvy.switchSpace('space-personal')`);
+    await sleep(150);
+    await shell.eval(`window.velvy.openUrl('chrome://version', 'new-tab')`);
+    let chromeTarget = null;
+    for (let i = 0; i < 25; i++) {
+      await sleep(120);
+      const list = await fetchTargets(CDP_PORT);
+      chromeTarget = list.find((t) => t.type === 'page' && t.url.startsWith('chrome://version'));
+      if (chromeTarget) break;
+    }
+    if (chromeTarget) {
+      const cCdp = new CdpClient(chromeTarget.webSocketDebuggerUrl);
+      try {
+        await cCdp.connect();
+        cCdp.fire('Page.navigate', { url: `${baseUrl}/session-check?tag=chrome-to-web` });
+      } finally {
+        cCdp.close();
+      }
+      let rehomedTarget = null;
+      for (let i = 0; i < 35; i++) {
+        await sleep(150);
+        const list = await fetchTargets(CDP_PORT);
+        rehomedTarget = list.find(
+          (t) => t.type === 'page' && t.url === `${baseUrl}/session-check?tag=chrome-to-web`
+        );
+        if (rehomedTarget) break;
+      }
+      if (rehomedTarget) {
+        const rCdp = new CdpClient(rehomedTarget.webSocketDebuggerUrl);
+        try {
+          await rCdp.connect();
+          for (let i = 0; i < 25; i++) {
+            chromeToWebSession = await rCdp.eval('window.__velvySession || null');
+            if (chromeToWebSession) break;
+            await sleep(100);
+          }
+        } finally {
+          rCdp.close();
+        }
+      }
+      const snapAfterRehome = await shell.eval('window.velvy.getSnapshot()');
+      const rehomedRec = snapAfterRehome.tabs.find((t) => t.url.includes('tag=chrome-to-web'));
+      chromeToWebPartition = rehomedRec?.storagePartition || '';
+    }
+  }
+
+  record(
+    '18e. Space isolation edge guards (about:blank noopener, OAuth popup, ext on WelcomeCanvas, moveTabToSpace, chrome://->web rehome & live storagePartition)',
+    Boolean(
+      workTabPartition === 'default' &&
+        personalTabPartition === 'velvy-space:space-personal' &&
+        blankNoopenerSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        !blankNoopenerSession?.serverCookie?.includes('work-acct') &&
+        blankNoopenerSpaceId === 'space-personal' &&
+        blankNoopenerPartition === 'velvy-space:space-personal' &&
+        oauthPopupSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        !oauthPopupSession?.serverCookie?.includes('work-acct') &&
+        extEmptySpaceSession &&
+        !extEmptySpaceSession.serverCookie.includes('work-acct') &&
+        extEmptySpaceSession.ls === null &&
+        extEmptySpaceId === welcomeIsoSpaceId &&
+        movedTabSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        !movedTabSession?.serverCookie?.includes('work-acct') &&
+        movedTabPartition === 'velvy-space:space-personal' &&
+        chromeToWebSession?.serverCookie?.includes('velvy_acct=personal-acct') &&
+        !chromeToWebSession?.serverCookie?.includes('work-acct') &&
+        chromeToWebPartition === 'velvy-space:space-personal'
+    ),
+    `parts=${workTabPartition}/${personalTabPartition}, blank=${blankNoopenerSession?.ls}@${blankNoopenerPartition}, popup=${oauthPopupSession?.ls}, extWelcome=${extEmptySpaceSession?.ls}@${extEmptySpaceId === welcomeIsoSpaceId}, move=${movedTabSession?.ls}@${movedTabPartition}, chrome2web=${chromeToWebSession?.ls}@${chromeToWebPartition}`
   );
 
   // 19. Clean Shutdown + Lazy Sleeping Session Restore + Google Sign-In + Native NSMenu
@@ -1226,10 +1588,11 @@ try {
   const chromePwDisabled =
     chromePrefs.credentials_enable_service === false &&
     chromePrefs.credentials_enable_autosignin === false;
+  const chromeDiceDisabled = chromePrefs.signin?.allowed === false;
   record(
-    '19b. Chromium built-in Password Manager prefs disabled (Velvy Password Vault exclusive)',
-    chromePwDisabled,
-    `service=${chromePrefs.credentials_enable_service}, autosignin=${chromePrefs.credentials_enable_autosignin}`
+    '19b. Chromium Password Manager & Profile DICE Account Consistency disabled (Vault + Space isolation)',
+    chromePwDisabled && chromeDiceDisabled,
+    `service=${chromePrefs.credentials_enable_service}, autosignin=${chromePrefs.credentials_enable_autosignin}, signin.allowed=${chromePrefs.signin?.allowed}`
   );
 
   launched = launchVelvy({

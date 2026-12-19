@@ -1519,17 +1519,33 @@ try {
   const verRes = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
   const verJson = await verRes.json();
   await new Promise((resolve, reject) => {
+    let sent = false;
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    };
     const ws = new WebSocket(verJson.webSocketDebuggerUrl);
     ws.addEventListener('open', () => {
+      sent = true;
       ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
       setTimeout(() => {
         try {
           ws.close();
         } catch {}
-        resolve();
+        finish();
       }, 150);
     });
-    ws.addEventListener('error', (err) => reject(err));
+    ws.addEventListener('close', () => {
+      if (sent) finish();
+    });
+    ws.addEventListener('error', (err) => {
+      // Chromium closing the socket immediately upon Browser.close is expected.
+      if (sent) finish();
+      else finish(err);
+    });
   });
   await Promise.race([exitPromise, sleep(8000)]);
   if (child.exitCode === null && child.signalCode === null) {
